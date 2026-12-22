@@ -35,7 +35,7 @@ atari = [
 ]
 box2d = ["box2d-kengz", "gymnasium[box2d]"]
 cuda12 = ["jax[cuda12]"]
-dashboard = ["setuptools<81", "tensorboard"]
+dashboard = ["setuptools<85", "tensorboard"]
 distributed = ["ray"]
 envpool = ["envpool"]
 haiku = ["dm-haiku"]
@@ -54,7 +54,7 @@ all = [
     "jax[cuda12]",
     "opencv-python",
     "ray",
-    "setuptools<81",
+    "setuptools<85",
     "tensorboard",
     "wandb",
 ]
