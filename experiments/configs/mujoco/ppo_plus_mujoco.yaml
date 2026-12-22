@@ -1,0 +1,44 @@
+category: mujoco
+runner: pg
+# PPO+ (Kallel et al., RLJ/RLC 2026) MuJoCo-v5 benchmark configuration.
+# Paper Table 3: 2x256 tanh + LayerNorm, Adam 3e-4, gamma 0.99, GAE lambda 0.5,
+# clip 0.25, replay capacity 50k, rollout 5000, minibatch 250, 10 epochs, target entropy -|A|/2.
+runtime:
+  device: 0
+base:
+  experiment_name: PPOPlus
+  algo: PPOPlus
+  model_lib: flax
+  worker: 1
+  steps: 1e6
+  eval_num: 20
+  eval_eps: 10
+  # Paper logs every 20k env steps (4 rollouts of 5,000 steps).
+  log_interval: 20000
+  batch: 5000
+  mini_batch: 250
+  critic_batch: 250
+  epoch_num: 10
+  buffer_size: 50000
+  gamma: 0.99
+  lamda: 0.5
+  ppo_eps: 0.25
+  learning_rate: 0.0003
+  optimizer: adam
+  optimizer_eps: 1.0e-8
+  max_grad_norm: 0.5
+  ent_coef: auto_1.0
+  target_entropy_scale: 0.5
+  min_temperature: 0.001
+  critic_num: 2
+  num_value_samples: 10
+  actor_model: ../models/mlp_256x2_tanh.json
+  critic_model: ../models/mlp_256x2_tanh.json
+  seed: 0
+variants:
+  - {env: InvertedDoublePendulum-v5, steps: 2e5}
+  - {env: Hopper-v5, steps: 1e6}
+  - {env: Walker2d-v5, steps: 1e6}
+  - {env: HalfCheetah-v5, steps: 1e6}
+  - {env: Ant-v5, steps: 1e6}
+  - {env: Humanoid-v5, steps: 5e6}

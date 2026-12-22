@@ -72,6 +72,7 @@ python -m pip install -e '.[all]'
 | ---------------------- | ------------------ | ------------------ | ---------------------------------- |
 | A2C[^A3C]              | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:                 |
 | PPO[^PPO]              | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:[^APPO][^IMPACT] |
+| PPO+[^PPOPlus]         | :heavy_check_mark: | :x:                | :x:                                |
 | Truly PPO(TPPO)[^TPPO] | :heavy_check_mark: | :heavy_check_mark: | :x:                                |
 | SPO[^SPO]              | :heavy_check_mark: | :heavy_check_mark: | :x:                                |
 
@@ -159,6 +160,8 @@ score : 9.600, epsilon : 0.010, loss : 0.181 |: 100%|███████| 5000
 [^APPO]: [IMPALA + PPO, APPO](https://docs.ray.io/en/latest/rllib/rllib-algorithms.html#appo)
 
 [^IMPACT]: [IMPACT](https://arxiv.org/pdf/1912.00167)
+
+[^PPOPlus]: [PPO+](https://rlj.cs.umass.edu/2026/papers/Paper8.html)
 
 [^TPPO]: [Truly PPO](https://arxiv.org/abs/1903.07940)
 

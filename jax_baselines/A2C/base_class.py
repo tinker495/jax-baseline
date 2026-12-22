@@ -79,16 +79,18 @@ def _continuous_old_policy(policy, actions):
 @jax.jit
 def _device_rollout_step(state, transitions, rewards, terminateds, truncateds, autoreset):
     """Episode stats and live-transition count for one device vector step, compiled once."""
-    transitions = transitions + jnp.count_nonzero(~state[2])
+    active = ~state[2]
+    transitions = transitions + jnp.count_nonzero(active)
     state, rewards, terminateds, completed = device_episode_step(
         state, rewards, terminateds, truncateds, autoreset
     )
-    return state, transitions, rewards, terminateds, completed
+    return state, transitions, rewards, terminateds, completed, active
 
 
 class Actor_Critic_Policy_Gradient_Family:
     _run_name = "A2C"
     _store_old_policy = False
+    _store_active_mask = False
     actor: Callable
     _get_actions: Callable
     _train_step: Callable[..., tuple]
@@ -482,6 +484,7 @@ class Actor_Critic_Policy_Gradient_Family:
                 [terminated],
                 [truncated],
                 old_policy=old_policy,
+                active=[True] if self._store_active_mask else None,
             )
             score += float(reward)
             eplen += 1
@@ -593,13 +596,15 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.env.step(next_step_actions)
 
             if device_rollout:
-                device_state, transitions, rewards, terminateds, completed = _device_rollout_step(
-                    device_state,
-                    transitions,
-                    rewards,
-                    terminateds,
-                    truncateds,
-                    vector_autoreset_mask(self.env, terminateds, truncateds, infos),
+                device_state, transitions, rewards, terminateds, completed, active = (
+                    _device_rollout_step(
+                        device_state,
+                        transitions,
+                        rewards,
+                        terminateds,
+                        truncateds,
+                        vector_autoreset_mask(self.env, terminateds, truncateds, infos),
+                    )
                 )
                 self.buffer.add(
                     obs,
@@ -609,6 +614,7 @@ class Actor_Critic_Policy_Gradient_Family:
                     terminateds,
                     truncateds,
                     old_policy=old_policy,
+                    active=active if self._store_active_mask else None,
                 )
                 completed_steps.append(steps)
                 completed_rows.append(completed)
@@ -652,6 +658,7 @@ class Actor_Critic_Policy_Gradient_Family:
                     terminateds,
                     truncateds,
                     old_policy=old_policy,
+                    active=active if self._store_active_mask else None,
                 )
 
                 for idx in np.where(done & active)[0]:

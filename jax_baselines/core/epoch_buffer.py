@@ -20,6 +20,7 @@ class EpochBatch(TypedDict):
     terminateds: np.ndarray | jax.Array
     truncateds: np.ndarray | jax.Array
     old_policy: NotRequired[OldPolicy]
+    active: NotRequired[_Array]
 
 
 def _per_worker(value, dtype, worker_size):
@@ -81,6 +82,7 @@ class EpochBuffer:
         truncated,
         *,
         old_policy: OldPolicy | None = None,
+        active: _Array | None = None,
     ):
         if len(self._transitions) >= self.epoch_size:
             raise ValueError("EpochBuffer is full; consume the rollout before adding transitions")
@@ -118,6 +120,8 @@ class EpochBuffer:
         }
         if old_policy is not None:
             transition["old_policy"] = old_policy
+        if active is not None:
+            transition["active"] = _per_worker(active, bool, self.worker_size)
         # One explicit transfer to the memory device (device leaves download to a CPU buffer,
         # host leaves upload to a GPU buffer); leaves already there stay in place.
         transition = (

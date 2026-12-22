@@ -52,3 +52,27 @@ def kl_divergence_continuous(p, q):
     return 0.5 * jnp.sum(
         variance_ratio + mean_difference - 1.0 - jnp.log(variance_ratio), axis=-1, keepdims=True
     )
+
+
+def gaussian_log_prob(mu, log_std, actions):
+    """Diagonal Gaussian log-density summed over the action axis."""
+    std = jnp.exp(log_std)
+    return -0.5 * jnp.sum(
+        jnp.square((actions - mu) / std) + 2.0 * log_std + jnp.log(2.0 * np.pi),
+        axis=-1,
+        keepdims=True,
+    )
+
+
+def tanh_squash_log_prob(pre_log_prob, pre_actions):
+    """Numerically stable log-probability for tanh-squashed actions from pre-tanh samples.
+
+    Applies ``log(1 - tanh(u)^2) = 2 * (log 2 - u - softplus(-2u))`` (PPO+ Section 4.1)
+    so saturated pre-actions remain finite without inverting ``tanh`` via ``atanh``.
+    """
+    correction = jnp.sum(
+        2.0 * (jnp.log(2.0) - pre_actions - jax.nn.softplus(-2.0 * pre_actions)),
+        axis=-1,
+        keepdims=True,
+    )
+    return pre_log_prob - correction

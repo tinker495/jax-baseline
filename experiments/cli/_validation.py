@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from experiments.cli._loggers import add_logger_args
 from experiments.optimizers import select_optimizer
+from jax_baselines.PPOPlus.ppo_plus import parse_ent_coef
 from model_builder.model_config import (
     DEFAULT_MLP,
     MLPConfig,
@@ -70,6 +71,8 @@ def parse_runner_args(
         "batch_num",
         "n_step",
         "mini_batch",
+        "critic_batch",
+        "critic_updates_per_epoch",
         "train_freq",
         "gradient_steps",
         "max_bulk_updates_per_pulse",
@@ -78,6 +81,7 @@ def parse_runner_args(
         "epoch_num",
         "n_support",
         "critic_num",
+        "num_value_samples",
         "actor_update_period",
         "eval_eps",
         "log_interval",
@@ -91,9 +95,34 @@ def parse_runner_args(
         value = values[name]
         if value < 0 or int(value) != value:
             parser.error(f"--{name} must be a nonnegative integer")
-    for name in {"learning_rate", "optimizer_eps", "max_grad_norm", "desired_kl"} & values.keys():
+    if args.algo == "PPOPlus" and "buffer_size" in values and args.buffer_size < 1:
+        parser.error("--buffer_size must be a positive integer for PPOPlus")
+    for name in {
+        "learning_rate",
+        "critic_learning_rate",
+        "optimizer_eps",
+        "max_grad_norm",
+        "desired_kl",
+        "ppo_eps",
+    } & values.keys():
         if values[name] is not None and values[name] <= 0:
             parser.error(f"--{name} must be positive")
+    for name in {"target_entropy_scale", "min_temperature"} & values.keys():
+        if values[name] is not None and values[name] < 0:
+            parser.error(f"--{name} must be nonnegative")
+    if "ent_coef" in values and args.ent_coef is not None and runner.maker_pkg.endswith(".ac"):
+        if args.algo == "PPOPlus":
+            try:
+                parse_ent_coef(args.ent_coef)
+            except ValueError as exc:
+                parser.error(str(exc))
+        else:
+            try:
+                ent_val = float(args.ent_coef)
+            except ValueError:
+                parser.error(f"--ent_coef must be a finite float for {args.algo}")
+            if not math.isfinite(ent_val):
+                parser.error("--ent_coef must be finite")
     if "desired_kl" in values and args.desired_kl is not None:
         if args.algo != "PPO":
             parser.error("--desired_kl is only supported for PPO")
@@ -137,9 +166,11 @@ def parse_runner_args(
                     load_model_config(values[name]),
                     DEFAULT_MLP,
                     allowed_types=allowed_types,
-                    allowed_embeddings=("normal",)
-                    if args.model_lib == "haiku" or builder == "flashsac"
-                    else ("normal", "resnet"),
+                    allowed_embeddings=(
+                        ("normal",)
+                        if args.model_lib == "haiku" or builder == "flashsac"
+                        else ("normal", "resnet")
+                    ),
                 )
                 if builder == "td7" and isinstance(model, MLPConfig) and not model.layers:
                     raise ValueError("TD7 models require at least one hidden layer")

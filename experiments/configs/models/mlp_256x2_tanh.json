@@ -1,0 +1,6 @@
+{
+  "type": "mlp",
+  "layers": [256, 256],
+  "activation": "tanh",
+  "embedding_mode": "normal"
+}
