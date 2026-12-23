@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import sys
 from argparse import ArgumentParser, Namespace
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
@@ -73,12 +73,22 @@ def actor_critic_policy_kwargs(args: Namespace) -> dict[str, object]:
     return options
 
 
-def _transfer_guard(args: Namespace):
+@contextmanager
+def _transfer_guard(args: Namespace) -> Iterator[None]:
     """Training-loop scope where implicit host<->device transfers raise (AGENTS.md hot path)."""
-    return jax.transfer_guard("disallow") if args.strict_transfers else nullcontext()
+    if not args.strict_transfers:
+        yield
+        return
+    # `jax.transfer_guard` only covers the calling thread, and actor threads need the check too.
+    previous = jax.config.values["jax_transfer_guard"]
+    jax.config.update("jax_transfer_guard", "disallow")
+    try:
+        yield
+    finally:
+        jax.config.update("jax_transfer_guard", previous)
 
 
-def run_family(runner: FamilyRunner, argv=None):
+def _build_agent(runner: FamilyRunner, argv: list[str] | None):
     load_runtime_env()
     args = parse_runner_args(runner, argv)
     if args.matmul_precision is not None:
@@ -93,14 +103,23 @@ def run_family(runner: FamilyRunner, argv=None):
         checkpoint_store=FileCheckpointStore(),
         **spec.build(args),
     )
+    return args, env_builder, agent
+
+
+def _command(runner: FamilyRunner | DistributedFamilyRunner, argv: list[str] | None) -> list[str]:
+    return [
+        runner.add_args.__module__.rsplit(".", 1)[-1].replace("_", "-"),
+        *(sys.argv[1:] if argv is None else argv),
+    ]
+
+
+def run_family(runner: FamilyRunner, argv=None):
+    args, env_builder, agent = _build_agent(runner, argv)
     test_fn = record_and_test if getattr(env_builder, "supports_render", True) else headless_test
     try:
         run_metadata = collect_run_metadata(
             args,
-            command=[
-                runner.add_args.__module__.rsplit(".", 1)[-1].replace("_", "-"),
-                *(sys.argv[1:] if argv is None else argv),
-            ],
+            command=_command(runner, argv),
             policy_kwargs=agent.policy_kwargs,
             training_envs=[get_env_info(agent.env, args.env)],
             evaluation_env=get_env_info(agent.eval_env, args.env),
@@ -130,6 +149,34 @@ def run_family(runner: FamilyRunner, argv=None):
     return agent
 
 
+def run_sebulba_family(runner: FamilyRunner, argv=None):
+    """Run a family whose actor thread supplies the training data and that never evaluates."""
+    args, _, agent = _build_agent(runner, argv)
+    try:
+        run_metadata = collect_run_metadata(
+            args,
+            command=_command(runner, argv),
+            policy_kwargs=agent.policy_kwargs,
+            training_envs=[get_env_info(agent.env, args.env)],
+            evaluation_env=None,
+            shared_evaluation_env=False,
+            algorithm_parameters=get_hyper_params(agent),
+        )
+        with _transfer_guard(args):
+            agent.learn(
+                int(args.steps),
+                experiment_name=args.experiment_name,
+                logger_factory=resolve_logger_factory(
+                    args, policy_kwargs=agent.policy_kwargs, run_metadata=run_metadata
+                ),
+                progress_factory=make_progress,
+            )
+    finally:
+        # `learn` has joined the actor thread, so nothing steps the environment any more.
+        agent.env.close()
+    return agent
+
+
 def _close_agent_envs(agent):
     seen = set()
     error = None
@@ -150,7 +197,7 @@ def _close_agent_envs(agent):
 
 @dataclass(frozen=True)
 class DistributedFamilyRunner:
-    """Sibling of FamilyRunner for Ray-based families (APE-X / IMPALA).
+    """Sibling of FamilyRunner for the Ray-based IMPALA family.
 
     The agent gets worker handles and the explicit ``DistributedRuntime`` adapter,
     then runs ``learn(steps)`` only (no experiment_name, no test()).
@@ -187,10 +234,7 @@ def run_distributed_family(runner: DistributedFamilyRunner, argv=None):
         )
         run_metadata = collect_run_metadata(
             args,
-            command=[
-                runner.add_args.__module__.rsplit(".", 1)[-1].replace("_", "-"),
-                *(sys.argv[1:] if argv is None else argv),
-            ],
+            command=_command(runner, argv),
             policy_kwargs=agent.policy_kwargs,
             training_envs=[runtime.worker_info(worker) for worker in workers],
             evaluation_env=None,

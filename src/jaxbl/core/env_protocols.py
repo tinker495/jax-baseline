@@ -7,6 +7,7 @@ instead of concrete backend packages.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import (
@@ -122,6 +123,25 @@ class EnvAdapter(Protocol):
     """Adapter contract consumed by core algorithms to build train/eval envs."""
 
     def prepare_envs(self, *, num_workers: int = 1, seed: int | None = None) -> PreparedEnvSpec:
+        ...
+
+
+@runtime_checkable
+class ActorEnvAdapter(Protocol):
+    """Adapter contract consumed by the Sebulba families, which act but never evaluate."""
+
+    def prepare_actor_env(
+        self,
+        *,
+        num_workers: int = 1,
+        seed: int | None = None,
+        metric_suffixes: Sequence[str] | None = None,
+    ) -> VectorizedEnv:
+        """Build a vector environment, for a single worker too.
+
+        ``metric_suffixes``, one per worker, adds each worker's environment metrics under its
+        own name to the averages over all workers.
+        """
         ...
 
 

@@ -2,7 +2,7 @@
 
 Concrete replay storage lives in adapter packages such as :mod:`replay_memory`.
 Algorithm-family code depends on these minimal callable seams instead of naming
-cpprb-backed implementations directly.
+a storage backend.
 """
 
 from dataclasses import dataclass
@@ -114,18 +114,6 @@ class SelfPredictionReplayNeed(LocalReplayNeed):
     prediction_depth: int
 
 
-@dataclass(frozen=True, kw_only=True)
-class SharedPrioritizedReplayNeed:
-    buffer_size: int
-    observation_space: Any
-    action_shape_or_n: Any
-    n_step: int
-    gamma: float
-    manager: Any
-    priority: PriorityNeed
-    compress_observations: bool = False
-
-
 class ReplayBufferFactory(Protocol):
     def __call__(self, need: LocalReplayNeed) -> Any:
         ...
@@ -133,17 +121,6 @@ class ReplayBufferFactory(Protocol):
 
 class WorkerReplayBufferFactory(Protocol):
     def __call__(self, local_size: int, *, env_dict: dict, n_s: dict | None = None) -> Any:
-        ...
-
-
-@dataclass(frozen=True)
-class ApeXReplayTopology:
-    shared_buffer: Any
-    worker_factory: WorkerReplayBufferFactory
-
-
-class ApeXReplayFactory(Protocol):
-    def __call__(self, need: SharedPrioritizedReplayNeed) -> ApeXReplayTopology:
         ...
 
 

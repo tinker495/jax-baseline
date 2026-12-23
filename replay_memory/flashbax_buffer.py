@@ -340,7 +340,7 @@ class FlashbaxReplayBuffer:
             batch = self._sample_sequence(state, batch)
             minimum = jnp.min(sampled_priorities)
         else:
-            # ponytail: O(capacity) minimum preserves cpprb's global IS normalization;
+            # ponytail: O(capacity) minimum normalizes IS weights over the whole buffer;
             # use a min tree if prioritized replay profiling makes this significant.
             leaves = state.sum_tree_state.nodes[2**state.sum_tree_state.tree_depth - 1 :][
                 : self.max_size

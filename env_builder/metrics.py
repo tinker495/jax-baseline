@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from typing import Any
 
@@ -111,10 +111,26 @@ class GymEnvMetrics:
     Only action-applied transitions count. Life loss preserves game returns;
     true termination or truncation completes them. Evaluation's worker mask
     excludes completed quotas before accumulation.
+
+    Metrics are averaged over all workers. ``worker_suffixes``, one per worker, adds the average
+    of each distinct suffix under the metric's name plus that suffix.
     """
 
-    def __init__(self, workers: int, reward_key: str = "original_reward") -> None:
+    def __init__(
+        self,
+        workers: int,
+        reward_key: str = "original_reward",
+        worker_suffixes: Sequence[str] | None = None,
+    ) -> None:
+        suffixes = [""] * workers if worker_suffixes is None else worker_suffixes
+        if len(suffixes) != workers:
+            raise ValueError("Expected one metric suffix per worker")
         self._workers = workers
+        # Workers behind each name; the empty suffix is the overall average.
+        self._groups = {
+            suffix: np.array([not suffix or own == suffix for own in suffixes])
+            for suffix in dict.fromkeys(("", *suffixes))
+        }
         self._reward_key = reward_key
         self._returns = np.zeros(workers, dtype=np.float64)
         self._present = np.zeros(workers, dtype=bool)
@@ -173,11 +189,22 @@ class GymEnvMetrics:
                     record(value, valid, key)
                     continue
                 array = np.asarray(value)
-                if vectorized and array.ndim and array.shape[0] == self._workers:
-                    array = array[valid]
-                self._metrics.add({key: array}, weight=int(valid.sum()))
+                per_worker = bool(vectorized and array.ndim and array.shape[0] == self._workers)
+                self._add(key, array, valid, per_worker=per_worker)
 
         record(info["log"], active)
+
+    def _add(
+        self, name: str, values: np.ndarray, selected: np.ndarray, *, per_worker: bool = True
+    ) -> None:
+        """Record the selected workers' values, or the one value that all of them share."""
+        for suffix, members in self._groups.items():
+            rows = selected & members
+            if rows.any():
+                self._metrics.add(
+                    {f"{name}{suffix}": values[rows] if per_worker else values},
+                    weight=int(rows.sum()),
+                )
 
     def log(
         self,
@@ -208,9 +235,7 @@ class GymEnvMetrics:
             else:
                 raise TypeError("Environment info must be a mapping or per-worker mappings")
             finished = self._vector(done, bool) & self._vector(real_reset, bool) & selected
-            emit = finished & self._present
-            if emit.any():
-                self._metrics.add({"original_reward": self._returns[emit]}, weight=int(emit.sum()))
+            self._add("original_reward", self._returns, finished & self._present)
             self._returns[finished] = 0
             self._present[finished] = False
             self._autoreset = (

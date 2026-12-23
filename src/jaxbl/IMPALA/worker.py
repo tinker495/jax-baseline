@@ -3,11 +3,11 @@ from functools import partial
 import jax
 import numpy as np
 
-from jaxbl.APE_X.common_servers import WorkerMetricLogger
 from jaxbl.core.env_info import prepare_worker_env
 from jaxbl.core.env_protocols import batch_observation, log_environment_metrics
 from jaxbl.core.replay_protocol import make_worker_local_replay_buffer
 from jaxbl.core.seeding import seed_prngs
+from jaxbl.IMPALA.common_servers import WorkerMetricLogger
 
 
 class Impala_Worker:

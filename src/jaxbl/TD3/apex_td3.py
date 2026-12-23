@@ -15,71 +15,27 @@ class APE_X_TD3(Ape_X_Deterministic_Policy_Gradient_Family):
 
     def __init__(
         self,
-        workers,
+        env_builder,
         model_builder_maker,
-        runtime,
+        num_workers=1,
+        *,
         target_action_noise_mul=1.5,
         policy_delay=3,
-        gamma=0.995,
-        learning_rate=5e-5,
-        buffer_size=50000,
         exploration_initial_eps=0.9,
         exploration_decay=0.7,
-        batch_num=16,
-        mini_batch_size=512,
-        n_step=1,
-        learning_starts=1000,
-        target_network_update_tau=5e-4,
-        gradient_steps=1,
-        prioritized_replay_alpha=0.6,
-        prioritized_replay_beta0=0.4,
-        prioritized_replay_eps=1e-3,
-        scaled_by_reset=False,
-        log_interval=200,
-        log_dir=None,
-        _init_setup_model=True,
-        policy_kwargs=None,
-        seed=None,
-        optimizer_factory=None,
-        compress_memory=False,
-        param_broadcast_freq=20,
-        apex_replay_factory=None,
-        checkpoint_store=None,
+        **kwargs,
     ):
         self.action_noise = exploration_initial_eps ** (1 + exploration_decay)
         self.target_action_noise = self.action_noise * target_action_noise_mul
         self.action_noise_clamp = 0.5
         self.policy_delay = policy_delay
-
         super().__init__(
-            workers,
+            env_builder,
             model_builder_maker,
-            runtime=runtime,
-            gamma=gamma,
-            learning_rate=learning_rate,
-            buffer_size=buffer_size,
+            num_workers,
             exploration_initial_eps=exploration_initial_eps,
             exploration_decay=exploration_decay,
-            batch_num=batch_num,
-            mini_batch_size=mini_batch_size,
-            n_step=n_step,
-            learning_starts=learning_starts,
-            target_network_update_tau=target_network_update_tau,
-            gradient_steps=gradient_steps,
-            prioritized_replay_alpha=prioritized_replay_alpha,
-            prioritized_replay_beta0=prioritized_replay_beta0,
-            prioritized_replay_eps=prioritized_replay_eps,
-            scaled_by_reset=scaled_by_reset,
-            log_interval=log_interval,
-            log_dir=log_dir,
-            _init_setup_model=_init_setup_model,
-            policy_kwargs=policy_kwargs,
-            seed=seed,
-            optimizer_factory=optimizer_factory,
-            compress_memory=compress_memory,
-            param_broadcast_freq=param_broadcast_freq,
-            apex_replay_factory=apex_replay_factory,
-            checkpoint_store=checkpoint_store,
+            **kwargs,
         )
 
     def setup_model(self):
@@ -88,7 +44,6 @@ class APE_X_TD3(Ape_X_Deterministic_Policy_Gradient_Family):
             self.action_size,
             self.policy_kwargs,
         )
-        self.actor_builder = self.get_actor_builder()
 
         self.actor, self.critic, self.policy_params, self.critic_params = self.model_builder(
             next(self.key_seq), print_model=True
@@ -99,52 +54,9 @@ class APE_X_TD3(Ape_X_Deterministic_Policy_Gradient_Family):
         self.opt_policy_state = self.optimizer.init(self.policy_params)
         self.opt_critic_state = self.optimizer.init(self.critic_params)
 
-    def get_actor_builder(self):
-        gamma = self._gamma
-        action_size = self.action_size[0]
-        action_noise_clamp = self.action_noise_clamp
-        target_action_noise = self.target_action_noise
-
-        def builder():
-            def get_abs_td_error(
-                actor,
-                critic,
-                params,
-                obses,
-                actions,
-                rewards,
-                nxtobses,
-                terminateds,
-                key,
-            ):
-                size = next(iter(obses.values())).shape[0]
-                nxtobses = convert_normalized_obs(nxtobses)
-                next_action = jnp.clip(
-                    actor(params["policy"], key, nxtobses)
-                    + jnp.clip(
-                        target_action_noise * jax.random.normal(key, (size, action_size)),
-                        -action_noise_clamp,
-                        action_noise_clamp,
-                    ),
-                    -1.0,
-                    1.0,
-                )
-                q1, q2 = critic(params["critic"], params["policy"], key, nxtobses, next_action)
-                next_q = jnp.minimum(q1, q2)
-                q_values1, _ = critic(
-                    params["critic"], params["policy"], key, convert_normalized_obs(obses), actions
-                )
-                target = rewards + gamma * (1.0 - terminateds) * next_q
-                td1_error = jnp.abs(q_values1 - target)
-                return jnp.squeeze(td1_error)
-
-            def noise_step(noise, key, reset):
-                # Stateless Gaussian exploration noise: episode boundaries do not matter.
-                return jax.random.normal(key, noise.shape)
-
-            return get_abs_td_error, noise_step
-
-        return builder
+    def _noise_step(self, noise, key, start):
+        # Stateless Gaussian exploration noise: episode boundaries do not matter.
+        return jax.random.normal(key, noise.shape)
 
     def _train_step(
         self,

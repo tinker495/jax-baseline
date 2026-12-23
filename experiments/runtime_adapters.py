@@ -55,7 +55,7 @@ class TensorboardRun:
 
     def declare_multiline_layout(self, eps):
         """TensorBoard custom-scalars layout overlaying the per-epsilon rollout
-        curves (distributed APE-X). TensorBoard-only; other backends no-op."""
+        curves (APE-X). TensorBoard-only; other backends no-op."""
         layout = {
             "rollout": {
                 leaf: [

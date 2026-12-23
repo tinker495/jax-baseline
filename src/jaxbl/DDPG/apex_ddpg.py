@@ -20,7 +20,6 @@ class APE_X_DDPG(Ape_X_Deterministic_Policy_Gradient_Family):
             self.action_size,
             self.policy_kwargs,
         )
-        self.actor_builder = self.get_actor_builder()
 
         self.actor, self.critic, self.policy_params, self.critic_params = self.model_builder(
             next(self.key_seq), print_model=True
@@ -31,41 +30,11 @@ class APE_X_DDPG(Ape_X_Deterministic_Policy_Gradient_Family):
         self.opt_policy_state = self.optimizer.init(self.policy_params)
         self.opt_critic_state = self.optimizer.init(self.critic_params)
 
-    def get_actor_builder(self):
-        gamma = self._gamma
-
-        def builder():
-            def get_abs_td_error(
-                actor,
-                critic,
-                params,
-                obses,
-                actions,
-                rewards,
-                nxtobses,
-                terminateds,
-                key,
-            ):
-                nxtobses = convert_normalized_obs(nxtobses)
-                next_action = actor(params["policy"], key, nxtobses)
-                next_q = critic(params["critic"], params["policy"], key, nxtobses, next_action)
-                q_values = critic(
-                    params["critic"], params["policy"], key, convert_normalized_obs(obses), actions
-                )
-                target = rewards + gamma * (1.0 - terminateds) * next_q
-                td_error = q_values - target
-                return jnp.squeeze(jnp.abs(td_error))
-
-            def noise_step(noise, key, reset):
-                # OU exploration noise; a new episode restarts it from a fresh N(0, 0.2) draw.
-                if reset:
-                    key, reset_key = jax.random.split(key)
-                    noise = 0.2 * jax.random.normal(reset_key, noise.shape)
-                return ou_step(noise, key)
-
-            return get_abs_td_error, noise_step
-
-        return builder
+    def _noise_step(self, noise, key, start):
+        # OU exploration noise; a new episode restarts it from a fresh N(0, 0.2) draw.
+        reset_key, step_key = jax.random.split(key)
+        fresh = 0.2 * jax.random.normal(reset_key, noise.shape)
+        return ou_step(jnp.where(start, fresh, noise), step_key)
 
     def _train_step(
         self,

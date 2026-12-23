@@ -1,6 +1,9 @@
+from collections.abc import Sequence
+
 import jax.numpy as jnp
 
 from jaxbl.core.env_protocols import (
+    ActorEnvAdapter,
     EnvInfo,
     EvaluationContextEnv,
     PreparedEnvSpec,
@@ -146,6 +149,33 @@ def prepare_worker_env(env_builder, seed=None):
         raise ValueError("Prepared worker env worker_num must be 1")
     _require_single_env(prepared.env, "Prepared worker env")
     return prepared.env, env_info
+
+
+def prepare_actor_env(
+    env_builder: ActorEnvAdapter,
+    num_workers: int,
+    seed: int | None,
+    metric_suffixes: Sequence[str] | None = None,
+) -> tuple[VectorizedEnv, EnvInfo]:
+    """Return the vector env of a Sebulba actor and its adapter-provided metadata."""
+    if not isinstance(env_builder, ActorEnvAdapter):
+        raise ValueError(
+            "Environment adapter must expose "
+            "prepare_actor_env(num_workers=..., seed=..., metric_suffixes=...)"
+        )
+    if metric_suffixes is not None and len(metric_suffixes) != num_workers:
+        raise ValueError("Actor env needs one metric suffix per worker")
+    env = env_builder.prepare_actor_env(
+        num_workers=num_workers, seed=seed, metric_suffixes=metric_suffixes
+    )
+    if not isinstance(env, VectorizedEnv):
+        raise ValueError("Prepared actor env must satisfy the VectorizedEnv protocol")
+    env_info = _require_env_info(env.get_info())
+    if _validate_core_env_type(env_info) != "VectorizedEnv":
+        raise ValueError("Prepared actor env metadata must be VectorizedEnv")
+    if env_info["worker_num"] != num_workers:
+        raise ValueError(f"Prepared actor env worker_num must be {num_workers}")
+    return env, env_info
 
 
 def get_worker_env_info(workers, worker_info, include_action_type=False):

@@ -14,6 +14,7 @@ from jaxbl.core.distributed_runtime import (
     ImpalaRolloutNeed,
 )
 from jaxbl.core.env_protocols import (
+    ActorEnvAdapter,
     EnvAdapter,
     EnvInfo,
     EnvironmentLogging,
@@ -29,8 +30,6 @@ from jaxbl.core.env_protocols import (
     make_env_info,
 )
 from jaxbl.core.replay_protocol import (
-    ApeXReplayFactory,
-    ApeXReplayTopology,
     DeviceReplayBuffer,
     LocalReplayNeed,
     PrioritizedReplayBuffer,
@@ -39,7 +38,6 @@ from jaxbl.core.replay_protocol import (
     ReplayBufferFactory,
     ReplayWriter,
     SelfPredictionReplayNeed,
-    SharedPrioritizedReplayNeed,
     WorkerReplayBufferFactory,
 )
 from jaxbl.core.runtime_adapters import (
@@ -111,8 +109,7 @@ __all__ = [
     "TPPO",
     "TQC",
     "XQC",
-    "ApeXReplayFactory",
-    "ApeXReplayTopology",
+    "ActorEnvAdapter",
     "CheckpointStore",
     "CrossQ",
     "DeviceReplayBuffer",
@@ -143,7 +140,6 @@ __all__ = [
     "ReplayBufferFactory",
     "ReplayWriter",
     "SelfPredictionReplayNeed",
-    "SharedPrioritizedReplayNeed",
     "SingleEnv",
     "VectorizedEnv",
     "VectorizedEvalEnv",
