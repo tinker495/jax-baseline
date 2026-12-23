@@ -2,11 +2,7 @@ from __future__ import annotations
 
 import optax
 
-from jax_baselines.optim import (
-    OptimizerFactory,
-    optimizer_reset_by_period,
-    track_optimizer,
-)
+from jaxbl.optim import OptimizerFactory, optimizer_reset_by_period, track_optimizer
 
 
 def _require_contrib_transform(name: str):

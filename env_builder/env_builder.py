@@ -19,7 +19,7 @@ from env_builder.observations import (
     normalize_observation_space,
 )
 from env_builder.seeding import seed_env
-from jax_baselines.core.env_protocols import (
+from jaxbl.core.env_protocols import (
     Env,
     EnvInfo,
     EnvironmentMetadata,
@@ -29,7 +29,7 @@ from jax_baselines.core.env_protocols import (
     SingleEnv,
     VectorizedEnv,
 )
-from jax_baselines.core.runtime_adapters import MetricLogger
+from jaxbl.core.runtime_adapters import MetricLogger
 
 __all__ = [
     "Env",

@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 from flashbax.buffers import prioritised_trajectory_buffer, sum_tree, trajectory_buffer
 
-from jax_baselines.core.replay_protocol import LocalReplayNeed, SelfPredictionReplayNeed
+from jaxbl.core.replay_protocol import LocalReplayNeed, SelfPredictionReplayNeed
 
 
 def _resum_paths(tree, leaf_indexes, valid):

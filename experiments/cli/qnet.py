@@ -14,16 +14,16 @@ from experiments.optimizers import (
     make_batch_scaled_optimizer_factory,
     make_optimizer_factory,
 )
-from jax_baselines.BBF.bbf import BBF
-from jax_baselines.BBF.hl_gauss_bbf import HL_GAUSS_BBF
-from jax_baselines.C51.c51 import C51
-from jax_baselines.C51.hl_gauss_c51 import HL_GAUSS_C51
-from jax_baselines.DQN.dqn import DQN
-from jax_baselines.FQF.fqf import FQF
-from jax_baselines.IQN.iqn import IQN
-from jax_baselines.QRDQN.qrdqn import QRDQN
-from jax_baselines.SPR.hl_gauss_spr import HL_GAUSS_SPR
-from jax_baselines.SPR.spr import SPR
+from jaxbl.BBF.bbf import BBF
+from jaxbl.BBF.hl_gauss_bbf import HL_GAUSS_BBF
+from jaxbl.C51.c51 import C51
+from jaxbl.C51.hl_gauss_c51 import HL_GAUSS_C51
+from jaxbl.DQN.dqn import DQN
+from jaxbl.FQF.fqf import FQF
+from jaxbl.IQN.iqn import IQN
+from jaxbl.QRDQN.qrdqn import QRDQN
+from jaxbl.SPR.hl_gauss_spr import HL_GAUSS_SPR
+from jaxbl.SPR.spr import SPR
 from replay_memory.replay_factory import make_replay_buffer
 
 

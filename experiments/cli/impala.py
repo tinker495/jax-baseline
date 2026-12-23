@@ -10,11 +10,11 @@ from experiments.cli._run import (
     run_distributed_family,
 )
 from experiments.optimizers import make_batch_scaled_optimizer_factory
-from jax_baselines.A2C.impala import IMPALA
-from jax_baselines.IMPALA.worker import Impala_Worker
-from jax_baselines.PPO.impala_ppo import IMPALA_PPO
-from jax_baselines.SPO.impala_spo import IMPALA_SPO
-from jax_baselines.TPPO.impala_tppo import IMPALA_TPPO
+from jaxbl.A2C.impala import IMPALA
+from jaxbl.IMPALA.worker import Impala_Worker
+from jaxbl.PPO.impala_ppo import IMPALA_PPO
+from jaxbl.SPO.impala_spo import IMPALA_SPO
+from jaxbl.TPPO.impala_tppo import IMPALA_TPPO
 from replay_memory.replay_factory import make_impala_worker_buffer
 
 

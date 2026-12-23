@@ -11,8 +11,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jax_baselines.core.env_protocols import EnvironmentMetadata, EvaluationContextEnv
-from jax_baselines.core.runtime_adapters import MetricLogger
+from jaxbl.core.env_protocols import EnvironmentMetadata, EvaluationContextEnv
+from jaxbl.core.runtime_adapters import MetricLogger
 
 
 def metric_leaves(values: Mapping[str, Any]) -> dict[str, Any]:

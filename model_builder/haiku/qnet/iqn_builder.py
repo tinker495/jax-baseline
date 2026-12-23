@@ -1,4 +1,3 @@
-import chex
 import haiku as hk
 import jax
 import jax.numpy as jnp
@@ -35,7 +34,10 @@ class Model(hk.Module):
 
         tau = jnp.expand_dims(tau, axis=1)  # [ batch x 1 x tau]
         costau = jnp.cos(tau * self.pi_mtx)  # [ batch x 128 x tau]
-        chex.assert_shape(costau, (None, 128, tau_shape))
+        if costau.shape[1:] != (128, tau_shape):
+            raise ValueError(
+                f"Expected costau trailing shape (128, {tau_shape}), got {costau.shape}"
+            )
 
         def qnet(feature, costau):  # [ batch x feature], [ batch x 128 ]
             quantile_embedding = hk.Sequential([self.layer(feature_shape[1]), jax.nn.relu])(
@@ -59,7 +61,11 @@ class Model(hk.Module):
         out = jax.vmap(qnet, in_axes=(None, 2), out_axes=2)(
             feature, costau
         )  # [ batch x action x tau ]
-        chex.assert_shape(out, (None, self.action_size[0], tau_shape))
+        if out.shape[1:] != (self.action_size[0], tau_shape):
+            raise ValueError(
+                f"Expected IQN output trailing shape ({self.action_size[0]}, {tau_shape}), "
+                f"got {out.shape}"
+            )
         return out
 
 

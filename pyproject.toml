@@ -3,29 +3,36 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "jax_baselines"
-version = "0.0.1"
-description = "JAX-based reinforcement learning algorithm implementations."
+name = "jaxbl"
+version = "0.1.0.dev0"
+description = "Pure-JAX, NN-backend-agnostic reinforcement learning algorithm core."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "chex",
-    "cpprb",
-    "dm_pix",
-    "flashbax>=0.1.3,<0.2",
-    "flax",
-    "gymnasium",
     "jax",
     "numpy",
     "optax>=0.2.5",
+]
+
+[project.optional-dependencies]
+cuda12 = ["jax[cuda12]"]
+
+[dependency-groups]
+dev = [
+    "pre-commit",
+    "pytest",
+]
+reference = [
+    "cpprb",
+    "flashbax>=0.1.3,<0.2",
+    "flax",
+    "gymnasium",
     "python-dotenv",
     "pyyaml",
     "tensorboardX",
     "tqdm",
 ]
-
-[project.optional-dependencies]
 aim = ["aim"]
 atari = [
     "ale-py",
@@ -34,7 +41,6 @@ atari = [
     "opencv-python",
 ]
 box2d = ["box2d-kengz", "gymnasium[box2d]"]
-cuda12 = ["jax[cuda12]"]
 dashboard = ["setuptools<81", "tensorboard"]
 distributed = ["ray"]
 envpool = ["envpool"]
@@ -43,49 +49,31 @@ mujoco = ["gymnasium[mujoco]"]
 mjlab = ["mjlab>=1.6,<1.7; python_version < '3.14'"]
 other = ["gymnasium[other]"]
 wandb = ["wandb"]
-all = [
-    "aim",
-    "ale-py",
-    "autorom[accept-rom-license]",
-    "box2d-kengz",
-    "dm-haiku",
-    "envpool",
-    "gymnasium[atari,box2d,mujoco,other]",
+all-reference = [
+    { include-group = "reference" },
+    { include-group = "aim" },
+    { include-group = "atari" },
+    { include-group = "box2d" },
+    { include-group = "dashboard" },
+    { include-group = "distributed" },
+    { include-group = "envpool" },
+    { include-group = "haiku" },
+    { include-group = "mujoco" },
+    { include-group = "other" },
+    { include-group = "wandb" },
     "jax[cuda12]",
-    "opencv-python",
-    "ray",
-    "setuptools<81",
-    "tensorboard",
-    "wandb",
-]
-
-[project.scripts]
-qnet = "experiments.cli.qnet:main"
-dpg = "experiments.cli.dpg:main"
-pg = "experiments.cli.pg:main"
-impala = "experiments.cli.impala:main"
-apex-qnet = "experiments.cli.apex_qnet:main"
-apex-dpg = "experiments.cli.apex_dpg:main"
-exp = "experiments.cli.exp:main"
-dashboard = "experiments.cli.dashboard:main"
-
-[dependency-groups]
-dev = [
-    "pre-commit",
-    "pytest",
 ]
 
 [tool.setuptools.packages.find]
-include = ["jax_baselines*", "env_builder*", "experiments*", "model_builder*", "replay_memory*"]
-
-[tool.setuptools.package-data]
-experiments = ["configs/*/*.yaml", "configs/README.md", "configs/models/*.json", "configs/*/README.md"]
+where = ["src"]
+include = ["jaxbl*"]
 
 [tool.uv]
 package = true
+default-groups = ["dev", "reference"]
 conflicts = [
-    [{ extra = "mjlab" }, { extra = "all" }],
-    [{ extra = "mjlab" }, { extra = "other" }],
+    [{ group = "mjlab" }, { group = "all-reference" }],
+    [{ group = "mjlab" }, { group = "other" }],
 ]
 
 [tool.uv.sources]

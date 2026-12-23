@@ -11,9 +11,9 @@ from tensorboardX.summary import hparams
 from tqdm.auto import trange
 
 from experiments.run_metadata import write_run_metadata
-from jax_baselines.core.env_protocols import EvaluationContextEnv, VectorizedEvalEnv
-from jax_baselines.core.eval import run_test_episodes
-from jax_baselines.core.hparams import add_hparams
+from jaxbl.core.env_protocols import EvaluationContextEnv, VectorizedEvalEnv
+from jaxbl.core.eval import run_test_episodes
+from jaxbl.core.hparams import add_hparams
 
 
 def create_run_directory(local_dir: str, experiment_name: str, run_name: str) -> str:

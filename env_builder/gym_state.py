@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 import gymnasium as gym
 import numpy as np
 
-from jax_baselines.core.env_protocols import EvaluationContextEnv
+from jaxbl.core.env_protocols import EvaluationContextEnv
 
 if TYPE_CHECKING:
     from gymnasium.envs.mujoco import MujocoEnv

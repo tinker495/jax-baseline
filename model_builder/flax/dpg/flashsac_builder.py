@@ -4,7 +4,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
-from jax_baselines.math.param_updates import project_unit_norm_params
+from jaxbl.math.param_updates import project_unit_norm_params
 from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.Module import PreProcess, critic_ensemble
 from model_builder.model_config import ACTIVATIONS, ResidualConfig

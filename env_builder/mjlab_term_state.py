@@ -40,7 +40,7 @@ from mjlab.utils.noise.noise_cfg import (
 from mjlab.utils.noise.noise_model import NoiseModel, NoiseModelWithAdditiveBias
 
 from env_builder.mjlab_scene_state import _preserve_tensors
-from jax_baselines.core.env_protocols import EvaluationContextEnv
+from jaxbl.core.env_protocols import EvaluationContextEnv
 
 _ACTION_TYPES = (
     JointPositionAction,

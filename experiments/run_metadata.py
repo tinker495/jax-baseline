@@ -14,8 +14,8 @@ from pathlib import Path
 
 import jax
 
-from jax_baselines.core.env_protocols import EnvInfo
-from jax_baselines.core.training_session import eval_freq_from_count
+from jaxbl.core.env_protocols import EnvInfo
+from jaxbl.core.training_session import eval_freq_from_count
 from model_builder.model_config import MLPConfig, ResidualConfig, model_config_dict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
