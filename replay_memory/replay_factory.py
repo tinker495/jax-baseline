@@ -15,7 +15,6 @@ from jaxbl.core.replay_protocol import (
     ReplayBuffer,
     SelfPredictionReplayNeed,
 )
-from replay_memory.impala_buffers import EpochBuffer
 
 
 class _DeviceSteps:
@@ -97,8 +96,3 @@ def make_apex_replay(need: LocalReplayNeed) -> PrioritizedReplayBuffer:
         alpha=need.priority.alpha,
         eps=need.priority.eps,
     )
-
-
-def make_impala_worker_buffer(local_size: int, *, env_dict: dict) -> EpochBuffer:
-    """Create the rollout buffer of one IMPALA worker, which also keeps ``log_prob``."""
-    return EpochBuffer(local_size, env_dict)

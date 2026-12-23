@@ -119,11 +119,6 @@ class ReplayBufferFactory(Protocol):
         ...
 
 
-class WorkerReplayBufferFactory(Protocol):
-    def __call__(self, local_size: int, *, env_dict: dict, n_s: dict | None = None) -> Any:
-        ...
-
-
 def require_replay_factory(factory: Any, role: str) -> Any:
     """Return ``factory`` or fail fast when composition omitted the adapter."""
     if factory is None:
@@ -132,13 +127,3 @@ def require_replay_factory(factory: Any, role: str) -> Any:
             "experiments/replay_memory adapter composition layer."
         )
     return factory
-
-
-def make_worker_local_replay_buffer(
-    worker_replay_factory: WorkerReplayBufferFactory | None,
-    local_size: int,
-    env_dict: dict,
-    n_s: dict | None,
-) -> Any:
-    factory = require_replay_factory(worker_replay_factory, "WorkerReplayBufferFactory")
-    return factory(local_size, env_dict=env_dict, n_s=n_s)

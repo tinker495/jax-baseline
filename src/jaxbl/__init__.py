@@ -8,11 +8,6 @@ from jaxbl.C51.apex_c51 import APE_X_C51
 from jaxbl.C51.c51 import C51
 from jaxbl.C51.hl_gauss_c51 import HL_GAUSS_C51
 from jaxbl.core.checkpoint_store import CheckpointStore, NoOpCheckpointStore
-from jaxbl.core.distributed_runtime import (
-    DistributedRuntime,
-    ImpalaBatch,
-    ImpalaRolloutNeed,
-)
 from jaxbl.core.env_protocols import (
     ActorEnvAdapter,
     EnvAdapter,
@@ -23,7 +18,6 @@ from jaxbl.core.env_protocols import (
     Observation,
     ObservationSpace,
     PreparedEnvSpec,
-    PreparedWorkerEnvSpec,
     SingleEnv,
     VectorizedEnv,
     VectorizedEvalEnv,
@@ -38,7 +32,6 @@ from jaxbl.core.replay_protocol import (
     ReplayBufferFactory,
     ReplayWriter,
     SelfPredictionReplayNeed,
-    WorkerReplayBufferFactory,
 )
 from jaxbl.core.runtime_adapters import (
     LoggerRun,
@@ -113,15 +106,12 @@ __all__ = [
     "CheckpointStore",
     "CrossQ",
     "DeviceReplayBuffer",
-    "DistributedRuntime",
     "EnvAdapter",
     "EnvInfo",
     "EnvironmentLogging",
     "EnvironmentMetadata",
     "EvaluationContextEnv",
     "FlashSAC",
-    "ImpalaBatch",
-    "ImpalaRolloutNeed",
     "LocalReplayNeed",
     "LoggerRun",
     "MetricLogger",
@@ -133,7 +123,6 @@ __all__ = [
     "ObservationSpace",
     "OptimizerFactory",
     "PreparedEnvSpec",
-    "PreparedWorkerEnvSpec",
     "PrioritizedReplayBuffer",
     "PriorityNeed",
     "ReplayBuffer",
@@ -143,7 +132,6 @@ __all__ = [
     "SingleEnv",
     "VectorizedEnv",
     "VectorizedEvalEnv",
-    "WorkerReplayBufferFactory",
     "__version__",
     "make_env_info",
 ]

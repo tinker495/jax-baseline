@@ -1,6 +1,7 @@
+"""Single-process IMPALA: an actor thread records the rollouts this thread learns from."""
+
 import math
 import statistics
-import time
 from collections import deque
 from collections.abc import Callable
 from typing import Any
@@ -10,18 +11,20 @@ import jax.numpy as jnp
 
 from jaxbl.core.checkpoint_state import ACCheckpointState
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
-from jaxbl.core.distributed_runtime import DistributedRuntime, ImpalaRolloutNeed
-from jaxbl.core.env_info import get_worker_env_info
-from jaxbl.core.hparams import get_hyper_params
-from jaxbl.core.replay_protocol import WorkerReplayBufferFactory, require_replay_factory
-from jaxbl.core.runtime_adapters import make_progress
+from jaxbl.core.env_info import prepare_actor_env
+from jaxbl.core.env_protocols import ActorEnvAdapter
+from jaxbl.core.rollout_stats import TrainingProgress
+from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
+from jaxbl.core.sebulba import Actor, Policy
 from jaxbl.core.seeding import key_gen, set_global_seeds
+from jaxbl.IMPALA.rollouts import ImpalaBatch, RolloutQueue
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.returns import get_vtrace
 from jaxbl.optim import OptimizerFactory, require_optimizer_factory
 
 
 class IMPALA_Family:
+    actor: Callable[..., Any]
     critic: Callable[..., Any]
     _train_step: Callable[..., tuple]
     _run_name = "IMPALA"
@@ -29,9 +32,9 @@ class IMPALA_Family:
 
     def __init__(
         self,
-        workers,
+        env_builder: ActorEnvAdapter,
         model_builder_maker,
-        runtime: DistributedRuntime,
+        num_workers=1,
         buffer_size=0,
         gamma=0.995,
         lamda=0.95,
@@ -49,7 +52,6 @@ class IMPALA_Family:
         policy_kwargs=None,
         seed=None,
         optimizer_factory: OptimizerFactory | None = None,
-        worker_replay_factory: WorkerReplayBufferFactory | None = None,
         checkpoint_store: CheckpointStore | None = None,
     ):
         if use_entropy_adv_shaping and (not math.isfinite(ent_coef) or ent_coef < 0):
@@ -58,10 +60,14 @@ class IMPALA_Family:
             not math.isfinite(entropy_adv_shaping_kappa) or entropy_adv_shaping_kappa <= 1
         ):
             raise ValueError("entropy shaping requires finite entropy_adv_shaping_kappa > 1")
-        self.workers = workers
+        if 0 < buffer_size < sample_size:
+            raise ValueError(
+                f"buffer_size={buffer_size} never holds the sample_size={sample_size} rollouts "
+                "of one update; use 0 to train on every rollout once"
+            )
+        self.env_builder = env_builder
         self.model_builder_maker = model_builder_maker
-        self.worker_replay_factory = worker_replay_factory
-        self.runtime = runtime
+        self.num_workers = num_workers
         self.checkpoint_store = checkpoint_store_or_default(checkpoint_store)
         self.buffer_size = buffer_size
         self.log_interval = log_interval
@@ -87,11 +93,8 @@ class IMPALA_Family:
         self.critic_params = None
         self.optimizer_factory = require_optimizer_factory(optimizer_factory)
         self.optimizer = self._make_optimizer(self.learning_rate)
-        self.model_builder = None
-        self.actor_builder = None
 
         self.get_env_setup()
-        self.get_memory_setup()
 
         # Control model initialization timing across children
         self._init_setup_model = _init_setup_model
@@ -120,16 +123,13 @@ class IMPALA_Family:
         return jnp.mean(jnp.square(targets - self.critic(critic_params, actor_params, key, obses)))
 
     def get_env_setup(self):
-        (
-            self.observation_space,
-            self.action_size,
-            self.env_type,
-            self.action_type,
-        ) = get_worker_env_info(self.workers, self.runtime.worker_info, include_action_type=True)
-        self.worker_num = len(self.workers)
+        self.env, env_info = prepare_actor_env(self.env_builder, self.num_workers, self.seed)
+        self.observation_space = env_info["observation_space"]
+        self.action_size = env_info["action_size"]
+        self.action_type = env_info["action_type"]
         print("observation size : ", self.observation_space)
         print("action size : ", self.action_size)
-        print("worker_size : ", len(self.workers))
+        print("worker_size : ", self.num_workers)
         print("-------------------------------------------------")
 
         self.get_logprob = (
@@ -176,23 +176,12 @@ class IMPALA_Family:
         adv = rho * adv
         return vs, rho, adv
 
-    def get_memory_setup(self):
-        self.buffer = self.runtime.create_impala_buffer(
-            ImpalaRolloutNeed(
-                replay_size=self.buffer_size,
-                actor_num=self.worker_num,
-                observation_space=self.observation_space,
-                discrete=(self.action_type == "discrete"),
-                action_space=self.action_size,
-                sample_size=self.sample_size,
-                seed=self.seed,
-            )
-        )
-
     def setup_model(self):
         pass
 
-    def train_step(self, steps):
+    def train_step(self, batch: ImpalaBatch) -> dict[str, jax.Array]:
+        """Update on one batch and return its ``loss/`` metrics, still on the device."""
+        # Rollout boundary: one explicit upload per learner iteration.
         (
             self.actor_params,
             self.critic_params,
@@ -210,74 +199,40 @@ class IMPALA_Family:
             self.actor_opt_state,
             self.critic_opt_state,
             self._train_key,
-            *jax.device_put(self.buffer.sample()),
+            *jax.device_put(batch),
         )
+        return {
+            "loss/critic_loss": critic_loss,
+            "loss/actor_loss": actor_loss,
+            "loss/entropy_loss": entropy_loss,
+            "loss/mean_rho": rho,
+            "loss/mean_target": targets,
+        }
 
-        if steps % self.log_interval == 0:
-            log_dict = {
-                "loss/critic_loss": critic_loss,
-                "loss/actor_loss": actor_loss,
-                "loss/entropy_loss": entropy_loss,
-                "loss/mean_rho": rho,
-                "loss/mean_target": targets,
-            }
-            self.logger_server.log_trainer(
-                steps, {key: float(value) for key, value in jax.device_get(log_dict).items()}
-            )
-        return critic_loss
+    def _sample_actions(self, actor_params, obses, key):
+        """Actions of all workers with their behavior log-probabilities, and the advanced key."""
+        key, sample_key = jax.random.split(key)
+        output = self.actor(actor_params, None, convert_normalized_obs(obses))
+        if self.action_type == "discrete":
+            log_probs = jnp.log(jax.nn.softmax(output))
+            actions = jax.random.categorical(sample_key, log_probs)[:, None]
+            return actions, jnp.take_along_axis(log_probs, actions, axis=1), key
+        mean, log_std = output
+        noise = jax.random.normal(sample_key, mean.shape, mean.dtype)
+        actions = mean + jnp.exp(log_std) * noise
+        return actions, self.get_logprob_continuous(output, actions, None), key
 
-    def get_actor_builder(self):
-        """Return a worker-side factory for the compiled behavior-action stage.
+    def _make_policy(self) -> Policy:
+        sample_actions = jax.jit(self._sample_actions)
+        key = next(self.key_seq)
 
-        ``sample_action(actor_model, actor_params, obses, key)`` runs inference,
-        sampling and the behavior log-prob in one call and returns the advanced key.
-        """
-        action_type = self.action_type
+        def policy(actor_params, obses, episode_starts):
+            nonlocal key
+            # Env boundary: one explicit upload of the observations, one download of the results.
+            actions, log_probs, key = sample_actions(actor_params, jax.device_put(obses), key)
+            return jax.device_get((actions, log_probs))
 
-        def builder():
-            if action_type == "discrete":
-
-                def sample_action(actor_model, actor_params, obses, key):
-                    key, sample_key = jax.random.split(key)
-                    prob = jax.nn.softmax(
-                        actor_model(actor_params, None, convert_normalized_obs(obses))
-                    )[0]
-                    action = jax.random.categorical(sample_key, jnp.log(prob))
-                    return action, jnp.log(prob[action]), key
-
-                def convert_action(action):
-                    return int(action)
-
-            elif action_type == "continuous":
-
-                def sample_action(actor_model, actor_params, obses, key):
-                    key, sample_key = jax.random.split(key)
-                    mean, log_std = actor_model(actor_params, None, convert_normalized_obs(obses))
-                    std = jnp.exp(log_std)
-                    action = mean + std * jax.random.normal(sample_key, mean.shape, mean.dtype)
-                    return (
-                        action,
-                        -(
-                            0.5
-                            * jnp.sum(
-                                jnp.square((action - mean) / (std + 1e-7)),
-                                axis=-1,
-                                keepdims=True,
-                            )
-                            + jnp.sum(log_std, axis=-1, keepdims=True)
-                            + 0.5
-                            * jnp.log(2 * jnp.pi)
-                            * jnp.asarray(action.shape[-1], dtype=jnp.float32)
-                        ),
-                        key,
-                    )
-
-                def convert_action(action):
-                    return action[0]
-
-            return sample_action, convert_action
-
-        return builder
+        return policy
 
     def run_name_update(self, run_name):
         return run_name
@@ -288,121 +243,66 @@ class IMPALA_Family:
     def learn(
         self,
         total_trainstep,
-        callback=None,
         log_interval=None,
         run_name=None,
-        reset_num_timesteps=True,
-        replay_wrapper=None,
         experiment_name="experiment",
         logger_factory=None,
         progress_factory=None,
     ):
         if log_interval is None:
             log_interval = self._learn_log_interval
-        if run_name is None:
-            run_name = self._run_name
-        run_name = self.run_name_update(run_name)
-        progress_factory = progress_factory or make_progress
-        pbar = progress_factory(total_trainstep, miniters=log_interval)
-
-        logger_server = None
+        run_name = self.run_name_update(self._run_name if run_name is None else run_name)
+        pbar = (progress_factory or make_progress)(total_trainstep, miniters=log_interval)
+        logger = (logger_factory or NoOpLogger)(run_name, experiment_name, self.log_dir, self)
         try:
-            logger_server = self.runtime.create_logger_server(
-                self.log_dir, run_name, experiment_name, logger_factory
-            )
-            self.logger_server = logger_server
-            logger_server.register_hparams(get_hyper_params(self))
-
-            if self.env_type == "SingleEnv":
-                self.learn_SingleEnv(pbar, callback, log_interval)
-
-            self.save_params(logger_server.get_log_dir())
+            with logger as logger_run:
+                self._learn(pbar, log_interval, logger_run)
+                self.save_params(logger_run.get_local_path(""))
         finally:
-            try:
-                if logger_server is not None:
-                    try:
-                        logger_server.last_update()
-                    finally:
-                        logger_server.close()
-            finally:
-                self.runtime.shutdown()
+            logger.close()
 
-    def learn_SingleEnv(self, pbar, callback, log_interval):
-        started_at = time.perf_counter()
+    def _learn(self, pbar, log_interval, logger_run):
+        progress = TrainingProgress()
+        rollouts = RolloutQueue(
+            rollout_size=self.batch_size,
+            num_workers=self.num_workers,
+            buffer_size=self.buffer_size,
+            sample_size=self.sample_size,
+            observation_space=self.observation_space,
+            action_shape=(1,) if self.action_type == "discrete" else tuple(self.action_size),
+            seed=self.seed,
+        )
+        actor = Actor(
+            self.env,
+            self._make_policy(),
+            lambda step: rollouts.add(step, actor.stopping),
+            progress,
+        )
+        # Every recorded step carries its own log-probability, so parameters may change within a
+        # rollout. The first ones are the initial parameters.
+        actor.publish(self.actor_params)
         completed_iterations = 0
-        update_steps = 0
-        stop = self.runtime.create_event()
-        stop.clear()
-        jobs = []
-        try:
-            update = [self.runtime.create_event() for _ in range(self.worker_num)]
-            for u in update:
-                u.set()
-
-            # Workers receive host copies: one explicit download per broadcast.
-            cpu_param = jax.device_get(self.actor_params)
-            param_server = self.runtime.create_param_server(cpu_param)
-
-            worker_replay_factory = require_replay_factory(
-                self.worker_replay_factory, "WorkerReplayBufferFactory"
-            )
-            for idx in range(self.worker_num):
-                jobs.append(
-                    self.workers[idx].run(
-                        self.batch_size,
-                        self.buffer.queue_info(),
-                        worker_replay_factory,
-                        self.model_builder,
-                        self.actor_builder,
-                        param_server,
-                        update[idx],
-                        self.logger_server,
-                        stop,
-                        seed=self.seed + idx,
-                    )
-                )
-
-            print("Start Warmup")
-            while self.buffer.queue_is_empty():
-                time.sleep(1)
-                if stop.is_set():
-                    raise RuntimeError("distributed worker stopped during warmup")
-
-            print("Start Training")
-            self.lossque = deque(maxlen=10)
+        lossque: deque[jax.Array] = deque(maxlen=10)
+        with actor.running():
             for steps in pbar:
-                if stop.is_set():
-                    raise RuntimeError("distributed worker stopped during training")
-                self.lossque.append(self.train_step(steps))
+                actor.raise_if_failed()
+                losses = self.train_step(rollouts.sample(actor.raise_if_failed))
                 completed_iterations = steps + 1
-                update_steps += self._optimizer_updates_per_train_step()
-                if steps % log_interval == 0:
-                    self.logger_server.log_trainer(
-                        steps,
-                        {
-                            "progress/update_steps": update_steps,
-                            "time/elapsed_seconds": time.perf_counter() - started_at,
-                        },
-                    )
-                    losses = [float(x) for x in jax.device_get(tuple(self.lossque))]
-                    pbar.set_description(f"loss : {statistics.fmean(losses):.3f} |")
-
+                progress.update_steps += self._optimizer_updates_per_train_step()
+                lossque.append(losses["loss/critic_loss"])
                 if steps % self.update_freq == 0:
-                    cpu_param = jax.device_get(self.actor_params)
-                    param_server.update_params(cpu_param)
-                    for u in update:
-                        u.set()
-        finally:
-            stop.set()
-            try:
-                self.buffer.clear()
-            finally:
-                self.runtime.wait(jobs, timeout=300)
-                jax.block_until_ready((self.actor_params, self.critic_params))
-                self.logger_server.log_trainer(
-                    completed_iterations,
-                    {
-                        "progress/update_steps": update_steps,
-                        "time/elapsed_seconds": time.perf_counter() - started_at,
-                    },
-                )
+                    actor.publish(self.actor_params)
+                if steps % self.log_interval == 0:
+                    self._log(logger_run, steps, jax.device_get(losses))
+                if steps % log_interval == 0:
+                    self._log(logger_run, steps, actor.metrics.drain())
+                    progress.log(logger_run, steps)
+                    mean_loss = statistics.fmean(map(float, jax.device_get(tuple(lossque))))
+                    pbar.set_description(f"loss : {mean_loss:.3f} |")
+        jax.block_until_ready((self.actor_params, self.critic_params))
+        self._log(logger_run, completed_iterations, actor.metrics.drain())
+        progress.log(logger_run, completed_iterations)
+
+    def _log(self, logger_run, steps, metrics):
+        for key, value in metrics.items():
+            logger_run.log_metric(key, float(value), steps)

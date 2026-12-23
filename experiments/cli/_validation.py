@@ -17,12 +17,10 @@ from model_builder.model_config import (
 )
 
 if TYPE_CHECKING:
-    from experiments.cli._run import DistributedFamilyRunner, FamilyRunner
+    from experiments.cli._run import FamilyRunner
 
 
-def runner_parser(
-    runner: FamilyRunner | DistributedFamilyRunner, *, prog: str | None = None
-) -> ArgumentParser:
+def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentParser:
     parser = ArgumentParser(prog=prog, allow_abbrev=False)
     runner.add_args(parser)
     add_logger_args(parser)
@@ -41,7 +39,7 @@ def runner_parser(
 
 
 def parse_runner_args(
-    runner: FamilyRunner | DistributedFamilyRunner,
+    runner: FamilyRunner,
     argv: list[str] | None = None,
     *,
     prog: str | None = None,

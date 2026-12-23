@@ -11,12 +11,10 @@ class IMPALA(IMPALA_Family):
     _learn_log_interval = 10
 
     def setup_model(self):
-        self.model_builder = self.model_builder_maker(
+        model_builder = self.model_builder_maker(
             self.observation_space, self.action_size, self.action_type, self.policy_kwargs
         )
-        self.actor_builder = self.get_actor_builder()
-
-        self.actor, self.critic, self.actor_params, self.critic_params = self.model_builder(
+        self.actor, self.critic, self.actor_params, self.critic_params = model_builder(
             next(self.key_seq), print_model=True
         )
         self.actor_opt_state = self.optimizer.init(self.actor_params)
@@ -43,14 +41,7 @@ class IMPALA(IMPALA_Family):
         terminateds,
         truncateds,
     ):
-        # ((b x h x w x c), (b x n)) x x -> (x x b x h x w x c), (x x b x n)
-        obses = jax.tree.map(lambda *values: jnp.stack(values), *obses)
-        nxtobses = jax.tree.map(lambda *values: jnp.stack(values), *nxtobses)
-        actions = jnp.stack(actions)
-        mu_log_prob = jnp.stack(mu_log_prob)
-        rewards = jnp.stack(rewards)
-        terminateds = jnp.stack(terminateds)
-        truncateds = jnp.stack(truncateds)
+        # Every array starts with (rollout, step).
         obses = convert_normalized_obs(obses)
         nxtobses = convert_normalized_obs(nxtobses)
         value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(

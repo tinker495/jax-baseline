@@ -5,17 +5,15 @@ from env_builder.env_builder import get_env_builder
 # isort: on
 from experiments.cli._run import (
     AlgoSpec,
-    DistributedFamilyRunner,
+    FamilyRunner,
     actor_critic_policy_kwargs,
-    run_distributed_family,
+    run_sebulba_family,
 )
 from experiments.optimizers import make_batch_scaled_optimizer_factory
 from jaxbl.A2C.impala import IMPALA
-from jaxbl.IMPALA.worker import Impala_Worker
 from jaxbl.PPO.impala_ppo import IMPALA_PPO
 from jaxbl.SPO.impala_spo import IMPALA_SPO
 from jaxbl.TPPO.impala_tppo import IMPALA_TPPO
-from replay_memory.replay_factory import make_impala_worker_buffer
 
 
 def add_args(parser):
@@ -41,16 +39,14 @@ def add_args(parser):
     parser.add_argument("--ent_coef", type=float, default=0.1, help="entropy coefficient")
 
 
-def make_workers(args, runtime):
+def build_env(args):
     env_builder, _ = get_env_builder(args.env)
-    return [
-        runtime.create_worker(Impala_Worker, env_builder, seed=args.seed + i)
-        for i in range(args.worker)
-    ]
+    return env_builder, actor_critic_policy_kwargs(args)
 
 
 def _common(a):
     return {
+        "num_workers": a.worker,
         "gamma": a.gamma,
         "lamda": a.lamda,
         "learning_rate": a.learning_rate,
@@ -63,7 +59,6 @@ def _common(a):
         "rho_max": a.rho_max,
         "log_dir": a.logdir,
         "seed": a.seed,
-        "worker_replay_factory": make_impala_worker_buffer,
     }
 
 
@@ -75,18 +70,16 @@ ALGOS = {
 }
 
 
-IMPALA_RUNNER = DistributedFamilyRunner(
+IMPALA_RUNNER = FamilyRunner(
     add_args=add_args,
-    make_workers=make_workers,
-    policy_kwargs=actor_critic_policy_kwargs,
+    build_env=build_env,
     algos=ALGOS,
     maker_pkg="model_builder.{lib}.ac",
-    ray_cpu_headroom=4,
 )
 
 
 def main(argv=None):
-    run_distributed_family(IMPALA_RUNNER, argv)
+    run_sebulba_family(IMPALA_RUNNER, argv)
     return 0
 
 

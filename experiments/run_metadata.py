@@ -105,11 +105,11 @@ def collect_run_metadata(
 
     lock = PROJECT_ROOT / "uv.lock"
     lock_text = lock.read_text(encoding="utf-8") if lock.is_file() else None
-    distributed = evaluation_env is None
+    rollout_only = evaluation_env is None
     runner = command[0]
     evaluation = (
         {"mode": "rollout_only", "episodes": None, "seed_rule": None}
-        if distributed
+        if rollout_only
         else {
             "mode": "frozen_policy",
             "episodes": args.eval_eps,
@@ -175,7 +175,7 @@ def collect_run_metadata(
         "evaluation": evaluation,
         "measurements": {
             "requested_steps": int(args.steps),
-            "steps_unit": "learner_iterations" if distributed else "environment_step_slots",
+            "steps_unit": "learner_iterations" if rollout_only else "environment_step_slots",
             "progress/env_steps": "training transitions, excluding evaluation and autoreset dummy rows",
             "progress/update_steps": (
                 "performed learner minibatch update rounds; "

@@ -110,14 +110,6 @@ class PreparedEnvSpec:
     env_info: EnvInfo
 
 
-@dataclass(frozen=True)
-class PreparedWorkerEnvSpec:
-    """Adapter-prepared single worker environment plus typed metadata."""
-
-    env: Any
-    env_info: EnvInfo
-
-
 @runtime_checkable
 class EnvAdapter(Protocol):
     """Adapter contract consumed by core algorithms to build train/eval envs."""

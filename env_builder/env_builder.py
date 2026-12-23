@@ -25,7 +25,6 @@ from jaxbl.core.env_protocols import (
     EnvironmentMetadata,
     Observation,
     PreparedEnvSpec,
-    PreparedWorkerEnvSpec,
     SingleEnv,
     VectorizedEnv,
 )
@@ -37,7 +36,6 @@ __all__ = [
     "EnvPoolVectorizedEnv",
     "GymVectorizedEnv",
     "PreparedEnvSpec",
-    "PreparedWorkerEnvSpec",
     "VectorizedEnv",
     "get_env_builder",
     "get_env_info",
@@ -245,17 +243,12 @@ def get_env_builder(
             _close_envs(env, eval_env)
             raise
 
-    def prepare_worker_env(seed=None):
-        env = env_builder(1, seed=seed)
-        return PreparedWorkerEnvSpec(env=env, env_info=_single_env_info(env, env_name))
-
     def prepare_actor_env(num_workers=1, seed=None, metric_suffixes=None):
         if env_backend == "mjlab":
             raise ValueError("Actor threads step Gymnasium or EnvPool environments, not mjlab")
         return make_vector_env(num_workers, seed, metric_suffixes=metric_suffixes)
 
     env_builder.prepare_envs = prepare_envs
-    env_builder.prepare_worker_env = prepare_worker_env
     env_builder.prepare_actor_env = prepare_actor_env
     env_builder.supports_render = True
 
@@ -311,8 +304,7 @@ def _is_envpool_supported(env_name: str) -> bool:
 class EnvPoolVectorizedEnv(VectorizedEnv):
     """High-performance vectorized environment using EnvPool.
 
-    EnvPool provides C++ based parallel environment execution,
-    achieving much higher throughput than Ray-based parallelization.
+    EnvPool steps all environments in C++ threads instead of one Python process each.
 
     Features:
     - Auto-reset: Environments automatically reset when done
