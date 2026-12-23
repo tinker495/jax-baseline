@@ -39,6 +39,16 @@ from jax_baselines.math.jax_utils import convert_normalized_obs
 from jax_baselines.optim import OptimizerFactory, require_optimizer_factory
 
 
+def _host_acting_device():
+    """CPU backend for mirroring small vector actors when training on an accelerator."""
+    if jax.default_backend() == "cpu":
+        return None
+    try:
+        return jax.devices("cpu")[0]
+    except RuntimeError:
+        return None
+
+
 @jax.jit
 def _sample_continuous(mu, std, key):
     return mu + std * jax.random.normal(key, mu.shape, dtype=mu.dtype)
@@ -169,6 +179,12 @@ class Actor_Critic_Policy_Gradient_Family:
         )
         print("memory backend : ", self.memory_backend)
         self.obs_rms_norm = obs_rms_norm
+        self._has_image_obs = any(len(shape) >= 3 for shape in self.observation_space.values())
+        # Host envs with vector observations act on CPU from a mirror refreshed once per
+        # update, avoiding a GPU round-trip on every env step (especially costly under WSL2).
+        self._host_device = None if (obs_rms_norm or self._has_image_obs) else _host_acting_device()
+        self._host_actor_params = None
+        self._host_actor_source = None
         with jax.default_device(self.memory_device):
             self.obs_rms = (
                 RunningMeanStd(epsilon=0.0, shapes=self.observation_space) if obs_rms_norm else None
@@ -180,6 +196,8 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.setup_model()
             # Behavior-policy PRNG carry; drawn after model init so initial params are unchanged.
             self._action_key = next(self.key_seq)
+            if self.memory_device is not None:
+                self._action_key = jax.device_put(self._action_key, self.memory_device)
 
     def save_params(self, path):
         self.checkpoint_store.save(
@@ -213,6 +231,11 @@ class Actor_Critic_Policy_Gradient_Family:
         self.critic_params = jax.device_put(state.critic_params, self.memory_device)
         self.obs_rms = obs_rms
         self.obs_rms_norm = obs_rms is not None
+        self._host_device = (
+            None if (self.obs_rms_norm or self._has_image_obs) else _host_acting_device()
+        )
+        self._host_actor_params = None
+        self._host_actor_source = None
 
     def get_memory_setup(self):
         self.buffer = EpochBuffer(
@@ -285,14 +308,39 @@ class Actor_Critic_Policy_Gradient_Family:
         mu, log_std = self.actor(actor_params, key, convert_normalized_obs(obses))
         return mu, jnp.exp(log_std), log_std
 
+    def _sync_host_actor_params(self):
+        """Mirror ``actor_params`` to the CPU backend when parameter leaf identities change."""
+        leaves = jax.tree.leaves(self.actor_params)
+        source = self._host_actor_source
+        if (
+            source is None
+            or len(source) != len(leaves)
+            or any(new is not old for new, old in zip(leaves, source))
+        ):
+            # Explicit device_get -> device_put satisfies jax.transfer_guard("disallow").
+            self._host_actor_params = jax.device_put(
+                jax.device_get(self.actor_params), self._host_device
+            )
+            self._host_actor_source = leaves
+        return self._host_actor_params
+
     def sample_actions(self, obs, device_env):
         """Run the compiled behavior-action stage once for one env step.
 
-        Returns ``(actions, step_actions, old_policy)``: unclipped actions and the
-        old-policy snapshot for the rollout buffer, and the env-ready actions. The
-        observation enters with one ``device_put``; results leave with one
-        ``device_get`` unless both buffer and env keep device arrays.
+        Returns ``(actions, step_actions, old_policy)``: actions and the old-policy
+        snapshot for the rollout buffer, and env-ready actions. Host vector envs act on
+        a CPU mirror refreshed once per update to avoid per-step accelerator round trips.
         """
+        if self._host_device is not None and not device_env and self.memory_backend == "cpu":
+            host_params = self._sync_host_actor_params()
+            if self._action_key.devices() != {self._host_device}:
+                self._action_key = jax.device_put(
+                    jax.device_get(self._action_key), self._host_device
+                )
+            actions, step_actions, old_policy, self._action_key = self._sample_actions(
+                host_params, jax.device_put(obs, self._host_device), self._action_key
+            )
+            return jax.tree.map(np.asarray, (actions, step_actions, old_policy))
         actions, step_actions, old_policy, self._action_key = self._sample_actions(
             self.actor_params, jax.device_put(obs, self.memory_device), self._action_key
         )
@@ -320,13 +368,17 @@ class Actor_Critic_Policy_Gradient_Family:
 
         Actions stay on device only for envs that return device observations.
         """
+        device_env = isinstance(next(iter(obs.values())), jax.Array)
+        if self._host_device is not None and not device_env and self.obs_rms is None:
+            host_params = self._sync_host_actor_params()
+            return np.asarray(
+                self._eval_actions(host_params, jax.device_put(obs, self._host_device))
+            )
         model_obs = normalize_empirical_observation(obs, self.obs_rms)
         actions = self._eval_actions(
             self.actor_params, jax.device_put(model_obs, self.memory_device)
         )
-        return (
-            actions if isinstance(next(iter(obs.values())), jax.Array) else jax.device_get(actions)
-        )
+        return actions if device_env else jax.device_get(actions)
 
     @jax.jit(static_argnums=0)
     def _eval_actions(self, actor_params, obs):
@@ -404,8 +456,8 @@ class Actor_Critic_Policy_Gradient_Family:
         )
         self.optimizer = self._make_optimizer(schedule)
         with jax.default_device(self.memory_device):
-            self.actor_opt_state = self.optimizer.init(self.actor_params)
-            self.critic_opt_state = self.optimizer.init(self.critic_params)
+            self.actor_opt_state = jax.jit(self.optimizer.init)(self.actor_params)
+            self.critic_opt_state = jax.jit(self.optimizer.init)(self.critic_params)
 
     def run_training_loop(self, ctx):
         with jax.default_device(self.memory_device):
@@ -596,15 +648,20 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.env.step(next_step_actions)
 
             if device_rollout:
-                device_state, transitions, rewards, terminateds, completed, active = (
-                    _device_rollout_step(
-                        device_state,
-                        transitions,
-                        rewards,
-                        terminateds,
-                        truncateds,
-                        vector_autoreset_mask(self.env, terminateds, truncateds, infos),
-                    )
+                (
+                    device_state,
+                    transitions,
+                    rewards,
+                    terminateds,
+                    completed,
+                    active,
+                ) = _device_rollout_step(
+                    device_state,
+                    transitions,
+                    rewards,
+                    terminateds,
+                    truncateds,
+                    vector_autoreset_mask(self.env, terminateds, truncateds, infos),
                 )
                 self.buffer.add(
                     obs,

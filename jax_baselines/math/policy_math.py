@@ -1,3 +1,6 @@
+import math
+import numbers
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -54,6 +57,34 @@ def kl_divergence_continuous(p, q):
     )
 
 
+def parse_ent_coef(ent_coef: str | float | int, *, default_auto: float = 1.0) -> tuple[bool, float]:
+    """Parse ``ent_coef`` into ``(auto_entropy, initial_or_fixed_value)``."""
+    if isinstance(ent_coef, str):
+        if ent_coef == "auto":
+            return True, float(default_auto)
+        if ent_coef.startswith("auto_"):
+            suffix = ent_coef[len("auto_") :]
+            try:
+                value = float(suffix)
+            except ValueError as exc:
+                raise ValueError(f"Invalid value for ent_coef: {ent_coef!r}") from exc
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError("Initial auto ent_coef must be finite and positive")
+            return True, value
+        try:
+            value = float(ent_coef)
+        except ValueError as exc:
+            raise ValueError(f"Invalid value for ent_coef: {ent_coef!r}") from exc
+    elif isinstance(ent_coef, numbers.Real) and not isinstance(ent_coef, bool):
+        value = float(ent_coef)
+    else:
+        raise ValueError(f"Invalid value for ent_coef: {ent_coef!r}")
+
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("Fixed ent_coef must be finite and nonnegative")
+    return False, value
+
+
 def gaussian_log_prob(mu, log_std, actions):
     """Diagonal Gaussian log-density summed over the action axis."""
     std = jnp.exp(log_std)
@@ -75,4 +106,34 @@ def tanh_squash_log_prob(pre_log_prob, pre_actions):
         axis=-1,
         keepdims=True,
     )
+    if pre_log_prob.ndim != correction.ndim or pre_log_prob.shape != correction.shape:
+        raise ValueError(
+            f"pre_log_prob shape {pre_log_prob.shape} must match correction shape {correction.shape}"
+        )
     return pre_log_prob - correction
+
+
+def sample_squashed_gaussian(mu, log_std, key, *, sample_shape=(), bound_actions: bool = True):
+    """Sample diagonal-Gaussian (optionally tanh-squashed) actions and exact float32 log-probs.
+
+    Evaluates ``gaussian_log_prob`` on the quantized ``pre_actions`` sample (matching
+    ``distrax.MultivariateNormalDiag.sample_and_log_prob``) so re-evaluating the same
+    ``pre_actions`` at unchanged parameters yields bit-exact ``log_ratio == 0`` even on
+    saturated policies with small ``std``.
+    """
+    std = jnp.exp(log_std)
+    noise = jax.random.normal(key, (*sample_shape, *mu.shape), dtype=mu.dtype)
+    if sample_shape:
+        lead = (None,) * len(sample_shape)
+        mu = mu[lead]
+        log_std = log_std[lead]
+        std = std[lead]
+    pre_actions = mu + std * noise
+    pre_log_prob = gaussian_log_prob(mu, log_std, pre_actions)
+    if bound_actions:
+        return (
+            jax.nn.tanh(pre_actions),
+            tanh_squash_log_prob(pre_log_prob, pre_actions),
+            pre_actions,
+        )
+    return pre_actions, pre_log_prob, pre_actions

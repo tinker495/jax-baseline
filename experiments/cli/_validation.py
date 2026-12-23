@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from experiments.cli._loggers import add_logger_args
 from experiments.optimizers import select_optimizer
-from jax_baselines.PPOPlus.ppo_plus import parse_ent_coef
+from jax_baselines.math.policy_math import parse_ent_coef
 from model_builder.model_config import (
     DEFAULT_MLP,
     MLPConfig,
@@ -104,18 +104,33 @@ def parse_runner_args(
         "max_grad_norm",
         "desired_kl",
         "ppo_eps",
+        "value_clip",
     } & values.keys():
         if values[name] is not None and values[name] <= 0:
             parser.error(f"--{name} must be positive")
     for name in {"target_entropy_scale", "min_temperature"} & values.keys():
         if values[name] is not None and values[name] < 0:
             parser.error(f"--{name} must be nonnegative")
+    if args.algo == "PPOPlus":
+        if "obs_rms_norm" in values and values["obs_rms_norm"]:
+            parser.error(
+                "--obs_rms_norm is not supported for PPOPlus (LayerNorm is enabled by default)"
+            )
+        if "use_entropy_adv_shaping" in values and values["use_entropy_adv_shaping"]:
+            parser.error("--use_entropy_adv_shaping is not supported for PPOPlus")
     if "ent_coef" in values and args.ent_coef is not None and runner.maker_pkg.endswith(".ac"):
         if args.algo == "PPOPlus":
             try:
-                parse_ent_coef(args.ent_coef)
+                auto_entropy, ent_init = parse_ent_coef(args.ent_coef)
             except ValueError as exc:
                 parser.error(str(exc))
+            if (
+                auto_entropy
+                and "min_temperature" in values
+                and values["min_temperature"] is not None
+                and ent_init < values["min_temperature"]
+            ):
+                parser.error("--ent_coef initial value must be >= --min_temperature for PPOPlus")
         else:
             try:
                 ent_val = float(args.ent_coef)
@@ -123,6 +138,12 @@ def parse_runner_args(
                 parser.error(f"--ent_coef must be a finite float for {args.algo}")
             if not math.isfinite(ent_val):
                 parser.error("--ent_coef must be finite")
+            if (
+                "use_entropy_adv_shaping" in values
+                and values["use_entropy_adv_shaping"]
+                and ent_val < 0
+            ):
+                parser.error("--ent_coef must be nonnegative when --use_entropy_adv_shaping is set")
     if "desired_kl" in values and args.desired_kl is not None:
         if args.algo != "PPO":
             parser.error("--desired_kl is only supported for PPO")

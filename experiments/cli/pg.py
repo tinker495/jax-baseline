@@ -182,17 +182,15 @@ def build_env(args):
     return env_builder, policy_kwargs
 
 
-def _common(a):
+def _pg_base(a):
     return {
         "num_workers": a.worker,
         "eval_eps": a.eval_eps,
         "gamma": a.gamma,
         "learning_rate": a.learning_rate,
         "batch_size": a.batch,
-        "ent_coef": 0.001 if a.ent_coef is None else float(a.ent_coef),
         "obs_rms_norm": a.obs_rms_norm,
         "memory_backend": a.memory_backend,
-        "use_entropy_adv_shaping": a.use_entropy_adv_shaping,
         "log_dir": a.logdir,
         "optimizer_factory": make_optimizer_factory(
             a.optimizer,
@@ -201,6 +199,14 @@ def _common(a):
         ),
         "lr_annealing": a.lr_annealing,
         "seed": a.seed,
+    }
+
+
+def _common(a):
+    return {
+        **_pg_base(a),
+        "ent_coef": 0.001 if a.ent_coef is None else float(a.ent_coef),
+        "use_entropy_adv_shaping": a.use_entropy_adv_shaping,
     }
 
 
@@ -226,13 +232,9 @@ def _ppo_build(a):
 
 def _ppo_plus_build(a):
     return {
-        "num_workers": a.worker,
-        "eval_eps": a.eval_eps,
-        "gamma": a.gamma,
+        **_pg_base(a),
         "lamda": a.lamda,
-        "learning_rate": a.learning_rate,
         "critic_learning_rate": a.critic_learning_rate,
-        "batch_size": a.batch,
         "minibatch_size": a.mini_batch,
         "critic_batch_size": a.critic_batch,
         "epoch_num": a.epoch_num,
@@ -250,22 +252,12 @@ def _ppo_plus_build(a):
         "on_policy_critic": a.on_policy_critic,
         "gae_normalize": a.gae_normalize,
         "gae_normalize_scope": a.gae_normalize_scope,
-        "obs_rms_norm": a.obs_rms_norm,
-        "memory_backend": a.memory_backend,
-        "log_dir": a.logdir,
-        "optimizer_factory": make_optimizer_factory(
-            a.optimizer,
-            eps=a.optimizer_eps,
-            grad_max=a.max_grad_norm,
-        ),
         # Paper clips actor gradients only so unnormalized Q-critic targets are not throttled.
         "critic_optimizer_factory": make_optimizer_factory(
             a.optimizer,
             eps=a.optimizer_eps,
             grad_max=None,
         ),
-        "lr_annealing": a.lr_annealing,
-        "seed": a.seed,
     }
 
 

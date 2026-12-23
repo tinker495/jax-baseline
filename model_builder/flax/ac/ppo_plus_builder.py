@@ -81,6 +81,11 @@ class Critic(nn.Module):
 def model_builder_maker(observation_space, action_size, action_type, policy_kwargs):
     if action_type != "continuous":
         raise ValueError("PPOPlus only supports continuous action spaces")
+    for key, shape in observation_space.items():
+        if len(shape) not in (1, 3):
+            raise ValueError(
+                f"PPOPlus only supports 1D vector or 3D image observations; got {key!r} with shape {shape}"
+            )
 
     options = {} if policy_kwargs is None else dict(policy_kwargs)
     use_layer_norm = options.pop("use_layer_norm", True)
@@ -90,8 +95,14 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
         raise ValueError("use_layer_norm must be a bool")
     if type(num_critics) is not int or num_critics < 1:
         raise ValueError("num_critics must be a positive integer")
-    if not math.isfinite(final_fc_init_scale) or final_fc_init_scale <= 0:
-        raise ValueError("final_fc_init_scale must be finite and positive")
+    if (
+        isinstance(final_fc_init_scale, bool)
+        or not isinstance(final_fc_init_scale, (int, float))
+        or not math.isfinite(final_fc_init_scale)
+        or final_fc_init_scale <= 0
+    ):
+        raise ValueError("final_fc_init_scale must be a finite positive number")
+    final_fc_init_scale = float(final_fc_init_scale)
 
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
         options,

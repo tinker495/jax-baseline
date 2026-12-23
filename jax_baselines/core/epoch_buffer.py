@@ -29,9 +29,17 @@ def _per_worker(value, dtype, worker_size):
     return xp.asarray(value, dtype).reshape(worker_size)
 
 
+_GPU_STACK_CHUNK = 64
+
+
 @jax.jit
 def _stack_transitions(transitions: list[EpochBatch]) -> EpochBatch:
     return jax.tree.map(lambda *values: jnp.stack(values, axis=1), *transitions)
+
+
+@jax.jit
+def _concat_chunks(chunks: list[EpochBatch]) -> EpochBatch:
+    return jax.tree.map(lambda *values: jnp.concatenate(values, axis=1), *chunks)
 
 
 class EpochBuffer:
@@ -104,12 +112,16 @@ class EpochBuffer:
                     value.shape != (self.worker_size, *self.action_shape) for value in distribution
                 ):
                     raise ValueError("Expected old-policy mean and log std with the action shape")
-            elif (
-                distribution.ndim != 2
-                or distribution.shape[0] != self.worker_size
-                or distribution.shape[1] < 1
+            elif distribution.shape != (self.worker_size, *self.action_shape) and not (
+                self.action_shape == (1,)
+                and distribution.ndim == 2
+                and distribution.shape[0] == self.worker_size
+                and distribution.shape[1] >= 1
             ):
-                raise ValueError("Expected old-policy probabilities with shape (workers, actions)")
+                raise ValueError(
+                    "Expected old-policy payload with action shape "
+                    f"{(self.worker_size, *self.action_shape)} or discrete probabilities (workers, actions)"
+                )
         transition: EpochBatch = {
             "obses": obs_t,
             "actions": action,
@@ -157,7 +169,15 @@ class EpochBuffer:
             transitions: EpochBatch = jax.tree.map(
                 lambda *values: np.stack(values, axis=1), *self._transitions
             )
-        else:
+        elif len(self._transitions) <= _GPU_STACK_CHUNK:
             transitions = _stack_transitions(self._transitions)
+        else:
+            # Chunk long GPU rollouts so XLA compiles a bounded-arity stack kernel rather
+            # than tracing thousands of per-step leaves into one giant HLO function.
+            chunks = [
+                _stack_transitions(self._transitions[i : i + _GPU_STACK_CHUNK])
+                for i in range(0, len(self._transitions), _GPU_STACK_CHUNK)
+            ]
+            transitions = _concat_chunks(chunks)
         self._transitions.clear()
         return transitions

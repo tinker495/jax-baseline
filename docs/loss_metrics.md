@@ -36,9 +36,10 @@ PPOPlus는 `pg` 계열이지만 off-policy Q-critic 앙상블과 자동 entropy 
 학습하므로, PG 지표(`critic_loss`, `actor_loss`, `approx_kl`, `clip_fraction`,
 `explained_variance`, `value_mean/std`, `mean_target`, `target_std`, `advantage_mean/std`,
 `policy_std_*`, `log_std_*`)에 더해 critic 지표(`criticN_loss`, `qN_mean/std/min/max`,
-`targets`, `target_min/max`, `td_signed_mean/abs_mean/abs_p95`, `tdN_*`, `q_disagreement`)와
-entropy 지표(`entropy`, `policy_target_entropy`, `entropy_gap`, `ent_coef`, `ent_coef_loss`) 및
-`optim/actor_*`, `optim/critic_*`, `optim/ent_coef_*`를 epoch 평균으로 기록한다.
+`critic_targets`, `critic_target_std/min/max`, `td_signed_mean/abs_mean/abs_p95`, `tdN_*`,
+`q_disagreement`)와 entropy 지표(`entropy`, `policy_target_entropy`, `entropy_gap`, `ent_coef`,
+`ent_coef_loss`) 및 `optim/actor_*`, `optim/critic_*`, `optim/ent_coef_*`를 epoch 평균으로
+기록한다.
 
 ## DPG
 
