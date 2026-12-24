@@ -39,7 +39,7 @@ The [README](README.md#installation) explains the dependency groups and GPU supp
    uv run python -m experiments.cli.exp experiments/configs/<category>/<name>.yaml --dry-run
    ```
 
-The repository currently has no checked-in test suite or CI workflow, so describe in the pull request what you ran and what you saw.
+[CI](.github/workflows/ci.yml) runs on every pull request and on pushes to `main`. It covers the lint hooks, the imports of `src/jaxbl/`, relative Markdown links, `uv.lock`, a dry run of every sweep, and short CPU training runs with `--strict_transfers`. It does not check learning performance, GPU runs, or the optional dependency groups, and the repository has no checked-in test suite. Describe in the pull request what you ran beyond CI and what you saw.
 
 ## Design Constraints
 
