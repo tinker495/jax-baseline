@@ -6,6 +6,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 
 from jaxbl.core.env_protocols import EnvAdapter
@@ -147,10 +148,8 @@ class DDPG(Deterministic_Policy_Gradient_Family):
         # after learning_starts, so the schedule step is carried on device from here.
         self._exploration_steps, self._exploration_step = jax.device_put(
             (
-                jnp.asarray(int(self.exploration_fraction * total_timesteps), dtype=jnp.int32),
-                jnp.asarray(
-                    self.learning_starts // self.worker_size * self.worker_size, dtype=jnp.int32
-                ),
+                np.int32(int(self.exploration_fraction * total_timesteps)),
+                np.int32(self.learning_starts // self.worker_size * self.worker_size),
             ),
             self.memory_device,
         )
