@@ -33,7 +33,7 @@ class NoopResetEnv(gym.Wrapper):
 
     def reset(self, **kwargs):
         self.env.reset(**kwargs)
-        noops = np.random.randint(1, self.noop_max + 1)
+        noops = self.np_random.integers(1, self.noop_max + 1)
         assert noops > 0
         obs = None
         for _ in range(noops):
