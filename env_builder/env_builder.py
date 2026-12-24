@@ -218,7 +218,8 @@ def get_env_builder(
                 reuse_for_eval=reuse_for_eval and render_mode is None,
                 share_actor_obs=share_actor_obs,
             )
-        if worker > 1:
+        # EnvPool only has vector environments, so one worker is a batch of one.
+        if worker > 1 or env_backend == "envpool":
             return make_vector_env(
                 worker,
                 seed,
@@ -263,9 +264,7 @@ def get_env_builder(
                 else env_builder(
                     num_workers,
                     seed=eval_seed,
-                    render_mode="rgb_array"
-                    if env_backend == "envpool" and num_workers > 1
-                    else None,
+                    render_mode="rgb_array" if env_backend == "envpool" else None,
                 )
             )
             return PreparedEnvSpec(
@@ -582,10 +581,7 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
 
 
 class GymVectorizedEnv(VectorizedEnv):
-    """Fallback vectorized environment using gymnasium's native vectorization.
-
-    Used when EnvPool doesn't support the requested environment.
-    """
+    """Vectorized environment that steps one Gymnasium environment per process."""
 
     def __init__(
         self,
