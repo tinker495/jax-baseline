@@ -1,6 +1,7 @@
 import random
+import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from importlib.util import find_spec
 from typing import Any, Literal
@@ -580,6 +581,35 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
         return normalize_observation_space(obs_space, self._observation_key)
 
 
+class _AsyncVectorEnv(gym.vector.AsyncVectorEnv):
+    """Gymnasium's vector environment, with a close that survives the death of a worker."""
+
+    def close_extras(self, timeout: float | None = None, terminate: bool = False) -> None:
+        """Stop every worker, and kill those still running after ``timeout`` (default 5) seconds.
+
+        Gymnasium waits for answers over the pipes, but a dead worker never answers, and the
+        answers of the others may have been read before its death was noticed. A live worker
+        finishes its pending call, takes the close command and exits, so wait for the exits.
+        """
+        if terminate:
+            timeout = 0
+        else:
+            for pipe in self.parent_pipes:
+                # Gymnasium drops the pipe of a worker that raised.
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.send(("close", None))
+        deadline = time.monotonic() + (5 if timeout is None else timeout)
+        for process in self.processes:
+            process.join(max(0, deadline - time.monotonic()))
+            if process.is_alive():
+                process.kill()
+                process.join()
+        for pipe in self.parent_pipes:
+            if pipe is not None:
+                pipe.close()
+
+
 class GymVectorizedEnv(VectorizedEnv):
     """Vectorized environment that steps one Gymnasium environment per process."""
 
@@ -634,7 +664,7 @@ class GymVectorizedEnv(VectorizedEnv):
             return _make
 
         # Shared evaluation keeps NEXT_STEP reset state in the snapshotted wrapper.
-        self.env = gym.vector.AsyncVectorEnv(
+        self.env = _AsyncVectorEnv(
             [make_env(index) for index in range(worker_num)],
             context="spawn",
             autoreset_mode=(
