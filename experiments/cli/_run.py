@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import warnings
 from argparse import ArgumentParser, Namespace
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -16,7 +17,12 @@ from experiments.cli._common import load_runtime_env
 from experiments.cli._loggers import resolve_logger_factory
 from experiments.cli._validation import parse_runner_args
 from experiments.run_metadata import collect_run_metadata
-from experiments.runtime_adapters import headless_test, make_progress, record_and_test
+from experiments.runtime_adapters import (
+    headless_test,
+    make_progress,
+    missing_video_groups,
+    record_and_test,
+)
 from jaxbl.core.hparams import get_hyper_params
 from model_builder.model_config import load_model_config
 
@@ -135,6 +141,15 @@ def run_family(runner: FamilyRunner, argv=None):
             shared_evaluation_env=agent.env is agent.eval_env,
             algorithm_parameters=get_hyper_params(agent),
         )
+        if test_fn is record_and_test:
+            missing = missing_video_groups(get_env_info(agent.eval_env, args.env))
+            if missing:
+                warnings.warn(
+                    f"The final test will not record video: {', '.join(missing)} not installed. "
+                    f"To record it, run: uv sync --group {' --group '.join(missing.values())}",
+                    stacklevel=2,
+                )
+                test_fn = headless_test
         with _transfer_guard(args):
             agent.learn(
                 int(args.steps),

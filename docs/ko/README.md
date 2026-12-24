@@ -46,27 +46,28 @@ python -m pip install .
 
 ### 레퍼런스 runner
 
-`uv sync`는 코어와 함께 `dev`, `reference` 의존성 그룹을 `.venv`에 설치합니다. 이때 `ferrb`를 소스에서 빌드하므로 [Rust 툴체인](https://rustup.rs/) 1.93 이상이 필요합니다.
+`uv sync`는 코어와 함께 `dev`, `reference` 의존성 그룹을 `.venv`에 설치합니다. 이때 `ferrb`를 소스에서 빌드하므로 [Rust 툴체인](https://rustup.rs/) 1.93 이상이 필요합니다. 이 기본 그룹만으로 `CartPole-v1`, `Pendulum-v1` 같은 Gymnasium 고전 제어 환경을 학습할 수 있으며, APE-X와 IMPALA도 마찬가지입니다.
 
-환경을 쓰려면 그룹을 추가해야 합니다. 고전 제어, Box2D, Atari, MuJoCo를 쓸 때는 다음과 같이 설치합니다.
+다른 환경과 선택 기능을 쓰려면 그룹을 추가해야 합니다. Box2D, Atari, MuJoCo 환경을 추가하고 테스트 영상을 녹화하려면 다음과 같이 설치합니다.
 
 ```bash
 uv sync --group atari --group box2d --group mujoco --group other
 ```
 
-| 그룹            | 필요한 경우                                                                         |
-| --------------- | ----------------------------------------------------------------------------------- |
-| `atari`         | Atari뿐 아니라 모든 Gymnasium 환경. 어댑터가 Atari wrapper를 import하기 때문입니다. |
-| `box2d`         | Box2D 환경, 고전 제어 환경의 렌더링                                                 |
-| `mujoco`        | Gymnasium MuJoCo 환경                                                               |
-| `other`         | `qnet`, `dpg`, `pg`가 학습 뒤에 녹화하는 테스트 영상                                |
-| `envpool`       | `--env_backend envpool`                                                             |
-| `mjlab`         | `--env_backend mjlab`. Python 3.14 미만이 필요합니다.                               |
-| `haiku`         | `--model_lib haiku`                                                                 |
-| `wandb`, `aim`  | `--logger wandb`, `--logger aim`                                                    |
-| `dashboard`     | TensorBoard 뷰어                                                                    |
-| `all-reference` | `mjlab`을 제외한 위의 모든 그룹과 CUDA 12용 JAX                                     |
+| 그룹            | 필요한 경우                                            |
+| --------------- | ------------------------------------------------------ |
+| `atari`         | Atari 환경                                             |
+| `box2d`         | Box2D 환경, 테스트 영상에 쓰는 고전 제어 환경의 렌더링 |
+| `mujoco`        | Gymnasium MuJoCo 환경                                  |
+| `other`         | `qnet`, `dpg`, `pg`가 학습 뒤에 녹화하는 테스트 영상   |
+| `envpool`       | `--env_backend envpool`                                |
+| `mjlab`         | `--env_backend mjlab`. Python 3.14 미만이 필요합니다.  |
+| `haiku`         | `--model_lib haiku`                                    |
+| `wandb`, `aim`  | `--logger wandb`, `--logger aim`                       |
+| `dashboard`     | TensorBoard 뷰어                                       |
+| `all-reference` | `mjlab`을 제외한 위의 모든 그룹과 CUDA 12용 JAX        |
 
+- **테스트 영상:** `qnet`, `dpg`, `pg`는 최종 테스트를 녹화합니다. 녹화에 필요한 패키지가 없으면 학습 전에 설치 명령을 담은 경고를 출력하고, 테스트를 녹화 없이 실행합니다.
 - **NVIDIA GPU:** `--extra cuda12`를 추가합니다. extra는 이것 하나뿐이고 나머지는 모두 의존성 그룹입니다.
 - **mjlab:** `other`, `all-reference`와 함께 설치할 수 없습니다. [mjlab 안내](mjlab.md)를 따릅니다.
 - **Atari ROM:** 처음 Atari를 실행하기 전에 AutoROM으로 라이선스에 동의합니다.
