@@ -4,6 +4,8 @@ import optax
 
 from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
+from jaxbl.math.param_updates import add_shared_critic_grad
+from jaxbl.math.policy_math import categorical_entropy
 
 
 class IMPALA(IMPALA_Family):
@@ -96,9 +98,10 @@ class IMPALA(IMPALA_Family):
         (_, (actor_loss, entropy_loss)), actor_grad = jax.value_and_grad(
             self._actor_loss, has_aux=True
         )(actor_params, obses, actions, adv, key)
-        critic_loss, critic_grad = jax.value_and_grad(self._critic_loss)(
-            critic_params, actor_params, obses, vs, key
-        )
+        critic_loss, (critic_grad, shared_grad) = jax.value_and_grad(
+            self._critic_loss, argnums=(0, 1)
+        )(critic_params, actor_params, obses, vs, key)
+        actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
         # IMPALA never logs optimizer norms, so updates skip those reductions.
         actor_updates, actor_opt_state = self.optimizer.update(
             actor_grad, actor_opt_state, params=actor_params, diagnostics=False
@@ -123,8 +126,8 @@ class IMPALA(IMPALA_Family):
 
     def _actor_loss_discrete(self, actor_params, obses, actions, adv, key):
         logit = self.actor(actor_params, key, obses)
-        prob, log_prob = self.get_logprob(logit, actions, key, out_prob=True)
-        entropy_h = -jnp.sum(prob * jnp.log(jnp.maximum(prob, 1e-8)), axis=-1, keepdims=True)
+        log_probs, log_prob = self.get_logprob(logit, actions, key, out_prob=True)
+        entropy_h = categorical_entropy(log_probs)
         if self.use_entropy_adv_shaping:
             psi_h = jnp.minimum(
                 self.ent_coef * entropy_h, jnp.abs(adv) / self.entropy_adv_shaping_kappa

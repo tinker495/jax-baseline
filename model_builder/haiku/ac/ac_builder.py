@@ -92,7 +92,7 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
             )
         )
         actor_fn = actor.apply
-        critic_fn = get_critic_apply_fn(critic.apply, shared.apply)
+        critic_fn = get_critic_apply_fn(critic.apply, shared.apply, train_shared=True)
         if key is not None:
             actor_key, critic_key = jax.random.split(key)
             observation = dummy_observation(observation_space)

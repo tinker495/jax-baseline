@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 
 from jaxbl.IMPALA.surrogate_base import SurrogateIMPALA
-from jaxbl.math.policy_math import bounded_policy_ratio
+from jaxbl.math.policy_math import bounded_policy_ratio, categorical_entropy
 
 
 class IMPALA_SPO(SurrogateIMPALA):
@@ -11,9 +11,9 @@ class IMPALA_SPO(SurrogateIMPALA):
 
     def _actor_loss_discrete(self, actor_params, obses, actions, mu_prob, pi_prob, adv, key):
         logit = self.actor(actor_params, key, obses)
-        prob, log_prob = self.get_logprob(logit, actions, key, out_prob=True)
+        log_probs, log_prob = self.get_logprob(logit, actions, key, out_prob=True)
         # Paper's entropy: H = -sum(p * log(p)) >= 0
-        entropy_h = -jnp.sum(prob * jnp.log(jnp.maximum(prob, 1e-8)), axis=-1, keepdims=True)
+        entropy_h = categorical_entropy(log_probs)
         if self.use_entropy_adv_shaping:
             # Paper's shaping: psi(H) = min(alpha * H, |A| / kappa) >= 0
             psi_h = jnp.minimum(

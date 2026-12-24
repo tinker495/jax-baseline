@@ -59,6 +59,8 @@ Normalizing observations with a running mean and standard deviation is independe
 
 The setting in `actor_model` applies to `actor_` images and shared `unified_` images. The setting in `critic_model` applies to `critic_` images, which only the critic sees. The actor produces the embedding of shared images, and the critic uses the same embedding.
 
+Which losses train the encoder of shared images depends on the family. In `pg` and `impala`, the critic loss trains it together with the actor loss, weighted by `--val_coef` (default 0.25). In `dpg`, the critic loss does not train it.
+
 ## Paths, Input, and Output
 
 `exp` resolves every relative model path against **the directory that contains the YAML file**. The same rule applies to overrides such as `--set actor_model=...`. When you run `pg`, `dpg`, `qnet`, `impala`, `apex_dpg`, or `apex_qnet` directly, paths are resolved against the current directory.

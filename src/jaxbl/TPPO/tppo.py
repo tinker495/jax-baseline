@@ -8,8 +8,10 @@ from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
 from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
+from jaxbl.math.param_updates import add_shared_critic_grad
 from jaxbl.math.policy_math import (
     bounded_policy_ratio,
+    categorical_entropy,
     kl_divergence_continuous,
     kl_divergence_discrete,
 )
@@ -194,9 +196,10 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
                     adv,
                     use_key,
                 )
-                c_loss, critic_grad = jax.value_and_grad(self._critic_loss)(
-                    critic_params, actor_params, obs, old_value, target, use_key
-                )
+                c_loss, (critic_grad, shared_grad) = jax.value_and_grad(
+                    self._critic_loss, argnums=(0, 1)
+                )(critic_params, actor_params, obs, old_value, target, use_key)
+                actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
                 actor_updates, actor_opt_state = self.optimizer.update(
                     actor_grad, actor_opt_state, params=actor_params, diagnostics=diagnostics
                 )
@@ -267,11 +270,11 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
         adv,
         key,
     ):
-        prob, log_prob = self.get_logprob(
+        log_probs, log_prob = self.get_logprob(
             self.actor(actor_params, key, obses), actions, key, out_prob=True
         )
         # Paper's entropy: H = -sum(p * log(p)) >= 0
-        entropy_h = -jnp.sum(prob * jnp.log(jnp.maximum(prob, 1e-8)), axis=-1, keepdims=True)
+        entropy_h = categorical_entropy(log_probs)
         if self.use_entropy_adv_shaping:
             # Paper's shaping: psi(H) = min(alpha * H, |A| / kappa) >= 0
             psi_h = jnp.minimum(
@@ -281,7 +284,7 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
         adv = jax.lax.stop_gradient(adv)
 
         ratio = bounded_policy_ratio(log_prob - old_act_prob)
-        kl = jax.vmap(kl_divergence_discrete)(old_prob, prob)
+        kl = jax.vmap(kl_divergence_discrete)(old_prob, log_probs)
         actor_loss = -jnp.mean(
             adv * ratio
             - self.kl_coef

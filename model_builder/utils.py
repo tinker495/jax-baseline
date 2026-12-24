@@ -34,11 +34,17 @@ def dummy_observation(space):
     return {key: np.zeros((1, *shape), dtype=np.float32) for key, shape in space.items()}
 
 
-def get_critic_apply_fn(critic_apply, shared_preproc_apply):
+def get_critic_apply_fn(critic_apply, shared_preproc_apply, *, train_shared=False):
+    """Critic that reads the image features of the actor's CNN.
+
+    ``train_shared`` lets a critic loss reach that CNN through ``actor_params``. Otherwise the
+    features are constants to every loss that calls the critic.
+    """
+
     def apply_fn(critic_params, actor_params, key, observations, *args):
-        shared_features = jax.lax.stop_gradient(
-            shared_preproc_apply(actor_params, key, observations)
-        )
+        shared_features = shared_preproc_apply(actor_params, key, observations)
+        if not train_shared:
+            shared_features = jax.lax.stop_gradient(shared_features)
         return critic_apply(critic_params, key, observations, shared_features, *args)
 
     return apply_fn
