@@ -1,5 +1,4 @@
 import random
-import warnings
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
@@ -315,20 +314,14 @@ def _get_envpool_env_id(env_name: str) -> str:
 
 
 def _is_envpool_supported(env_name: str) -> bool:
-    """Return True if EnvPool has a spec for ``env_name``.
-
-    A missing envpool install is surfaced (it silently disables the fast path);
-    an unknown env id is the expected "not supported" outcome and stays quiet.
-    """
+    """Return True if EnvPool has a spec for ``env_name``."""
     try:
         import envpool
-    except ImportError:
-        warnings.warn(
-            "envpool is not installed; vectorized envs use the slower gymnasium "
-            "AsyncVectorEnv. Install envpool to enable the fast path.",
-            stacklevel=2,
-        )
-        return False
+    except ImportError as exc:
+        raise ImportError(
+            f"env_backend='envpool' needs the 'envpool' dependency group ({exc}); "
+            "install it with: uv sync --group envpool"
+        ) from exc
     try:
         envpool.make_spec(_get_envpool_env_id(env_name))
         return True

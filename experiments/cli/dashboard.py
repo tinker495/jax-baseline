@@ -9,7 +9,7 @@ dashboard server:
 - ``wandb``       -> cloud-hosted; prints how to view online / sync offline runs.
 
 Unknown arguments are forwarded to the underlying viewer, e.g.
-``uv run dashboard --port 7000 --reload_interval 5``.
+``uv run python -m experiments.cli.dashboard --port 7000 --reload_interval 5``.
 """
 
 from __future__ import annotations
