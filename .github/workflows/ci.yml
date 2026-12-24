@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  UV_VERSION: "0.13.7"
+
+jobs:
+  lint-and-purity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Install the locked development tools
+        run: uv sync --locked --only-group dev
+      - name: Check formatting and lint (black, isort, flake8, mdformat)
+        run: uv run --no-sync pre-commit run --all-files --show-diff-on-failure
+      - name: Check that the core imports only the standard library, jax, numpy and optax
+        run: uv run --no-sync python scripts/check_core_imports.py
+      - name: Check relative Markdown links
+        run: uv run --no-sync python scripts/check_markdown_links.py
+
+  cli-and-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      JAX_PLATFORMS: cpu
+      SDL_VIDEODRIVER: dummy
+      SMOKE_ARGS: --strict_transfers --logger tensorboard --logdir /tmp/ci_smoke
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Check that uv.lock matches pyproject.toml
+        run: uv lock --check
+      - name: Install the default dependency groups
+        run: uv sync --locked
+      - name: Dry-run every experiment config
+        run: |
+          for config in experiments/configs/*/*.yaml; do
+            echo "== $config"
+            uv run --no-sync python -m experiments.cli.exp "$config" --dry-run
+          done
+      - name: Smoke DQN on CartPole-v1
+        run: >-
+          uv run --no-sync python -m experiments.cli.qnet --algo DQN --env CartPole-v1
+          --steps 300 --learning_starts 100 --batch 32 --eval_num 1 --eval_eps 1
+          --log_interval 100 $SMOKE_ARGS
+      - name: Smoke DDPG on Pendulum-v1
+        run: >-
+          uv run --no-sync python -m experiments.cli.dpg --algo DDPG --env Pendulum-v1
+          --steps 300 --learning_starts 100 --batch 32 --eval_num 1 --eval_eps 1
+          --log_interval 100 $SMOKE_ARGS
+      - name: Smoke SAC on Pendulum-v1
+        run: >-
+          uv run --no-sync python -m experiments.cli.dpg --algo SAC --env Pendulum-v1
+          --steps 300 --learning_starts 100 --batch 32 --eval_num 1 --eval_eps 1
+          --log_interval 100 $SMOKE_ARGS
+      - name: Smoke PPO on CartPole-v1
+        run: >-
+          uv run --no-sync python -m experiments.cli.pg --algo PPO --env CartPole-v1
+          --steps 512 --batch 64 --mini_batch 32 --eval_num 1 --eval_eps 1
+          --log_interval 128 $SMOKE_ARGS
+      - name: Smoke APE-X TD3 on Pendulum-v1
+        run: >-
+          uv run --no-sync python -m experiments.cli.apex_dpg --algo TD3 --env Pendulum-v1
+          --worker 2 --steps 100 --learning_starts 200 --batch_num 2 --batch_size 32
+          --buffer_size 1000 $SMOKE_ARGS
+      - name: Smoke IMPALA PPO on CartPole-v1
+        run: >-
+          uv run --no-sync python -m experiments.cli.impala --algo PPO --env CartPole-v1
+          --worker 2 --batch 32 --sample_size 8 --steps 100 $SMOKE_ARGS
