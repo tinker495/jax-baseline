@@ -150,16 +150,17 @@ The speed comes from how each step is executed:
   - The flashbax GPU replay fuses sample → batch preparation → updates into one call, and record → episode statistics → add into another.
   - The update pulse is dispatched after the action and before the simulator step, so it overlaps the simulator. The replay rows and the reward normalizer it reads lag by one vector step.
   - Metrics are logged every 100 vector steps (`log_interval: 102400`).
-- **Persistent compilation cache** (`~/.cache/jax_baselines/xla`): repeated runs skip recompiling the update step.
+- **Persistent compilation cache** (`~/.cache/jaxbl/xla`): repeated runs skip recompiling the update step.
 
 ## Reproduce
 
 ```bash
-uv run exp experiments/configs/mujoco/flashsac_humanoid.yaml --set seed=0 --set logger=tensorboard
-uv run exp experiments/configs/mjlab/flashsac_mjlab_g1.yaml --set seed=0 --set eval_eps=1024 --set env_share_actor_obs=true --set logger=tensorboard
-uv run python docs/make_plot_flashsac.py
+uv run --no-sync python -m experiments.cli.exp experiments/configs/mujoco/flashsac_humanoid.yaml --set seed=0 --set logger=tensorboard
+uv run --no-sync python -m experiments.cli.exp experiments/configs/mjlab/flashsac_mjlab_g1.yaml --set seed=0 --set eval_eps=1024 --set env_share_actor_obs=true --set logger=tensorboard
+uv run --no-sync python docs/make_plot_flashsac.py
 ```
 
+- The two runs need different dependency groups, so `--no-sync` keeps the environment you installed. See [Installation](../README.md#installation) for Humanoid and the [mjlab guide](../experiments/configs/mjlab/README.md) for mjlab. The plot command needs matplotlib, which both setups install.
 - The first two commands run one seed each. Repeat them with `seed` from 0 to 4.
 - The last command redraws both figures and the tables on this page from [`docs/csv/flashsac/`](csv/flashsac/).
 - Upstream runs from a checkout of the fork's `mjlab-port` branch (`git clone -b mjlab-port https://github.com/tinker495/FlashSAC`). Use seeds 0–4 on mjlab and seed 0 on Humanoid:

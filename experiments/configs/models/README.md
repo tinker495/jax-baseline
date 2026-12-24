@@ -1,18 +1,18 @@
-# JSON 네트워크 설정
+# JSON Network Configuration
 
-YAML의 `actor_model`과 `critic_model`에서 각각 JSON 파일을 지정합니다.
-Q-Net 계열은 `model`을 사용합니다.
+[English](README.md) | [한국어](../../../docs/ko/models.md)
+
+In a YAML config, `actor_model` and `critic_model` each name a JSON file. The Q-Net family uses `model`.
 
 ```yaml
 base:
-  actor_model: models/mlp_512x3_relu.json
-  critic_model: models/mlp_256x2_relu.json
+  actor_model: ../models/mlp_512x3_relu.json
+  critic_model: ../models/mlp_256x2_relu.json
 ```
 
-MLP의 `layers`는 순서대로 은닉층의 너비를 나타냅니다. `[512, 512, 512]`는
-512 유닛 은닉층 세 개입니다. 입력 크기와 출력 헤드는 환경과 알고리즘에서 결정합니다.
-`activation`에 문자열을 지정하면 모든 은닉층에 적용하고, 배열을 지정하면 각 층에
-차례로 적용합니다. 배열 길이는 `layers`와 같아야 합니다.
+## MLP
+
+`layers` lists the hidden layer widths in order. `[512, 512, 512]` means three hidden layers of 512 units. The environment and the algorithm determine the input size and the output heads. A string in `activation` applies to every hidden layer; an array applies to the layers in order and must have the same length as `layers`.
 
 ```json
 {
@@ -23,21 +23,13 @@ MLP의 `layers`는 순서대로 은닉층의 너비를 나타냅니다. `[512, 5
 }
 ```
 
-`layers: []`는 은닉층을 생략합니다. 모델 파일을 지정하지 않으면 CLI의
-기본 네트워크를 사용합니다.
-지원하는 활성화 함수는 `relu`, `tanh`, `elu`, `gelu`, `silu`, `sigmoid`,
-`leaky_relu`, `identity`입니다. 너비는 양의 정수여야 하며 알 수 없는 키나
-활성화 함수는 오류로 처리합니다.
+`layers: []` omits the hidden layers. Without a model file, the CLI uses its default network. The supported activation functions are `relu`, `tanh`, `elu`, `gelu`, `silu`, `sigmoid`, `leaky_relu`, and `identity`. Widths must be positive integers, and unknown keys or activation functions are errors.
 
-TD7의 MLP에는 은닉층이 하나 이상 필요합니다. 첫 층의 너비는 해당 역할의
-SALE 인코더와 입력 투영 너비에도 적용됩니다. SIMBAv2 TD7의 `blocks`는
-인코더와 네트워크의 각 잔차 블록 구간에 동일하게 적용됩니다.
+The TD7 MLP needs at least one hidden layer. The width of its first layer also sets the width of that role's SALE encoder and input projection. In TD7 with SIMBAv2, `blocks` applies equally to each residual block section of the encoder and the network.
 
-SIMBA, SIMBAv2, FlashSAC의 잔차 네트워크는 `blocks` 배열에 각 블록의
-출력 너비를 순서대로 지정합니다. `[512, 512]`는 출력 너비가 512인 블록 두 개입니다.
-Flax의 DDPG, TD3, SAC, TQC, CrossQ, TD7에서 MLP, SIMBA, SIMBAv2는
-JSON의 `type`으로 선택하며, actor와 critic에 서로 다른 구조를 사용할 수 있습니다.
-XQC와 Haiku 빌더는 MLP를 사용합니다.
+## Residual Networks
+
+For the residual networks of SIMBA, SIMBAv2, and FlashSAC, the `blocks` array lists the output width of each block in order. `[512, 512]` means two blocks with an output width of 512. With Flax, DDPG, TD3, SAC, TQC, CrossQ, and TD7 choose between MLP, SIMBA, and SIMBAv2 through `type` in the JSON, and the actor and critic can use different architectures. XQC and the Haiku builders use MLPs.
 
 ```json
 {
@@ -48,23 +40,13 @@ XQC와 Haiku 빌더는 MLP를 사용합니다.
 }
 ```
 
-`type`에는 `simba`, `simbav2`, `flashsac`을 사용할 수 있습니다.
-`flashsac`은 FlashSAC 알고리즘의 블록입니다.
-`blocks`는 양의 정수로 이루어진 비어 있지 않은 배열이어야 합니다.
-첫 값은 입력 임베딩 너비도 결정하며, 마지막 값은 출력 헤드에 전달되는 너비입니다.
-예시의 `[512, 256]`처럼 너비가 달라지는 구간에는 투영을 적용합니다.
-별도의 `width` 필드와 정수 형태의 `blocks`, 빈 배열은 허용하지 않습니다.
+`type` can be `simba`, `simbav2`, or `flashsac`. `flashsac` is the block of the FlashSAC algorithm. `blocks` must be a non-empty array of positive integers. The first value also sets the input embedding width, and the last value is the width passed to the output heads. Where the width changes, as in `[512, 256]` above, a projection is applied. A separate `width` field, an integer `blocks`, and an empty array are not allowed.
 
-관측값의 평균과 표준편차를 누적해 정규화하는 기능은 네트워크 구조와 독립적입니다.
-`dpg`와 `pg`에서는 CLI의 `--obs_rms_norm` 또는 YAML의 `obs_rms_norm: true`로
-설정하며 기본값은 꺼짐입니다. FlashSAC은 외부 관측 RMS 정규화를 지원하지 않습니다.
+Normalizing observations with a running mean and standard deviation is independent of the network architecture. In `dpg` and `pg`, enable it with `--obs_rms_norm` on the command line or `obs_rms_norm: true` in the YAML; it is off by default. FlashSAC does not support external observation RMS normalization.
 
-## 이미지 임베딩
+## Image Embeddings
 
-이미지 관측의 인코더는 각 모델 JSON의 `embedding_mode`로 지정합니다.
-기본값은 `normal`이며, Flax는 `normal`과 `resnet`을 지원하고 Haiku는
-`normal`을 지원합니다. FlashSAC은 벡터 관측과 `normal` 설정만 허용합니다.
-벡터 관측에는 이미지 인코더를 적용하지 않습니다.
+`embedding_mode` in each model JSON selects the encoder for image observations. The default is `normal`. Flax supports `normal` and `resnet`, and Haiku supports `normal`. FlashSAC accepts only vector observations and the `normal` setting. The image encoder is not applied to vector observations.
 
 ```json
 {
@@ -75,35 +57,28 @@ XQC와 Haiku 빌더는 MLP를 사용합니다.
 }
 ```
 
-`actor_model`의 설정은 `actor_` 및 공유 `unified_` 이미지에 적용됩니다.
-`critic_model`의 설정은 critic 전용 `critic_` 이미지에 적용됩니다.
-공유 이미지의 임베딩은 actor가 생성하며 critic도 같은 임베딩을 사용합니다.
+The setting in `actor_model` applies to `actor_` images and shared `unified_` images. The setting in `critic_model` applies to `critic_` images, which only the critic sees. The actor produces the embedding of shared images, and the critic uses the same embedding.
 
-## 경로와 입출력
+## Paths, Input, and Output
 
-`exp`는 모든 모델 상대 경로를 **YAML 파일이 있는 디렉터리** 기준으로 해석합니다.
-`--set actor_model=...` 등의 덮어쓰기에도 같은 기준을 적용합니다.
-`pg`, `dpg`, `qnet`, `impala`, `apex-dpg`, `apex-qnet`을 직접 실행할 때는
-현재 디렉터리를 기준으로 해석합니다.
+`exp` resolves every relative model path against **the directory that contains the YAML file**. The same rule applies to overrides such as `--set actor_model=...`. When you run `pg`, `dpg`, `qnet`, `impala`, `apex_dpg`, or `apex_qnet` directly, paths are resolved against the current directory.
 
-모델 JSON을 검증하고 펼쳐진 설정과 실행 명령을 확인합니다.
+To validate the model JSON and print the expanded definitions and the commands:
 
 ```bash
-uv run exp experiments/configs/pg_mjlab_go1.yaml --dry-run
+uv run python -m experiments.cli.exp experiments/configs/mjlab/pg_mjlab_go1.yaml --dry-run
 ```
 
-정규화된 JSON을 파일로 내보내려면 출력 디렉터리를 지정합니다.
-아래 명령은 학습을 실행하지 않고 `runs/models/001-actor_model.json` 등의 파일을
-작성하며, 출력된 실행 명령도 내보낸 파일을 참조합니다.
+To export the normalized JSON to files, name an output directory. The following command does not train. It writes files such as `runs/models/001-actor_model.json`, and the printed commands refer to the exported files.
 
 ```bash
-uv run exp experiments/configs/pg_mjlab_go1.yaml --dry-run --export-models runs/models
+uv run python -m experiments.cli.exp experiments/configs/mjlab/pg_mjlab_go1.yaml --dry-run --export-models runs/models
 ```
 
-내보낸 파일은 수정한 후 모델 입력으로 다시 사용할 수 있습니다.
-`--export-models`의 출력 디렉터리는 현재 디렉터리를 기준으로 해석합니다.
-`--dry-run`을 생략하면 내보낸 모델을 사용해 학습도 실행합니다.
+You can edit the exported files and use them as model input again. The output directory of `--export-models` is resolved against the current directory. Without `--dry-run`, the command also trains with the exported models.
+
+To replace a model for one run:
 
 ```bash
-uv run exp experiments/configs/pg_mjlab_go1.yaml --dry-run --set actor_model=models/mlp_256x2_relu.json
+uv run python -m experiments.cli.exp experiments/configs/mjlab/pg_mjlab_go1.yaml --dry-run --set actor_model=../models/mlp_256x2_relu.json
 ```
