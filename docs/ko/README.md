@@ -1,0 +1,277 @@
+# Jax-Baseline
+
+[English](../../README.md) | [한국어](README.md)
+
+> 영문 정본: [README.md](../../README.md) — 내용이 다를 경우 영문 문서를 기준으로 합니다.
+
+Jax-Baseline은 JAX로 작성한 강화학습 알고리즘 모음입니다. 두 부분으로 이루어집니다.
+
+- **`jaxbl`** 은 설치할 수 있는 알고리즘 코어입니다. 순수 JAX로 작성되어 신경망 라이브러리에 상관없이 쓸 수 있고, `jax`, `numpy`, `optax`에만 의존합니다.
+- **레퍼런스 구현**은 코어를 둘러싼 환경, Flax·Haiku 모델, replay 저장소, logger, 명령행 runner입니다. 이 저장소를 내려받아 사용합니다.
+
+## 특징
+
+- 가치 기반, actor-critic, 결정적·확률적 policy gradient 알고리즘을 같은 형식의 명령행 runner로 실행합니다.
+- 학습 스텝을 JAX의 Just-In-Time(JIT) 컴파일로 실행하고, 호스트와 장치 사이의 전송은 명시적으로 처리합니다. `--strict_transfers`를 켜면 학습 중 암묵적 전송이 하나라도 생길 때 실행이 실패합니다.
+- APE-X와 IMPALA를 Ray 없이 프로세스 하나에서 실행합니다.
+- CPU replay는 Rust로, GPU replay는 JAX로 동작합니다.
+
+## 아키텍처
+
+| 경로                                         | 내용                                                                        | `jaxbl` wheel 포함 |
+| -------------------------------------------- | --------------------------------------------------------------------------- | ------------------ |
+| [`src/jaxbl/`](../../src/jaxbl/)             | 알고리즘, 수학 함수, 그리고 환경·replay·logger·체크포인트 저장소의 프로토콜 | 예                 |
+| [`env_builder/`](../../env_builder/)         | Gymnasium, EnvPool, mjlab 어댑터                                            | 아니요             |
+| [`model_builder/`](../../model_builder/)     | JSON 파일로 설정하는 Flax·Haiku 네트워크                                    | 아니요             |
+| [`replay_memory/`](../../replay_memory/)     | 코어의 프로토콜을 따르는 replay 저장소                                      | 아니요             |
+| [`experiments/cli/`](../../experiments/cli/) | 학습, YAML sweep, 대시보드 runner                                           | 아니요             |
+| [`experiments/configs/`](configs.md)         | 미리 정의한 sweep과 네트워크 정의                                           | 아니요             |
+| [`examples/`](../../examples/)               | 외부 환경·신경망 라이브러리 없이 코어만 쓰는 예제                           | 아니요             |
+
+- **코어:** 알고리즘은 환경, 네트워크, optimizer, replay, logger를 호출자에게서 받습니다. [`examples/minimal_pure_jax_sac.py`](../../examples/minimal_pure_jax_sac.py)는 직접 작성한 환경, 순수 JAX 네트워크, NumPy replay 버퍼로 `jaxbl.SAC`를 학습합니다.
+- **Replay:** CPU 메모리의 replay 버퍼는 모두 Rust로 작성한 [`ferrb`](https://github.com/tinker495/ferrb)가 맡고, GPU 메모리의 replay는 [Flashbax](https://github.com/instadeepai/flashbax)가 맡습니다. 로컬 `qnet`·`dpg` runner는 `--memory_backend {auto,cpu,gpu}`로 고릅니다. `auto`는 환경 관측이 놓인 장치를 따릅니다.
+- **Sebulba APE-X·IMPALA:** 액터 스레드 하나가 모든 worker를 진행시키며 compiled 호출 한 번으로 행동을 고르고, 메인 스레드는 학습합니다. 모두 프로세스 하나에서 실행됩니다.
+
+## 설치
+
+[uv](https://docs.astral.sh/uv/)와 Python 3.11 이상을 사용합니다. 저장소를 clone한 뒤 모든 명령을 저장소 루트에서 실행합니다.
+
+### 코어만 설치
+
+```bash
+python -m pip install .
+```
+
+`jaxbl`과 `jax`, `numpy`, `optax>=0.2.5`만 설치하며 레퍼런스 구현은 설치하지 않습니다. uv 환경에서는 `uv sync --no-default-groups`가 같은 역할을 합니다.
+
+### 레퍼런스 runner
+
+`uv sync`는 코어와 함께 `dev`, `reference` 의존성 그룹을 `.venv`에 설치합니다. 이때 `ferrb`를 소스에서 빌드하므로 [Rust 툴체인](https://rustup.rs/) 1.93 이상이 필요합니다.
+
+환경을 쓰려면 그룹을 추가해야 합니다. 고전 제어, Box2D, Atari, MuJoCo를 쓸 때는 다음과 같이 설치합니다.
+
+```bash
+uv sync --group atari --group box2d --group mujoco --group other
+```
+
+| 그룹            | 필요한 경우                                                                         |
+| --------------- | ----------------------------------------------------------------------------------- |
+| `atari`         | Atari뿐 아니라 모든 Gymnasium 환경. 어댑터가 Atari wrapper를 import하기 때문입니다. |
+| `box2d`         | Box2D 환경, 고전 제어 환경의 렌더링                                                 |
+| `mujoco`        | Gymnasium MuJoCo 환경                                                               |
+| `other`         | `qnet`, `dpg`, `pg`가 학습 뒤에 녹화하는 테스트 영상                                |
+| `envpool`       | `--env_backend envpool`                                                             |
+| `mjlab`         | `--env_backend mjlab`. Python 3.14 미만이 필요합니다.                               |
+| `haiku`         | `--model_lib haiku`                                                                 |
+| `wandb`, `aim`  | `--logger wandb`, `--logger aim`                                                    |
+| `dashboard`     | TensorBoard 뷰어                                                                    |
+| `all-reference` | `mjlab`을 제외한 위의 모든 그룹과 CUDA 12용 JAX                                     |
+
+- **NVIDIA GPU:** `--extra cuda12`를 추가합니다. extra는 이것 하나뿐이고 나머지는 모두 의존성 그룹입니다.
+- **mjlab:** `other`, `all-reference`와 함께 설치할 수 없습니다. [mjlab 안내](mjlab.md)를 따릅니다.
+- **Atari ROM:** 처음 Atari를 실행하기 전에 AutoROM으로 라이선스에 동의합니다.
+
+```bash
+uv run --group atari AutoROM --accept-license
+```
+
+## 빠른 시작
+
+코어만 쓰는 예제를 학습합니다.
+
+```bash
+uv run python examples/minimal_pure_jax_sac.py
+```
+
+CartPole에서 DQN을 학습합니다. CPU에서 1분 안에 끝납니다.
+
+```bash
+uv run python -m experiments.cli.qnet --algo DQN --env CartPole-v1 --steps 10000 --eval_num 2 --eval_eps 5
+```
+
+Sebulba 방식으로 IMPALA PPO를 학습합니다.
+
+```bash
+uv run python -m experiments.cli.impala --algo PPO --env CartPole-v1 --worker 2 --batch 32 --sample_size 8 --steps 200
+```
+
+## 실험 실행
+
+알고리즘 계열마다 runner가 따로 있습니다. `--help`를 붙이면 옵션 목록이 나옵니다.
+
+| Runner                                | 알고리즘                                        | `--steps`의 단위 |
+| ------------------------------------- | ----------------------------------------------- | ---------------- |
+| `python -m experiments.cli.qnet`      | DQN, C51, QRDQN, IQN, FQF, SPR, BBF             | 환경 transition  |
+| `python -m experiments.cli.dpg`       | DDPG, TD3, SAC, TQC, TD7, CrossQ, XQC, FlashSAC | 환경 transition  |
+| `python -m experiments.cli.pg`        | A2C, PPO, TPPO, SPO                             | 환경 transition  |
+| `python -m experiments.cli.apex_qnet` | APE-X DQN, C51, QRDQN, IQN                      | learner 반복     |
+| `python -m experiments.cli.apex_dpg`  | APE-X DDPG, TD3                                 | learner 반복     |
+| `python -m experiments.cli.impala`    | IMPALA A2C, PPO, TPPO, SPO                      | learner 반복     |
+
+미리 정의한 sweep은 벤치마크와 환경별로 [`experiments/configs/`](configs.md)에 있습니다. `--dry-run`으로 미리 확인하고, 학습할 때는 이 옵션을 뺍니다.
+
+```bash
+uv run python -m experiments.cli.exp experiments/configs/atari/dqn_breakout.yaml --dry-run
+```
+
+Atari에서 Q-Net을 직접 실행하려면 다음 명령을 씁니다. `--algo`에는 DQN 대신 C51, QRDQN, IQN, FQF를 지정할 수 있습니다.
+
+```bash
+uv run python -m experiments.cli.qnet --algo DQN --env BreakoutNoFrameskip-v4 \
+  --learning_rate 0.0002 --steps 5e5 --batch 32 --train_freq 1 --target_update 1000 \
+  --model experiments/configs/models/mlp_512x1_relu.json \
+  --final_eps 0.01 --learning_starts 20000 --gamma 0.995
+```
+
+로그는 기본적으로 TensorBoard 형식으로 `runs/`에 저장됩니다. 다음 명령으로 볼 수 있습니다.
+
+```bash
+uv run --group dashboard python -m experiments.cli.dashboard
+```
+
+logger와 로그 경로 설정은 [`.env.example`](../../.env.example)에 있습니다.
+
+## 구현 현황
+
+- :heavy_check_mark: : 옵션으로 구현됨
+- :white_check_mark: : 구현되어 있으며 논문처럼 기본으로 켜져 있음
+- :x: : 구현되지 않았거나 해당 없음
+
+### 지원 환경
+
+| **이름**  | **Q-Net 계열**     | **Actor-Critic 계열** | **DPG 계열**       | **APE-X·IMPALA**   |
+| --------- | ------------------ | --------------------- | ------------------ | ------------------ |
+| Gymnasium | :heavy_check_mark: | :heavy_check_mark:    | :heavy_check_mark: | :heavy_check_mark: |
+| EnvPool   | :heavy_check_mark: | :heavy_check_mark:    | :heavy_check_mark: | :x:                |
+| mjlab     | :x:                | :heavy_check_mark:    | :heavy_check_mark: | :x:                |
+
+mjlab의 행동은 연속값이므로 Q-Net 계열에서는 쓸 수 없습니다.
+
+### 구현된 알고리즘
+
+모든 알고리즘에 Flax 모델 빌더가 있습니다. Haiku 빌더는 BBF, CrossQ, XQC, FlashSAC을 제외한 알고리즘에 있습니다.
+
+#### Q-Net 계열
+
+| **이름**      | `Double`[^DOUBLE]  | `Dueling`[^DUELING] | `Per`[^PER]        | `N-step`[^RAINBOW] | `NoisyNet`[^NOISY] | `Munchausen`[^MUNCHAUSEN] | `Ape-X`[^APEX]     | `HL-Gauss`[^HL_GAUSS] |
+| ------------- | ------------------ | ------------------- | ------------------ | ------------------ | ------------------ | ------------------------- | ------------------ | --------------------- |
+| DQN[^DQN]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :x:                   |
+| C51[^C51]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :heavy_check_mark:    |
+| QRDQN[^QRDQN] | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :x:                   |
+| IQN[^IQN]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :x:                   |
+| FQF[^FQF]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :x:                | :x:                   |
+| SPR[^SPR]     | :white_check_mark: | :white_check_mark:  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :heavy_check_mark:        | :x:                | :heavy_check_mark:    |
+| BBF[^BBF]     | :white_check_mark: | :white_check_mark:  | :white_check_mark: | :white_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :x:                | :heavy_check_mark:    |
+
+#### Actor-Critic 계열
+
+| **이름**               | `Box`              | `Discrete`         | `IMPALA`[^IMPALA]                  |
+| ---------------------- | ------------------ | ------------------ | ---------------------------------- |
+| A2C[^A3C]              | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:                 |
+| PPO[^PPO]              | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:[^APPO][^IMPACT] |
+| Truly PPO(TPPO)[^TPPO] | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:                 |
+| SPO[^SPO]              | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:                 |
+
+IMPALA TPPO는 replay를 켜고(`--buffer_size`가 0보다 큼) 연속 행동을 쓸 때 간헐적으로 `NaN`이 발생할 수 있습니다. [#95](https://github.com/tinker495/jax-baseline/issues/95)를 참고하세요.
+
+#### DPG 계열
+
+| **이름**            | `Per`[^PER]                   | `N-step`[^RAINBOW] | `Ape-X`[^APEX]     | `Simba`[^SIMBA]    | `Simba-v2`[^SIMBAv2] |
+| ------------------- | ----------------------------- | ------------------ | ------------------ | ------------------ | -------------------- |
+| DDPG[^DDPG]         | :heavy_check_mark:            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:   |
+| TD3[^TD3]           | :heavy_check_mark:            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:   |
+| SAC[^SAC]           | :heavy_check_mark:            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark:   |
+| DAC[^DAC]           | :x:                           | :x:                | :x:                | :x:                | :x:                  |
+| TQC[^TQC]           | :heavy_check_mark:            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark:   |
+| TD7[^TD7]           | :white_check_mark:(LAP[^LaP]) | :x:                | :x:                | :heavy_check_mark: | :heavy_check_mark:   |
+| CrossQ[^CrossQ]     | :heavy_check_mark:            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark:   |
+| XQC[^XQC]           | :heavy_check_mark:            | :heavy_check_mark: | :x:                | :x:                | :x:                  |
+| FlashSAC[^FlashSAC] | :x:                           | :heavy_check_mark: | :x:                | :x:                | :x:                  |
+| BRO[^BRO]           | :x:                           | :x:                | :x:                | :x:                | :x:                  |
+
+`Simba`와 `Simba-v2`는 [모델 JSON](models.md)에서 선택하며 Flax backend가 필요합니다.
+
+## 성능 비교
+
+- [DQN 5M](../dqn_5m.md)
+- [DQN 100K](../dqn_100k.md)
+- [DPG](../dpg_comparison.md)
+- [FlashSAC과 PyTorch 레퍼런스 비교 (Humanoid-v4, mjlab G1)](../flash_sac_implement.md)
+
+## 기여
+
+개발 환경 설정과 PR 기준은 [CONTRIBUTING.md](../../CONTRIBUTING.md)에, 엔지니어링 규칙은 [AGENTS.md](../../AGENTS.md)에 있습니다. 규칙의 한국어 요약은 [에이전트 가이드](agents-guide.md)에서 볼 수 있습니다.
+
+## 라이선스
+
+[MIT](../../LICENSE)
+
+[^DOUBLE]: [Double DQN paper](https://arxiv.org/abs/1509.06461)
+
+[^DUELING]: [Dueling DQN paper](https://arxiv.org/abs/1511.06581)
+
+[^PER]: [PER](https://arxiv.org/abs/1511.05952)
+
+[^RAINBOW]: [RAINBOW DQN](https://arxiv.org/abs/1710.02298)
+
+[^NOISY]: [Noisy network](https://arxiv.org/abs/1706.10295)
+
+[^MUNCHAUSEN]: [Munchausen rl](https://arxiv.org/abs/2007.14430)
+
+[^APEX]: [Ape-X](https://arxiv.org/abs/1803.00933)
+
+[^HL_GAUSS]: [HL-Gauss](https://arxiv.org/abs/2403.03950)
+
+[^DQN]: [DQN](https://arxiv.org/abs/1312.5602v1)
+
+[^C51]: [C51](https://arxiv.org/abs/1707.06887)
+
+[^QRDQN]: [QRDQN](https://arxiv.org/abs/1710.10044)
+
+[^IQN]: [IQN](https://arxiv.org/abs/1806.06923)
+
+[^FQF]: [FQF](https://arxiv.org/abs/1911.02140)
+
+[^SPR]: [SPR](https://arxiv.org/abs/2007.05929)
+
+[^BBF]: [BBF](https://arxiv.org/abs/2305.19452)
+
+[^IMPALA]: [IMPALA](https://arxiv.org/abs/1802.01561)
+
+[^A3C]: [A3C](https://arxiv.org/pdf/1602.01783)
+
+[^PPO]: [PPO](https://arxiv.org/abs/1707.06347)
+
+[^APPO]: [IMPALA + PPO, APPO](https://docs.ray.io/en/latest/rllib/rllib-algorithms.html#appo)
+
+[^IMPACT]: [IMPACT](https://arxiv.org/pdf/1912.00167)
+
+[^TPPO]: [Truly PPO](https://arxiv.org/abs/1903.07940)
+
+[^SPO]: [SPO](https://arxiv.org/abs/2401.16025)
+
+[^SIMBA]: [SIMBA](https://arxiv.org/abs/2410.09754)
+
+[^SIMBAv2]: [SIMBAv2](https://arxiv.org/abs/2502.15280)
+
+[^DDPG]: [DDPG](https://arxiv.org/abs/1509.02971)
+
+[^TD3]: [TD3](https://arxiv.org/abs/1802.09477)
+
+[^SAC]: [SAC](https://arxiv.org/abs/1812.05905)
+
+[^DAC]: [DAC](https://arxiv.org/abs/2310.19527)
+
+[^TQC]: [TQC](https://arxiv.org/abs/2005.04269)
+
+[^TD7]: [TD7](https://arxiv.org/abs/2306.02451)
+
+[^LaP]: [LaP](https://arxiv.org/abs/2007.06049)
+
+[^CrossQ]: [CrossQ](https://arxiv.org/abs/1902.05605)
+
+[^XQC]: [XQC](https://arxiv.org/pdf/2509.25174)
+
+[^FlashSAC]: [FlashSAC](https://github.com/Holiday-Robot/FlashSAC/tree/87edc9061150ae9e962dd84e6544e27a1554b3ab)
+
+[^BRO]: [BRO](https://arxiv.org/abs/2405.16158)

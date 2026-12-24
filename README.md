@@ -1,70 +1,165 @@
 # Jax-Baseline
 
-Jax-Baseline is a Reinforcement Learning implementation using JAX and Flax/Haiku libraries, mirroring the functionality of Stable-Baselines.
+[English](README.md) | [한국어](docs/ko/README.md)
+
+Jax-Baseline is a collection of reinforcement learning algorithms written in JAX. It has two parts:
+
+- **`jaxbl`** is the installable algorithm core. It is pure JAX, works with any neural network library, and depends only on `jax`, `numpy`, and `optax`.
+- **The reference implementation** around it provides environments, Flax and Haiku models, replay storage, loggers, and command-line runners. It is used from a checkout of this repository.
 
 ## Features
 
-- 2-3 times faster than previous Torch and Tensorflow implementations
-- Optimized using JAX's Just-In-Time (JIT) compilation
+- Value-based, actor-critic, and deterministic/stochastic policy gradient algorithms behind one set of command-line runners.
+- Training steps compiled with JAX's Just-In-Time (JIT) compilation, with transfers between host and device kept explicit. `--strict_transfers` fails a run on any implicit transfer during training.
+- APE-X and IMPALA in a single process, without Ray.
+- CPU replay in Rust and GPU replay in JAX.
+
+## Architecture
+
+| Path                                                    | Contents                                                                                     | In the `jaxbl` wheel |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------- | -------------------- |
+| [`src/jaxbl/`](src/jaxbl/)                              | Algorithms, math, and the protocols for environments, replay, loggers, and checkpoint stores | Yes                  |
+| [`env_builder/`](env_builder/)                          | Gymnasium, EnvPool, and mjlab adapters                                                       | No                   |
+| [`model_builder/`](model_builder/)                      | Flax and Haiku networks, configured by JSON files                                            | No                   |
+| [`replay_memory/`](replay_memory/)                      | Replay storage behind the core's protocols                                                   | No                   |
+| [`experiments/cli/`](experiments/cli/)                  | Runners for training, YAML sweeps, and dashboards                                            | No                   |
+| [`experiments/configs/`](experiments/configs/README.md) | Predefined sweeps and network definitions                                                    | No                   |
+| [`examples/`](examples/)                                | Core-only example without external environment or network libraries                          | No                   |
+
+- **Core:** the algorithms receive environments, networks, optimizers, replay, and loggers from the caller. [`examples/minimal_pure_jax_sac.py`](examples/minimal_pure_jax_sac.py) trains `jaxbl.SAC` with a hand-written environment, raw JAX networks, and a NumPy replay buffer.
+- **Replay:** [`ferrb`](https://github.com/tinker495/ferrb), written in Rust, holds every replay buffer in CPU memory. [Flashbax](https://github.com/instadeepai/flashbax) holds replay in GPU memory. The local `qnet` and `dpg` runners choose with `--memory_backend {auto,cpu,gpu}`; `auto` follows the device of the environment's observations.
+- **Sebulba APE-X and IMPALA:** one actor thread steps all workers and selects their actions with a single compiled call, while the main thread learns. Everything runs in one process.
 
 ## Installation
 
-This repository defaults to a uv-managed native virtual environment at `.venv`.
-A single `jax-baselines` package includes algorithms, environments, replay, model
-builders, logging, and experiment commands. The default development group installs
-only development tools. Select optional runtime dependencies with `--extra`.
+The project uses [uv](https://docs.astral.sh/uv/) and Python 3.11 or later. Clone the repository and run every command from its root.
 
-```
-uv sync
-source .venv/bin/activate  # optional; uv run also uses .venv automatically
+### Core only
+
+```bash
+python -m pip install .
 ```
 
-Run scripts through uv to keep the project environment active without manual
-activation:
+This installs `jaxbl` with `jax`, `numpy`, and `optax>=0.2.5`, and nothing from the reference implementation. In a uv environment, `uv sync --no-default-groups` does the same.
 
-```
-uv run qnet --help
+### Reference runners
+
+`uv sync` installs the core together with the `dev` and `reference` dependency groups into `.venv`. `ferrb` is built from source at this step, which requires a [Rust toolchain](https://rustup.rs/) 1.93 or later.
+
+Environments need additional groups. For classic control, Box2D, Atari, and MuJoCo:
+
+```bash
+uv sync --group atari --group box2d --group mujoco --group other
 ```
 
-Atari ROMs still require license acceptance through AutoROM before Atari runs:
+| Group           | Needed for                                                                                 |
+| --------------- | ------------------------------------------------------------------------------------------ |
+| `atari`         | Every Gymnasium environment, not only Atari, because the adapter imports the Atari wrapper |
+| `box2d`         | Box2D environments, and rendering classic control                                          |
+| `mujoco`        | Gymnasium MuJoCo environments                                                              |
+| `other`         | The test video that `qnet`, `dpg`, and `pg` record after training                          |
+| `envpool`       | `--env_backend envpool`                                                                    |
+| `mjlab`         | `--env_backend mjlab`; requires Python below 3.14                                          |
+| `haiku`         | `--model_lib haiku`                                                                        |
+| `wandb`, `aim`  | `--logger wandb`, `--logger aim`                                                           |
+| `dashboard`     | The TensorBoard viewer                                                                     |
+| `all-reference` | All of the above except `mjlab`, plus JAX with CUDA 12                                     |
 
-```
-uv run --extra atari AutoROM --accept-license
+- **NVIDIA GPU:** add `--extra cuda12`. It is the only extra; everything else is a dependency group.
+- **mjlab:** it conflicts with `other` and `all-reference`. Follow the [mjlab guide](experiments/configs/mjlab/README.md).
+- **Atari ROMs:** accept the license through AutoROM before the first Atari run:
+
+```bash
+uv run --group atari AutoROM --accept-license
 ```
 
-For an editable pip install with all optional experiment dependencies:
+## Quick start
 
+Train the core-only example:
+
+```bash
+uv run python examples/minimal_pure_jax_sac.py
 ```
-python -m pip install -e '.[all]'
+
+Train DQN on CartPole, which finishes in under a minute on a CPU:
+
+```bash
+uv run python -m experiments.cli.qnet --algo DQN --env CartPole-v1 --steps 10000 --eval_num 2 --eval_eps 5
 ```
+
+Train IMPALA PPO on Sebulba:
+
+```bash
+uv run python -m experiments.cli.impala --algo PPO --env CartPole-v1 --worker 2 --batch 32 --sample_size 8 --steps 200
+```
+
+## Run experiments
+
+Each algorithm family has its own runner. Add `--help` to list its options.
+
+| Runner                                | Algorithms                                      | `--steps` counts   |
+| ------------------------------------- | ----------------------------------------------- | ------------------ |
+| `python -m experiments.cli.qnet`      | DQN, C51, QRDQN, IQN, FQF, SPR, BBF             | Env transitions    |
+| `python -m experiments.cli.dpg`       | DDPG, TD3, SAC, TQC, TD7, CrossQ, XQC, FlashSAC | Env transitions    |
+| `python -m experiments.cli.pg`        | A2C, PPO, TPPO, SPO                             | Env transitions    |
+| `python -m experiments.cli.apex_qnet` | APE-X DQN, C51, QRDQN, IQN                      | Learner iterations |
+| `python -m experiments.cli.apex_dpg`  | APE-X DDPG, TD3                                 | Learner iterations |
+| `python -m experiments.cli.impala`    | IMPALA A2C, PPO, TPPO, SPO                      | Learner iterations |
+
+Predefined sweeps are grouped by benchmark and environment in [`experiments/configs/`](experiments/configs/README.md). Preview a sweep with `--dry-run`, and drop the flag to train:
+
+```bash
+uv run python -m experiments.cli.exp experiments/configs/atari/dqn_breakout.yaml --dry-run
+```
+
+To run Q-Net on Atari directly, with DQN or with C51, QRDQN, IQN, or FQF as `--algo`:
+
+```bash
+uv run python -m experiments.cli.qnet --algo DQN --env BreakoutNoFrameskip-v4 \
+  --learning_rate 0.0002 --steps 5e5 --batch 32 --train_freq 1 --target_update 1000 \
+  --model experiments/configs/models/mlp_512x1_relu.json \
+  --final_eps 0.01 --learning_starts 20000 --gamma 0.995
+```
+
+Logs go to `runs/` in TensorBoard format by default. To view them:
+
+```bash
+uv run --group dashboard python -m experiments.cli.dashboard
+```
+
+[`.env.example`](.env.example) lists the settings for the logger and the log directory.
 
 ## Implementation Status
 
-- :heavy_check_mark: : Optional implemented
-- :white_check_mark: : Defualt implemented at papers
-- :x: : Not implemeted yet or can not implemented
+- :heavy_check_mark: : Implemented as an option
+- :white_check_mark: : Implemented and on by default, as in the paper
+- :x: : Not implemented or not applicable
 
 ### Supported Environments
 
-| **Name**  | **Q-Net based**    | **Actor-Critic based** | **DPG based**      |
-| --------- | ------------------ | ---------------------- | ------------------ |
-| Gymnasium | :heavy_check_mark: | :heavy_check_mark:     | :heavy_check_mark: |
-| EnvPool   | :heavy_check_mark: | :heavy_check_mark:     | :heavy_check_mark: |
-| mjlab     | :heavy_check_mark: | :heavy_check_mark:     | :heavy_check_mark: |
+| **Name**  | **Q-Net based**    | **Actor-Critic based** | **DPG based**      | **APE-X and IMPALA** |
+| --------- | ------------------ | ---------------------- | ------------------ | -------------------- |
+| Gymnasium | :heavy_check_mark: | :heavy_check_mark:     | :heavy_check_mark: | :heavy_check_mark:   |
+| EnvPool   | :heavy_check_mark: | :heavy_check_mark:     | :heavy_check_mark: | :x:                  |
+| mjlab     | :x:                | :heavy_check_mark:     | :heavy_check_mark: | :x:                  |
+
+mjlab actions are continuous, so the Q-Net family cannot use it.
 
 ### Implemented Algorithms
 
+Every algorithm has a Flax model builder. Haiku builders exist for all of them except BBF, CrossQ, XQC, and FlashSAC.
+
 #### Q-Net bases
 
-| **Name**      | `Double`[^DOUBLE]  | `Dueling`[^DUELING] | `Per`[^PER]        | `N-step`[^RAINBOW] | `NoisyNet`[^NOISY] | `Munchausen`[^MUNCHAUSEN] | `Ape-X`[^APEX]     | `HL-Gauss`\_GAUSS[^HL_GAUSS] |
-| ------------- | ------------------ | ------------------- | ------------------ | ------------------ | ------------------ | ------------------------- | ------------------ | ---------------------------- |
-| DQN[^DQN]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :x:                          |
-| C51[^C51]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :heavy_check_mark:           |
-| QRDQN[^QRDQN] | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :x:                          |
-| IQN[^IQN]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :x:                | :x:                          |
-| FQF[^FQF]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :x:                | :x:                          |
-| SPR[^SPR]     | :white_check_mark: | :white_check_mark:  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :heavy_check_mark:        | :x:                | :heavy_check_mark:           |
-| BBF[^BBF]     | :white_check_mark: | :white_check_mark:  | :white_check_mark: | :white_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :x:                | :heavy_check_mark:           |
+| **Name**      | `Double`[^DOUBLE]  | `Dueling`[^DUELING] | `Per`[^PER]        | `N-step`[^RAINBOW] | `NoisyNet`[^NOISY] | `Munchausen`[^MUNCHAUSEN] | `Ape-X`[^APEX]     | `HL-Gauss`[^HL_GAUSS] |
+| ------------- | ------------------ | ------------------- | ------------------ | ------------------ | ------------------ | ------------------------- | ------------------ | --------------------- |
+| DQN[^DQN]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :x:                   |
+| C51[^C51]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :heavy_check_mark:    |
+| QRDQN[^QRDQN] | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :x:                   |
+| IQN[^IQN]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :heavy_check_mark: | :x:                   |
+| FQF[^FQF]     | :heavy_check_mark: | :heavy_check_mark:  | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :x:                | :x:                   |
+| SPR[^SPR]     | :white_check_mark: | :white_check_mark:  | :white_check_mark: | :white_check_mark: | :white_check_mark: | :heavy_check_mark:        | :x:                | :heavy_check_mark:    |
+| BBF[^BBF]     | :white_check_mark: | :white_check_mark:  | :white_check_mark: | :white_check_mark: | :heavy_check_mark: | :heavy_check_mark:        | :x:                | :heavy_check_mark:    |
 
 #### Actor-Critic based
 
@@ -72,8 +167,10 @@ python -m pip install -e '.[all]'
 | ---------------------- | ------------------ | ------------------ | ---------------------------------- |
 | A2C[^A3C]              | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:                 |
 | PPO[^PPO]              | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:[^APPO][^IMPACT] |
-| Truly PPO(TPPO)[^TPPO] | :heavy_check_mark: | :heavy_check_mark: | :x:                                |
-| SPO[^SPO]              | :heavy_check_mark: | :heavy_check_mark: | :x:                                |
+| Truly PPO(TPPO)[^TPPO] | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:                 |
+| SPO[^SPO]              | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:                 |
+
+IMPALA TPPO can intermittently produce `NaN` when replay is on (`--buffer_size` above 0) and actions are continuous; see [#95](https://github.com/tinker495/jax-baseline/issues/95).
 
 #### DPG bases
 
@@ -82,43 +179,30 @@ python -m pip install -e '.[all]'
 | DDPG[^DDPG]         | :heavy_check_mark:            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:   |
 | TD3[^TD3]           | :heavy_check_mark:            | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark: | :heavy_check_mark:   |
 | SAC[^SAC]           | :heavy_check_mark:            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark:   |
-| DAC[^DAC]:x:        | :x:                           | :x:                | :x:                | :x:                | :x:                  |
+| DAC[^DAC]           | :x:                           | :x:                | :x:                | :x:                | :x:                  |
 | TQC[^TQC]           | :heavy_check_mark:            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark:   |
 | TD7[^TD7]           | :white_check_mark:(LAP[^LaP]) | :x:                | :x:                | :heavy_check_mark: | :heavy_check_mark:   |
 | CrossQ[^CrossQ]     | :heavy_check_mark:            | :heavy_check_mark: | :x:                | :heavy_check_mark: | :heavy_check_mark:   |
 | XQC[^XQC]           | :heavy_check_mark:            | :heavy_check_mark: | :x:                | :x:                | :x:                  |
 | FlashSAC[^FlashSAC] | :x:                           | :heavy_check_mark: | :x:                | :x:                | :x:                  |
-| BRO[^BRO]:x:        | :x:                           | :x:                | :x:                | :x:                | :x:                  |
+| BRO[^BRO]           | :x:                           | :x:                | :x:                | :x:                | :x:                  |
 
-## Performance Compariton
+`Simba` and `Simba-v2` are selected through the [model JSON](experiments/configs/models/README.md) and need the Flax backend.
+
+## Performance Comparison
 
 - [DQN 5M](docs/dqn_5m.md)
 - [DQN 100K](docs/dqn_100k.md)
 - [DPG](docs/dpg_comparison.md)
 - [FlashSAC vs PyTorch reference (Humanoid-v4, mjlab G1)](docs/flash_sac_implement.md)
 
-## Run experiments
+## Contributing
 
-Runs work from any directory via the `uv run *` console scripts.
-Predefined sweeps are grouped by benchmark and environment in
-[`experiments/configs/`](experiments/configs/README.md) (run with
-`uv run exp <config>`, or add `--dry-run` to preview the commands).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup and pull request standards, and [AGENTS.md](AGENTS.md) for the engineering rules.
 
-To run Q-Net on Atari (DQN, or C51/QRDQN/IQN/FQF):
+## License
 
-```
-uv run qnet --algo DQN --env BreakoutNoFrameskip-v4 --learning_rate 0.0002 \
-		--steps 5e5 --batch 32 --train_freq 1 --target_update 1000 \
-		--model experiments/configs/models/mlp_512x1_relu.json \
-		--final_eps 0.01 --learning_starts 20000 --gamma 0.995 --clip_rewards
-```
-
-500K steps can be run in just 15 minutes on Atari Breakout (540 steps/sec).
-Performance measured on Nvidia RTX3080 and AMD Ryzen 9 5950X in a single process.
-
-```
-score : 9.600, epsilon : 0.010, loss : 0.181 |: 100%|███████| 500000/500000 [15:24<00:00, 540.88it/s]
-```
+[MIT](LICENSE)
 
 [^DOUBLE]: [Double DQN paper](https://arxiv.org/abs/1509.06461)
 
@@ -134,7 +218,7 @@ score : 9.600, epsilon : 0.010, loss : 0.181 |: 100%|███████| 5000
 
 [^APEX]: [Ape-X](https://arxiv.org/abs/1803.00933)
 
-[^HL_GAUSS]: [HL-GAUSS](https://arxiv.org/abs/2403.03950)
+[^HL_GAUSS]: [HL-Gauss](https://arxiv.org/abs/2403.03950)
 
 [^DQN]: [DQN](https://arxiv.org/abs/1312.5602v1)
 
