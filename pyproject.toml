@@ -24,7 +24,7 @@ dev = [
     "pytest",
 ]
 reference = [
-    "cpprb",
+    "ferrb",
     "flashbax>=0.1.3,<0.2",
     "flax",
     "gymnasium",
@@ -42,7 +42,6 @@ atari = [
 ]
 box2d = ["box2d-kengz", "gymnasium[box2d]"]
 dashboard = ["setuptools<81", "tensorboard"]
-distributed = ["ray"]
 envpool = ["envpool"]
 haiku = ["dm-haiku"]
 mujoco = ["gymnasium[mujoco]"]
@@ -55,7 +54,6 @@ all-reference = [
     { include-group = "atari" },
     { include-group = "box2d" },
     { include-group = "dashboard" },
-    { include-group = "distributed" },
     { include-group = "envpool" },
     { include-group = "haiku" },
     { include-group = "mujoco" },
@@ -77,4 +75,4 @@ conflicts = [
 ]
 
 [tool.uv.sources]
-cpprb = { git = "https://github.com/tinker495/cpprb" }
+ferrb = { git = "https://github.com/tinker495/ferrb", tag = "v0.1.0" }

@@ -22,7 +22,6 @@ class APE_X_DQN(Ape_X_Family):
             self.param_noise,
             self.policy_kwargs,
         )
-        self.actor_builder = self.get_actor_builder()
 
         self.preproc, self.model, self.params = self.model_builder(
             next(self.key_seq), print_model=True
@@ -38,43 +37,8 @@ class APE_X_DQN(Ape_X_Family):
     def get_q(self, params, obses, key=None) -> jnp.ndarray:
         return self.model(params, key, self.preproc(params, key, obses))
 
-    def get_actor_builder(self):
-        gamma = self._gamma
-        prioritized_replay_eps = self.prioritized_replay_eps
-
-        def builder():
-            def get_abs_td_error(
-                model,
-                preproc,
-                params,
-                obses,
-                actions,
-                rewards,
-                nxtobses,
-                terminateds,
-                key,
-            ):
-                q_values = jnp.take_along_axis(
-                    model(params, key, preproc(params, key, convert_normalized_obs(obses))),
-                    actions.astype(jnp.int32),
-                    axis=1,
-                )
-                next_q_values = jnp.max(
-                    model(params, key, preproc(params, key, convert_normalized_obs(nxtobses))),
-                    axis=1,
-                    keepdims=True,
-                )
-                target = rewards + gamma * (1.0 - terminateds) * next_q_values
-                td_error = q_values - target
-                return jnp.squeeze(jnp.abs(td_error)) + prioritized_replay_eps
-
-            def actor(model, preproc, params, obses, key):
-                q_values = model(params, key, preproc(params, key, convert_normalized_obs(obses)))
-                return jnp.argmax(q_values, axis=1)
-
-            return get_abs_td_error, actor
-
-        return builder
+    def _get_actions(self, params, obses, key=None) -> jnp.ndarray:
+        return jnp.argmax(self.get_q(params, convert_normalized_obs(obses), key), axis=1)
 
     def _train_step(
         self,
@@ -154,9 +118,7 @@ class APE_X_DQN(Ape_X_Family):
         vals = jnp.take_along_axis(self.get_q(params, obses, key), actions, axis=1)
         error = jnp.squeeze(vals - targets)
         loss = jnp.square(error)
-        return jnp.mean(loss * jnp.squeeze(weights)), jnp.abs(
-            error
-        )  # remove weight multiply cpprb weight is something wrong
+        return jnp.mean(loss * jnp.squeeze(weights)), jnp.abs(error)
 
     def _target(
         self,

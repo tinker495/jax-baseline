@@ -1,6 +1,6 @@
 import random
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from typing import Any, Literal
@@ -25,7 +25,6 @@ from jaxbl.core.env_protocols import (
     EnvironmentMetadata,
     Observation,
     PreparedEnvSpec,
-    PreparedWorkerEnvSpec,
     SingleEnv,
     VectorizedEnv,
 )
@@ -37,7 +36,6 @@ __all__ = [
     "EnvPoolVectorizedEnv",
     "GymVectorizedEnv",
     "PreparedEnvSpec",
-    "PreparedWorkerEnvSpec",
     "VectorizedEnv",
     "get_env_builder",
     "get_env_info",
@@ -143,6 +141,33 @@ def get_env_builder(
     if reuse_for_eval and env_backend == "envpool":
         raise ValueError("EnvPool does not support training environment state preservation")
 
+    def make_vector_env(worker, seed, render_mode=None, reuse_for_eval=False, metric_suffixes=None):
+        # Vectorized backend is an explicit choice: gymnasium AsyncVectorEnv
+        # (default, portable) or EnvPool (faster, only for envs it ships).
+        if env_backend == "envpool":
+            if not _is_envpool_supported(env_name):
+                raise ValueError(
+                    f"env_backend='envpool' requested but EnvPool has no spec for "
+                    f"{env_name!r}; use env_backend='gymnasium' or a supported env id."
+                )
+            return EnvPoolVectorizedEnv(
+                env_name,
+                worker_num=worker,
+                seed=seed,
+                observation_key=observation_key,
+                render_mode=render_mode,
+                metric_suffixes=metric_suffixes,
+            )
+        return GymVectorizedEnv(
+            env_name,
+            worker_num=worker,
+            seed=seed,
+            observation_key=observation_key,
+            reuse_for_eval=reuse_for_eval,
+            render_mode=render_mode,
+            metric_suffixes=metric_suffixes,
+        )
+
     def env_builder(worker=1, render_mode=None, seed=None):
         if env_backend == "mjlab":
             from env_builder.mjlab_env import make_mjlab_env
@@ -159,29 +184,12 @@ def get_env_builder(
                 reuse_for_eval=reuse_for_eval and render_mode is None,
                 share_actor_obs=share_actor_obs,
             )
-        # Vectorized backend is an explicit choice: gymnasium AsyncVectorEnv
-        # (default, portable) or EnvPool (faster, only for envs it ships).
-        if worker > 1 and env_backend == "envpool":
-            if not _is_envpool_supported(env_name):
-                raise ValueError(
-                    f"env_backend='envpool' requested but EnvPool has no spec for "
-                    f"{env_name!r}; use env_backend='gymnasium' or a supported env id."
-                )
-            return EnvPoolVectorizedEnv(
-                env_name,
-                worker_num=worker,
-                seed=seed,
-                observation_key=observation_key,
-                render_mode=render_mode,
-            )
         if worker > 1:
-            return GymVectorizedEnv(
-                env_name,
-                worker_num=worker,
-                seed=seed,
-                observation_key=observation_key,
-                reuse_for_eval=reuse_for_eval and render_mode is None,
+            return make_vector_env(
+                worker,
+                seed,
                 render_mode=render_mode,
+                reuse_for_eval=reuse_for_eval and render_mode is None,
             )
         from env_builder.atari_wrappers import get_env_type, make_wrap_atari
 
@@ -235,12 +243,13 @@ def get_env_builder(
             _close_envs(env, eval_env)
             raise
 
-    def prepare_worker_env(seed=None):
-        env = env_builder(1, seed=seed)
-        return PreparedWorkerEnvSpec(env=env, env_info=_single_env_info(env, env_name))
+    def prepare_actor_env(num_workers=1, seed=None, metric_suffixes=None):
+        if env_backend == "mjlab":
+            raise ValueError("Actor threads step Gymnasium or EnvPool environments, not mjlab")
+        return make_vector_env(num_workers, seed, metric_suffixes=metric_suffixes)
 
     env_builder.prepare_envs = prepare_envs
-    env_builder.prepare_worker_env = prepare_worker_env
+    env_builder.prepare_actor_env = prepare_actor_env
     env_builder.supports_render = True
 
     env_info = {
@@ -295,8 +304,7 @@ def _is_envpool_supported(env_name: str) -> bool:
 class EnvPoolVectorizedEnv(VectorizedEnv):
     """High-performance vectorized environment using EnvPool.
 
-    EnvPool provides C++ based parallel environment execution,
-    achieving much higher throughput than Ray-based parallelization.
+    EnvPool steps all environments in C++ threads instead of one Python process each.
 
     Features:
     - Auto-reset: Environments automatically reset when done
@@ -304,7 +312,16 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
     - High performance: Up to 1M FPS for Atari, 3M FPS for MuJoCo
     """
 
-    def __init__(self, env_id, worker_num=8, seed=None, observation_key=None, *, render_mode=None):
+    def __init__(
+        self,
+        env_id,
+        worker_num=8,
+        seed=None,
+        observation_key=None,
+        *,
+        render_mode=None,
+        metric_suffixes: Sequence[str] | None = None,
+    ):
         import envpool
 
         self.env_id = env_id
@@ -318,7 +335,9 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
 
         # Determine if this is an Atari environment
         self._is_atari = self._check_atari_env(envpool_env_id)
-        self._metrics = GymEnvMetrics(worker_num, "reward" if self._is_atari else "original_reward")
+        self._metrics = GymEnvMetrics(
+            worker_num, "reward" if self._is_atari else "original_reward", metric_suffixes
+        )
 
         # Create EnvPool environment
         # EnvPool uses 'gymnasium' env_type for gymnasium compatibility
@@ -549,13 +568,14 @@ class GymVectorizedEnv(VectorizedEnv):
         *,
         reuse_for_eval=False,
         render_mode=None,
+        metric_suffixes: Sequence[str] | None = None,
     ):
         self.env_id = env_id
         self.worker_num = worker_num
         self._observation_key = observation_key
         self._reuse_for_eval = reuse_for_eval
         self._evaluation_active = False
-        self._metrics = GymEnvMetrics(worker_num)
+        self._metrics = GymEnvMetrics(worker_num, worker_suffixes=metric_suffixes)
         self._pending_result: tuple[Observation, Any, Any, Any, dict[str, Any]] | None = None
 
         # Create vectorized environment using gymnasium

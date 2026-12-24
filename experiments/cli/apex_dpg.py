@@ -5,12 +5,11 @@ from env_builder.env_builder import get_env_builder
 # isort: on
 from experiments.cli._run import (
     AlgoSpec,
-    DistributedFamilyRunner,
+    FamilyRunner,
     actor_critic_policy_kwargs,
-    run_distributed_family,
+    run_sebulba_family,
 )
 from experiments.optimizers import make_batch_scaled_optimizer_factory
-from jaxbl.APE_X.dpg_worker import Ape_X_Worker
 from jaxbl.DDPG.apex_ddpg import APE_X_DDPG
 from jaxbl.TD3.apex_td3 import APE_X_TD3
 from replay_memory.replay_factory import make_apex_replay
@@ -50,16 +49,14 @@ def add_args(parser):
     parser.add_argument("--eps_decay", type=float, default=3, help="exploration fraction")
 
 
-def make_workers(args, runtime):
+def build_env(args):
     env_builder, _ = get_env_builder(args.env)
-    return [
-        runtime.create_worker(Ape_X_Worker, env_builder, seed=args.seed + i)
-        for i in range(args.worker)
-    ]
+    return env_builder, actor_critic_policy_kwargs(args)
 
 
 def _common(a):
     return {
+        "num_workers": a.worker,
         "gamma": a.gamma,
         "learning_rate": a.learning_rate,
         "batch_num": a.batch_num,
@@ -76,7 +73,7 @@ def _common(a):
         "optimizer_factory": make_batch_scaled_optimizer_factory(
             a.optimizer, a.batch_num * a.batch_size
         ),
-        "apex_replay_factory": make_apex_replay,
+        "replay_factory": make_apex_replay,
     }
 
 
@@ -86,18 +83,16 @@ ALGOS = {
 }
 
 
-APEX_DPG_RUNNER = DistributedFamilyRunner(
+APEX_DPG_RUNNER = FamilyRunner(
     add_args=add_args,
-    make_workers=make_workers,
-    policy_kwargs=actor_critic_policy_kwargs,
+    build_env=build_env,
     algos=ALGOS,
     maker_pkg="model_builder.{lib}.dpg",
-    ray_cpu_headroom=2,
 )
 
 
 def main(argv=None):
-    run_distributed_family(APEX_DPG_RUNNER, argv)
+    run_sebulba_family(APEX_DPG_RUNNER, argv)
     return 0
 
 

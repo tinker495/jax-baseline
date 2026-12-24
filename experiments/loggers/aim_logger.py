@@ -64,9 +64,8 @@ class AimRun:
 class AimLogger:
     """LoggerFactory + context manager mapping a training run to one Aim Run.
 
-    ``__enter__`` is idempotent: the distributed Ray logger actor re-enters per
-    call, and every entry returns the same live Run, so the centralized actor
-    maps to a single Aim Run. The Run is closed on ``close`` / ``__del__``.
+    ``__enter__`` is idempotent: training and the final test enter it in turn, and every
+    entry returns the same live Run. The Run is closed on ``close`` / ``__del__``.
     """
 
     def __init__(
@@ -142,8 +141,8 @@ def make_aim_logger_factory(
     """Return a ``LoggerFactory`` for Aim, capturing the CLI backend config.
 
     The ``aim`` import happens here (only when ``--logger aim`` is selected), so
-    an uninstalled extra fails fast with a clear message before training or
-    ``ray.init()`` starts.
+    an uninstalled extra fails fast with a clear message before training
+    starts.
     """
     return partial(
         AimLogger,

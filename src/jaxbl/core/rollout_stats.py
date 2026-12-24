@@ -1,16 +1,15 @@
 """Rollout episode statistics for the local off-policy / on-policy families.
 
 The :class:`EpisodeTracker` owns the ``rollout/`` measurement namespace for the
-single-process training families. Where ``eval`` produces one aggregated point
+local training families. Where ``eval`` produces one aggregated point
 per ``eval_freq``, rollout episodes finish at irregular and (vectorized)
 parallel times, so completed episodes are pushed into a fixed window and the
 window mean is logged periodically.
 
 The tracker writes algorithm-level episode statistics; environment adapters
 write their own measurements. It reuses the shared
-:func:`jaxbl.core.eval.log_measurement` tag-writer. The distributed
-families keep their own server-side aggregation and do not use this tracker
-(documented inconsistency, see ADR 0003).
+:func:`jaxbl.core.eval.log_measurement` tag-writer. Actor threads
+average their episodes in :class:`jaxbl.core.sebulba.RolloutMetrics` instead.
 """
 
 import statistics

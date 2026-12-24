@@ -3,7 +3,7 @@
 실험 대상과 벤치마크를 기준으로 분류한다. 알고리즘, 환경 이름, 병렬 실행 구성은 파일명으로 구분한다.
 
 YAML의 `category`는 실험 주제이며 폴더 이름과 맞춘다. `runner`는 실행할 CLI를 지정한다.
-같은 PPO도 `runner: pg`이면 일반 학습, `runner: impala`이면 분산 학습으로 실행한다.
+같은 PPO도 `runner: pg`이면 일반 학습, `runner: impala`이면 액터 스레드가 수집하는 동안 학습하는 Sebulba 방식으로 실행한다.
 
 ```yaml
 category: atari_100k
@@ -26,7 +26,7 @@ Aim의 experiment와 W&B의 project도 `category`를 사용하므로 같은 카�
 | 폴더                                 | 실험 대상                          | 대표 설정                                                                                                                             |
 | ------------------------------------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | [atari_100k/](atari_100k/)           | Atari 100K 샘플 효율 실험          | [Breakout DQN 계열](atari_100k/dqn_breakout100k.yaml), [Asterix DQN 계열](atari_100k/dqn_asterix100k.yaml)                            |
-| [atari/](atari/)                     | 일반 Atari 실험과 분산 학습        | [Breakout DQN](atari/dqn_breakout.yaml), [Breakout PG](atari/pg_breakout.yaml), [Space Invaders APE-X](atari/apex_spaceinvaders.yaml) |
+| [atari/](atari/)                     | 일반 Atari 실험과 APE-X·IMPALA     | [Breakout DQN](atari/dqn_breakout.yaml), [Breakout PG](atari/pg_breakout.yaml), [Space Invaders APE-X](atari/apex_spaceinvaders.yaml) |
 | [mjlab/](mjlab/README.md)            | mjlab의 Cartpole·보행·로봇팔 실험  | [권장 설정과 출처](mjlab/README.md), [Go1 rough PPO](mjlab/pg_mjlab_go1_rough.yaml), [YAM PPO](mjlab/pg_mjlab_yam.yaml)               |
 | [mujoco/](mujoco/)                   | Humanoid·Walker2d 연속 제어        | [Humanoid DPG](mujoco/dpg_humanoid.yaml), [Walker2d APE-X](mujoco/apex_dpg_walker2d.yaml), [Humanoid XQC](mujoco/xqc_humanoid.yaml)   |
 | [box2d/](box2d/)                     | LunarLander·BipedalWalker          | [LunarLander PG](box2d/pg_lunarlander.yaml), [BipedalWalker IMPALA](box2d/impala_bipedal.yaml)                                        |
@@ -102,17 +102,17 @@ uv run exp experiments/configs/atari/dqn_breakout.yaml --dry-run --set model=../
 
 일반 `qnet`·`dpg`·`pg` 실행에서는 `eval_eps`로 평가 한 번의 episode 수를 지정한다
 (기본 20). `eval_num`은 전체 학습 중 주기적 평가의 목표 횟수이며, 정상 종료 시 최종
-평가는 별도로 수행한다. 분산 계열의 `rollout/` 지표는 학습 중 행동 정책의 결과이며,
+평가는 별도로 수행한다. Sebulba 계열(`impala`·`apex_*`)의 `rollout/` 지표는 학습 중 행동 정책의 결과이며,
 별도의 frozen-policy 평가로 해석하지 않는다.
 
-| 지표                    | 의미                                                                                                            |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `progress/env_steps`    | 평가와 자동 reset용 dummy 행을 제외한 실제 학습 transition 수                                                   |
-| `progress/update_steps` | 수행된 minibatch 업데이트 횟수. 같은 minibatch의 actor·critic 갱신은 한 번으로 센다.                            |
-| `time/elapsed_seconds`  | 학습 시작 이후 경과 시간. 학습 중 평가·worker 준비와 정리는 포함하고, 모델 초기화·체크포인트 직렬화는 제외한다. |
+| 지표                    | 의미                                                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `progress/env_steps`    | 평가와 자동 reset용 dummy 행을 제외한 실제 학습 transition 수                                                             |
+| `progress/update_steps` | 수행된 minibatch 업데이트 횟수. 같은 minibatch의 actor·critic 갱신은 한 번으로 센다.                                      |
+| `time/elapsed_seconds`  | 학습 시작 이후 경과 시간. 학습 중 평가와 액터 스레드 종료는 포함하고, 환경 생성·모델 초기화·체크포인트 직렬화는 제외한다. |
 
 기존 그래프의 step 축은 유지한다. 일반 계열의 `steps` 예산은 vector worker의 slot 수로
-계산하며 dummy 행을 포함할 수 있다. 분산 계열의 예산은 learner 반복 횟수다.
+계산하며 dummy 행을 포함할 수 있다. Sebulba 계열의 예산은 learner 반복 횟수다.
 계열 간 비교에는 위 지표 중 목적에 맞는 단위를 사용한다.
 
 `--dry-run`은 활성 variant 전체의 옵션 이름·값·알고리즘 및 모델 backend 조합·모델 JSON을

@@ -64,9 +64,8 @@ class WandbRun:
 class WandbLogger:
     """LoggerFactory + context manager mapping a training run to one W&B run.
 
-    ``__enter__`` is idempotent: the distributed Ray logger actor re-enters per
-    call, and every entry returns the same live run, so the centralized actor
-    maps to a single W&B run. The run is finished on ``close`` or by W&B's own
+    ``__enter__`` is idempotent: training and the final test enter it in turn, and every
+    entry returns the same live run. The run is finished on ``close`` or by W&B's own
     process-exit handler; there is no ``__del__``, because a finish() during
     interpreter shutdown blocks on the already torn-down W&B service.
     """
@@ -145,8 +144,8 @@ def make_wandb_logger_factory(
     """Return a ``LoggerFactory`` for W&B, capturing the CLI backend config.
 
     The ``wandb`` import happens here (only when ``--logger wandb`` is selected),
-    so an uninstalled extra fails fast with a clear message before training or
-    ``ray.init()`` starts.
+    so an uninstalled extra fails fast with a clear message before training
+    starts.
     """
     return partial(
         WandbLogger,

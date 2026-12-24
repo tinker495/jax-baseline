@@ -5,12 +5,11 @@ from env_builder.env_builder import get_env_builder
 # isort: on
 from experiments.cli._run import (
     AlgoSpec,
-    DistributedFamilyRunner,
+    FamilyRunner,
     default_policy_kwargs,
-    run_distributed_family,
+    run_sebulba_family,
 )
 from experiments.optimizers import make_batch_scaled_optimizer_factory
-from jaxbl.APE_X.worker import Ape_X_Worker
 from jaxbl.C51.apex_c51 import APE_X_C51
 from jaxbl.DQN.apex_dqn import APE_X_DQN
 from jaxbl.IQN.apex_iqn import APE_X_IQN
@@ -59,16 +58,14 @@ def add_args(parser):
     parser.add_argument("--compress_memory", action="store_true")
 
 
-def make_workers(args, runtime):
+def build_env(args):
     env_builder, _ = get_env_builder(args.env)
-    return [
-        runtime.create_worker(Ape_X_Worker, env_builder, seed=args.seed + i)
-        for i in range(args.worker)
-    ]
+    return env_builder, default_policy_kwargs(args)
 
 
 def _common(a):
     return {
+        "num_workers": a.worker,
         "gamma": a.gamma,
         "learning_rate": a.learning_rate,
         "batch_num": a.batch_num,
@@ -90,7 +87,7 @@ def _common(a):
         ),
         "compress_memory": a.compress_memory,
         "seed": a.seed,
-        "apex_replay_factory": make_apex_replay,
+        "replay_factory": make_apex_replay,
     }
 
 
@@ -119,18 +116,16 @@ ALGOS = {
 }
 
 
-APEX_QNET_RUNNER = DistributedFamilyRunner(
+APEX_QNET_RUNNER = FamilyRunner(
     add_args=add_args,
-    make_workers=make_workers,
-    policy_kwargs=default_policy_kwargs,
+    build_env=build_env,
     algos=ALGOS,
     maker_pkg="model_builder.{lib}.qnet",
-    ray_cpu_headroom=2,
 )
 
 
 def main(argv=None):
-    run_distributed_family(APEX_QNET_RUNNER, argv)
+    run_sebulba_family(APEX_QNET_RUNNER, argv)
     return 0
 
 

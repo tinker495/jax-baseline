@@ -1,10 +1,12 @@
+from collections.abc import Sequence
+
 import jax.numpy as jnp
 
 from jaxbl.core.env_protocols import (
+    ActorEnvAdapter,
     EnvInfo,
     EvaluationContextEnv,
     PreparedEnvSpec,
-    PreparedWorkerEnvSpec,
     SingleEnv,
     VectorizedEnv,
     VectorizedEvalEnv,
@@ -131,45 +133,31 @@ def get_local_env_info(env_builder, num_workers=1, seed=None, include_action_typ
     return result
 
 
-def prepare_worker_env(env_builder, seed=None):
-    """Return a single worker env and adapter-provided normalized metadata."""
-    prepare = getattr(env_builder, "prepare_worker_env", None)
-    if not callable(prepare):
-        raise ValueError("Environment adapter must expose prepare_worker_env(seed=...)")
-    prepared = prepare(seed=seed)
-    if not isinstance(prepared, PreparedWorkerEnvSpec):
-        raise ValueError("prepare_worker_env must return PreparedWorkerEnvSpec")
-    env_info = _require_env_info(prepared.env_info)
-    if _validate_core_env_type(env_info) != "SingleEnv":
-        raise ValueError("Prepared worker env metadata must be SingleEnv")
-    if int(env_info["worker_num"]) != 1:
-        raise ValueError("Prepared worker env worker_num must be 1")
-    _require_single_env(prepared.env, "Prepared worker env")
-    return prepared.env, env_info
-
-
-def get_worker_env_info(workers, worker_info, include_action_type=False):
-    """Get standardized environment info from distributed worker handles.
-
-    Args:
-        workers: List of worker handles with normal get_info semantics.
-        worker_info: Runtime adapter callable that returns one worker's info.
-        include_action_type: If True, also return action_type
-
-    Returns:
-        observation_space, action_size, env_type [, action_type]
-    """
-    if not isinstance(workers, list):
-        raise ValueError("Invalid workers type")
-    env_info = _require_env_info(worker_info(workers[0]))
-    observation_space = env_info["observation_space"]
-    action_size = env_info["action_size"]
-    action_type = env_info["action_type"]
-    env_type = _validate_core_env_type(env_info)
-
-    if include_action_type:
-        return observation_space, action_size, env_type, action_type
-    return observation_space, action_size, env_type
+def prepare_actor_env(
+    env_builder: ActorEnvAdapter,
+    num_workers: int,
+    seed: int | None,
+    metric_suffixes: Sequence[str] | None = None,
+) -> tuple[VectorizedEnv, EnvInfo]:
+    """Return the vector env of a Sebulba actor and its adapter-provided metadata."""
+    if not isinstance(env_builder, ActorEnvAdapter):
+        raise ValueError(
+            "Environment adapter must expose "
+            "prepare_actor_env(num_workers=..., seed=..., metric_suffixes=...)"
+        )
+    if metric_suffixes is not None and len(metric_suffixes) != num_workers:
+        raise ValueError("Actor env needs one metric suffix per worker")
+    env = env_builder.prepare_actor_env(
+        num_workers=num_workers, seed=seed, metric_suffixes=metric_suffixes
+    )
+    if not isinstance(env, VectorizedEnv):
+        raise ValueError("Prepared actor env must satisfy the VectorizedEnv protocol")
+    env_info = _require_env_info(env.get_info())
+    if _validate_core_env_type(env_info) != "VectorizedEnv":
+        raise ValueError("Prepared actor env metadata must be VectorizedEnv")
+    if env_info["worker_num"] != num_workers:
+        raise ValueError(f"Prepared actor env worker_num must be {num_workers}")
+    return env, env_info
 
 
 def infer_action_meta(action_type):

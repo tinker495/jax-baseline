@@ -21,6 +21,14 @@ class MetricLogger(Protocol):
 
 
 @runtime_checkable
+class MetricTotalLogger(MetricLogger, Protocol):
+    """Sink that keeps averaging, so it takes each mean as its sum and sample count."""
+
+    def log_metric_total(self, key: str, total: float, weight: int) -> None:
+        ...
+
+
+@runtime_checkable
 class LoggerRun(MetricLogger, Protocol):
     """The stable contract the Algorithm Core logs through inside a run.
 
@@ -48,7 +56,7 @@ class LoggerRun(MetricLogger, Protocol):
 class NoOpLoggerRun:
     """Protocol-safe ``LoggerRun`` used when no experiment adapter is injected."""
 
-    def __init__(self, local_dir: str):
+    def __init__(self, local_dir: str | None):
         self.local_dir = local_dir or "."
 
     def log_param(self, hparam_dict: dict) -> None:
@@ -70,7 +78,9 @@ class NoOpLoggerRun:
 class NoOpLogger:
     """Protocol-safe logger used when no experiment adapter is injected."""
 
-    def __init__(self, run_name: str, experiment_name: str, local_dir: str, agent: Any | None):
+    def __init__(
+        self, run_name: str, experiment_name: str, local_dir: str | None, agent: Any | None
+    ):
         self.run = NoOpLoggerRun(local_dir)
 
     def log_hparams(self, agent_or_hparams: Any) -> None:
