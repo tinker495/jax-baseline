@@ -42,35 +42,41 @@ def get_gaes(rewards, terminateds, truncateds, values, next_values, gamma, lamda
     truncateds = truncateds.reshape(values.shape).astype(bool)
     bootstrap = jnp.where(terminateds, jnp.zeros_like(next_values), next_values)
     deltas = rewards + gamma * bootstrap - values
-
-    def f(last_gae_lam, info):
-        delta, term, trunc = info
-        boundary = jnp.logical_or(term, trunc)
-        continuation = jnp.where(boundary, jnp.zeros_like(last_gae_lam), last_gae_lam)
-        last_gae_lam = delta + gamma * lamda * continuation
-        return last_gae_lam, last_gae_lam
-
-    _, advs = jax.lax.scan(
-        f,
-        jnp.zeros_like(deltas[0]),
-        (deltas, terminateds, truncateds),
-        reverse=True,
+    # Reverse first-order linear recurrence A_t = delta_t + c_t * A_{t+1} solved in
+    # O(log T) parallel steps via associative_scan instead of T serial GPU loop iterations.
+    discounts = jnp.where(
+        jnp.logical_or(terminateds, truncateds),
+        jnp.zeros_like(deltas),
+        jnp.asarray(gamma * lamda, dtype=deltas.dtype),
     )
-    return advs
+
+    def combine(later, earlier):
+        a_later, b_later = later
+        a_earlier, b_earlier = earlier
+        return a_earlier * a_later, b_earlier + a_earlier * b_later
+
+    _, advs_rev = jax.lax.associative_scan(combine, (discounts[::-1], deltas[::-1]), axis=0)
+    return advs_rev[::-1]
 
 
 ADVANTAGE_NORMALIZE_SCOPES = ("batch", "minibatch")
 
 
-def normalize_advantage(adv):
+def normalize_advantage(adv, mask=None):
     """Standardize advantages to zero mean / unit std (eps-guarded).
 
-    Reduces over every element of ``adv``, so the scope is set by what is passed
-    in: the whole flattened rollout gives batch-scope normalization (once per
-    update), a single minibatch gives minibatch-scope normalization (PPO2-style,
-    recomputed per minibatch per epoch).
+    Reduces over every element of ``adv`` (or only ``mask``-weighted elements when
+    provided), so the scope is set by what is passed in: the whole flattened rollout
+    gives batch-scope normalization (once per update), a single minibatch gives
+    minibatch-scope normalization (PPO2-style, recomputed per minibatch per epoch).
     """
-    return (adv - jnp.mean(adv, keepdims=True)) / (jnp.std(adv, keepdims=True) + 1e-6)
+    if mask is None:
+        return (adv - jnp.mean(adv, keepdims=True)) / (jnp.std(adv, keepdims=True) + 1e-6)
+    weights = mask.astype(adv.dtype).reshape(adv.shape)
+    count = jnp.maximum(jnp.sum(weights), 1.0)
+    mean = jnp.sum(weights * adv) / count
+    var = jnp.sum(weights * jnp.square(adv - mean)) / count
+    return (adv - mean) / (jnp.sqrt(var) + 1e-6)
 
 
 def validate_advantage_normalize_scope(scope):

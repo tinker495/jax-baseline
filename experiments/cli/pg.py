@@ -13,6 +13,7 @@ from experiments.cli._run import (
 from experiments.optimizers import make_optimizer_factory
 from jax_baselines.A2C.a2c import A2C
 from jax_baselines.PPO.ppo import PPO
+from jax_baselines.PPOPlus.ppo_plus import PPOPlus
 from jax_baselines.SPO.spo import SPO
 from jax_baselines.TPPO.tppo import TPPO
 
@@ -31,10 +32,34 @@ def add_args(parser):
     parser.add_argument("--worker", type=int, default=1, help="gym_worker_size")
     parser.add_argument("--algo", type=str, default="A2C", help="algo ID")
     parser.add_argument("--learning_rate", type=float, default=3e-4, help="learning rate")
+    parser.add_argument(
+        "--critic_learning_rate",
+        type=float,
+        default=None,
+        help="PPOPlus critic learning rate (defaults to --learning_rate)",
+    )
     parser.add_argument("--gamma", type=float, default=0.995, help="gamma")
     parser.add_argument("--lamda", type=float, default=0.95, help="gae lamda")
     parser.add_argument("--batch", type=int, default=32, help="batch size")
     parser.add_argument("--mini_batch", type=int, default=32, help="batch size")
+    parser.add_argument(
+        "--critic_batch",
+        type=int,
+        default=None,
+        help="PPOPlus critic minibatch size (defaults to --mini_batch)",
+    )
+    parser.add_argument(
+        "--buffer_size",
+        type=float,
+        default=50000,
+        help="PPOPlus off-policy critic replay buffer capacity",
+    )
+    parser.add_argument(
+        "--critic_updates_per_epoch",
+        type=int,
+        default=None,
+        help="PPOPlus critic updates per epoch (default: one pass over valid replay buffer)",
+    )
     parser.add_argument("--steps", type=float, default=1e6, help="step size")
     parser.add_argument(
         "--eval_num",
@@ -64,14 +89,58 @@ def add_args(parser):
         "--max_grad_norm",
         type=float,
         default=None,
-        help="global gradient norm clipping threshold; omitted disables clipping",
+        help="global gradient norm clipping threshold (actor only in PPOPlus); omitted disables",
     )
     parser.add_argument(
         "--lr_annealing",
         action="store_true",
         help="linearly anneal learning rate from the configured value to 0",
     )
-    parser.add_argument("--ent_coef", type=float, default=0.001, help="entropy coefficient")
+    parser.add_argument(
+        "--ent_coef",
+        type=str,
+        default=None,
+        help="entropy coefficient (default: 0.001 for PG, 'auto_1.0' for PPOPlus)",
+    )
+    parser.add_argument(
+        "--target_entropy_scale",
+        type=float,
+        default=0.5,
+        help="PPOPlus target entropy multiplier (-scale * action_dim)",
+    )
+    parser.add_argument(
+        "--min_temperature",
+        type=float,
+        default=1e-3,
+        help="PPOPlus lower floor for adaptive entropy temperature",
+    )
+    parser.add_argument("--critic_num", type=int, default=2, help="PPOPlus Q-critic ensemble size")
+    parser.add_argument(
+        "--num_value_samples",
+        type=int,
+        default=10,
+        help="PPOPlus Monte Carlo action samples for soft V(s) estimation",
+    )
+    parser.add_argument(
+        "--min_target",
+        action="store_true",
+        help="PPOPlus ablation: use minimum across critics as shared TD target",
+    )
+    parser.add_argument(
+        "--on_policy_critic",
+        action="store_true",
+        help="PPOPlus ablation: reset critic replay buffer each rollout",
+    )
+    parser.add_argument(
+        "--no_layer_norm",
+        action="store_true",
+        help="PPOPlus ablation: disable LayerNorm in actor and critic MLPs",
+    )
+    parser.add_argument(
+        "--no_bound_actions",
+        action="store_true",
+        help="PPOPlus ablation: disable tanh action squashing",
+    )
     parser.add_argument("--epoch_num", type=int, default=4, help="epoch number")
     parser.add_argument("--ppo_eps", type=float, default=0.2, help="PPO policy clip range")
     parser.add_argument(
@@ -113,17 +182,15 @@ def build_env(args):
     return env_builder, policy_kwargs
 
 
-def _common(a):
+def _pg_base(a):
     return {
         "num_workers": a.worker,
         "eval_eps": a.eval_eps,
         "gamma": a.gamma,
         "learning_rate": a.learning_rate,
         "batch_size": a.batch,
-        "ent_coef": a.ent_coef,
         "obs_rms_norm": a.obs_rms_norm,
         "memory_backend": a.memory_backend,
-        "use_entropy_adv_shaping": a.use_entropy_adv_shaping,
         "log_dir": a.logdir,
         "optimizer_factory": make_optimizer_factory(
             a.optimizer,
@@ -132,6 +199,14 @@ def _common(a):
         ),
         "lr_annealing": a.lr_annealing,
         "seed": a.seed,
+    }
+
+
+def _common(a):
+    return {
+        **_pg_base(a),
+        "ent_coef": 0.001 if a.ent_coef is None else float(a.ent_coef),
+        "use_entropy_adv_shaping": a.use_entropy_adv_shaping,
     }
 
 
@@ -155,6 +230,37 @@ def _ppo_build(a):
     }
 
 
+def _ppo_plus_build(a):
+    return {
+        **_pg_base(a),
+        "lamda": a.lamda,
+        "critic_learning_rate": a.critic_learning_rate,
+        "minibatch_size": a.mini_batch,
+        "critic_batch_size": a.critic_batch,
+        "epoch_num": a.epoch_num,
+        "ppo_eps": a.ppo_eps,
+        "buffer_size": int(a.buffer_size),
+        "critic_updates_per_epoch": a.critic_updates_per_epoch,
+        "ent_coef": "auto_1.0" if a.ent_coef is None else a.ent_coef,
+        "target_entropy_scale": a.target_entropy_scale,
+        "min_temperature": a.min_temperature,
+        "bound_actions": not a.no_bound_actions,
+        "num_critics": a.critic_num,
+        "min_target": a.min_target,
+        "use_layer_norm": not a.no_layer_norm,
+        "num_value_samples": a.num_value_samples,
+        "on_policy_critic": a.on_policy_critic,
+        "gae_normalize": a.gae_normalize,
+        "gae_normalize_scope": a.gae_normalize_scope,
+        # Paper clips actor gradients only so unnormalized Q-critic targets are not throttled.
+        "critic_optimizer_factory": make_optimizer_factory(
+            a.optimizer,
+            eps=a.optimizer_eps,
+            grad_max=None,
+        ),
+    }
+
+
 def _tppo_build(a):
     return {
         **_ppo_like(a),
@@ -165,6 +271,7 @@ def _tppo_build(a):
 ALGOS = {
     "A2C": AlgoSpec(A2C, "ac", _common),
     "PPO": AlgoSpec(PPO, "ac", _ppo_build),
+    "PPOPlus": AlgoSpec(PPOPlus, "ppo_plus", _ppo_plus_build),
     "TPPO": AlgoSpec(TPPO, "ac", _tppo_build),
     "SPO": AlgoSpec(SPO, "ac", _ppo_build),
 }
