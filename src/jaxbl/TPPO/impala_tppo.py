@@ -5,12 +5,11 @@ import optax
 from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
-from jaxbl.math.policy_math import kl_divergence_continuous, kl_divergence_discrete
-
-# Upper bound on the log-ratio before exp. A replayed action far from the current mean can push it
-# past the float32 range of exp (~88.7), and its advantage has often underflowed to 0, so the loss
-# becomes 0 * inf = NaN. Squared gradients in adaptive optimizers overflow earlier (~44.4).
-MAX_LOG_RATIO = 20.0
+from jaxbl.math.policy_math import (
+    bounded_policy_ratio,
+    kl_divergence_continuous,
+    kl_divergence_discrete,
+)
 
 
 class IMPALA_TPPO(IMPALA_Family):
@@ -313,7 +312,7 @@ class IMPALA_TPPO(IMPALA_Family):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(jnp.minimum(log_prob - old_act_prob, MAX_LOG_RATIO))
+        ratio = bounded_policy_ratio(log_prob - old_act_prob)
         kl = jax.vmap(kl_divergence_discrete)(old_prob, prob)
         actor_loss = -jnp.mean(
             jnp.where(
@@ -359,7 +358,7 @@ class IMPALA_TPPO(IMPALA_Family):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(jnp.minimum(log_prob - old_act_prob, MAX_LOG_RATIO))
+        ratio = bounded_policy_ratio(log_prob - old_act_prob)
         kl = jax.vmap(kl_divergence_continuous)(old_prob_std, prob_std)
         actor_loss = -jnp.mean(
             jnp.where(

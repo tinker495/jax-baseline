@@ -2,6 +2,7 @@ import jax
 import jax.numpy as jnp
 
 from jaxbl.IMPALA.surrogate_base import SurrogateIMPALA
+from jaxbl.math.policy_math import bounded_policy_ratio
 
 
 class IMPALA_SPO(SurrogateIMPALA):
@@ -22,7 +23,7 @@ class IMPALA_SPO(SurrogateIMPALA):
         adv = jax.lax.stop_gradient(adv)
 
         is_ratio = jnp.clip(jnp.exp(mu_prob - pi_prob), 0.0, 2.0)
-        ratio = is_ratio * jnp.exp(log_prob - mu_prob)
+        ratio = is_ratio * bounded_policy_ratio(log_prob - mu_prob, loss_degree=2)
         # SPO loss: -E{r_t(θ)·Â(s_t,a_t) - |Â(s_t,a_t)|/(2ε)·[r_t(θ) - 1]²}
         spo_term1 = ratio * adv
         spo_term2 = jnp.abs(adv) / (2 * self.ppo_eps) * jnp.square(ratio - 1)
@@ -54,7 +55,7 @@ class IMPALA_SPO(SurrogateIMPALA):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - mu_prob)
+        ratio = bounded_policy_ratio(log_prob - mu_prob, loss_degree=2)
         # SPO loss: -E{r_t(θ)·Â(s_t,a_t) - |Â(s_t,a_t)|/(2ε)·[r_t(θ) - 1]²}
         spo_term1 = ratio * adv
         spo_term2 = jnp.abs(adv) / (2 * self.ppo_eps) * jnp.square(ratio - 1)

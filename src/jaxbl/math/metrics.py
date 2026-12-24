@@ -3,6 +3,8 @@
 import jax
 import jax.numpy as jnp
 
+from jaxbl.math.policy_math import MAX_LOG_RATIO
+
 
 def _weighted(value, weight):
     return jnp.where(weight > 0, jnp.asarray(value) * weight, 0)
@@ -137,7 +139,8 @@ def policy_ratio_metrics(new_log_prob, old_log_prob, clip_eps) -> dict[str, jax.
     log_ratio = new_log_prob - old_log_prob
     ratio = jnp.exp(log_ratio)
     return {
-        "loss/approx_kl": jnp.mean(jnp.expm1(log_ratio) - log_ratio),
+        # One unbounded sample would turn the logged mean into inf.
+        "loss/approx_kl": jnp.mean(jnp.expm1(jnp.minimum(log_ratio, MAX_LOG_RATIO)) - log_ratio),
         "loss/clip_fraction": jnp.mean(jnp.abs(ratio - 1) > clip_eps),
     }
 

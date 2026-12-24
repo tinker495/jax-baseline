@@ -3,7 +3,11 @@ import jax.numpy as jnp
 
 from jaxbl.A2C.surrogate_base import SurrogatePolicyGradient
 from jaxbl.math.metrics import gaussian_metrics, policy_ratio_metrics
-from jaxbl.math.policy_math import kl_divergence_continuous, kl_divergence_discrete
+from jaxbl.math.policy_math import (
+    bounded_policy_ratio,
+    kl_divergence_continuous,
+    kl_divergence_discrete,
+)
 
 
 class PPO(SurrogatePolicyGradient):
@@ -24,7 +28,7 @@ class PPO(SurrogatePolicyGradient):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - old_prob)
+        ratio = bounded_policy_ratio(log_prob - old_prob)
         cross_entropy1 = -adv * ratio
         cross_entropy2 = -adv * jnp.clip(ratio, 1.0 - self.ppo_eps, 1.0 + self.ppo_eps)
         actor_loss = jnp.mean(jnp.maximum(cross_entropy1, cross_entropy2))
@@ -62,7 +66,7 @@ class PPO(SurrogatePolicyGradient):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - old_prob)
+        ratio = bounded_policy_ratio(log_prob - old_prob)
         cross_entropy1 = -adv * ratio
         cross_entropy2 = -adv * jnp.clip(ratio, 1.0 - self.ppo_eps, 1.0 + self.ppo_eps)
         actor_loss = jnp.mean(jnp.maximum(cross_entropy1, cross_entropy2))
