@@ -390,9 +390,11 @@ class Actor_Critic_Policy_Gradient_Family:
             transition_steps=self._lr_annealing_transition_steps(total_timesteps),
         )
         self.optimizer = self._make_optimizer(schedule)
+        # Compiled because this runs inside learn(): eager init uploads its constants implicitly.
+        init = jax.jit(self.optimizer.init)
         with jax.default_device(self.memory_device):
-            self.actor_opt_state = self.optimizer.init(self.actor_params)
-            self.critic_opt_state = self.optimizer.init(self.critic_params)
+            self.actor_opt_state = init(self.actor_params)
+            self.critic_opt_state = init(self.critic_params)
 
     def run_training_loop(self, ctx):
         with jax.default_device(self.memory_device):
