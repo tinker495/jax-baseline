@@ -72,6 +72,12 @@ def add_args(parser):
         help="linearly anneal learning rate from the configured value to 0",
     )
     parser.add_argument("--ent_coef", type=float, default=0.001, help="entropy coefficient")
+    parser.add_argument(
+        "--val_coef",
+        type=float,
+        default=0.25,
+        help="weight of the critic loss in the update of the CNN shared with the actor",
+    )
     parser.add_argument("--epoch_num", type=int, default=4, help="epoch number")
     parser.add_argument("--ppo_eps", type=float, default=0.2, help="PPO policy clip range")
     parser.add_argument(
@@ -121,6 +127,7 @@ def _common(a):
         "learning_rate": a.learning_rate,
         "batch_size": a.batch,
         "ent_coef": a.ent_coef,
+        "val_coef": a.val_coef,
         "obs_rms_norm": a.obs_rms_norm,
         "memory_backend": a.memory_backend,
         "use_entropy_adv_shaping": a.use_entropy_adv_shaping,

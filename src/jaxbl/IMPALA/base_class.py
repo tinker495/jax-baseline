@@ -45,6 +45,7 @@ class IMPALA_Family:
         batch_size=1024,
         sample_size=1,
         ent_coef=0.01,
+        val_coef=0.25,
         use_entropy_adv_shaping=False,
         entropy_adv_shaping_kappa=2.0,
         rho_max=1.0,
@@ -85,6 +86,7 @@ class IMPALA_Family:
         self.gamma = gamma
         self.lamda = lamda
         self.ent_coef = ent_coef
+        self.val_coef = val_coef
         self.use_entropy_adv_shaping = use_entropy_adv_shaping
         self.entropy_adv_shaping_kappa = entropy_adv_shaping_kappa
         self.rho_max = rho_max

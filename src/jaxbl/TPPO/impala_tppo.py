@@ -5,6 +5,7 @@ import optax
 from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
+from jaxbl.math.param_updates import add_shared_critic_grad
 from jaxbl.math.policy_math import (
     bounded_policy_ratio,
     categorical_entropy,
@@ -164,9 +165,10 @@ class IMPALA_TPPO(IMPALA_Family):
                 (_, (actor_loss, entropy_loss)), actor_grad = jax.value_and_grad(
                     self._actor_loss, has_aux=True
                 )(actor_params, obs, act, old_prob, old_act_prob, adv, use_key)
-                critic_loss, critic_grad = jax.value_and_grad(self._critic_loss)(
-                    critic_params, actor_params, obs, vs, use_key
-                )
+                critic_loss, (critic_grad, shared_grad) = jax.value_and_grad(
+                    self._critic_loss, argnums=(0, 1)
+                )(critic_params, actor_params, obs, vs, use_key)
+                actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
                 # IMPALA never logs optimizer norms, so updates skip those reductions.
                 actor_updates, actor_opt_state = self.optimizer.update(
                     actor_grad, actor_opt_state, params=actor_params, diagnostics=False

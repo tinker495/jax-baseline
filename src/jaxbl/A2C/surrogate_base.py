@@ -8,6 +8,7 @@ from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
 from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import rollout_metrics
+from jaxbl.math.param_updates import add_shared_critic_grad
 from jaxbl.math.returns import (
     get_gaes,
     normalize_advantage,
@@ -211,9 +212,10 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                 (actor_objective, batch_metrics), actor_grad = jax.value_and_grad(
                     self._actor_loss, has_aux=True
                 )(actor_params, obs, act, old_policy, adv, use_key)
-                c_loss, critic_grad = jax.value_and_grad(self._critic_loss)(
-                    critic_params, actor_params, obs, oldv, target, use_key
-                )
+                c_loss, (critic_grad, shared_grad) = jax.value_and_grad(
+                    self._critic_loss, argnums=(0, 1)
+                )(critic_params, actor_params, obs, oldv, target, use_key)
+                actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
                 if self.desired_kl is not None:
                     kl = batch_metrics["loss/kl_divergence"]
                     learning_rate = actor_opt_state.hyperparams["learning_rate"]

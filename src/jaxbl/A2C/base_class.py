@@ -90,6 +90,7 @@ class Actor_Critic_Policy_Gradient_Family:
         learning_rate=3e-4,
         batch_size=32,
         ent_coef=0.01,
+        val_coef=0.25,
         use_entropy_adv_shaping=False,
         entropy_adv_shaping_kappa=2.0,
         log_interval=200,
@@ -126,6 +127,7 @@ class Actor_Critic_Policy_Gradient_Family:
         self.learning_rate = learning_rate
         self.gamma = gamma
         self.ent_coef = ent_coef
+        self.val_coef = val_coef
         self.log_dir = log_dir
         self.use_entropy_adv_shaping = use_entropy_adv_shaping
         self.entropy_adv_shaping_kappa = entropy_adv_shaping_kappa

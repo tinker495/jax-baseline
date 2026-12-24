@@ -9,6 +9,15 @@ PyTree = Any
 Params = TypeVar("Params")
 
 
+def add_shared_critic_grad(actor_grad: PyTree, critic_loss_grad: PyTree, val_coef: float) -> PyTree:
+    """Actor gradient plus ``val_coef`` times the critic-loss gradient of the actor parameters.
+
+    The critic reads image features from the actor's CNN, so its loss trains that CNN as well.
+    Every other actor parameter, and the whole actor on vector observations, gets a zero.
+    """
+    return jax.tree.map(lambda g, shared: g + val_coef * shared, actor_grad, critic_loss_grad)
+
+
 def random_split_like_tree(rng_key: jax.Array, target: PyTree):
     treedef = jax.tree.structure(target)
     keys = jax.random.split(rng_key, treedef.num_leaves)

@@ -85,7 +85,9 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
         critic = CriticModel()
         actor_fn = get_apply_fn_flax_module(actor)
         shared_fn = get_apply_fn_flax_module(actor, method=actor.shared_features)
-        critic_fn = get_critic_apply_fn(get_apply_fn_flax_module(critic), shared_fn)
+        critic_fn = get_critic_apply_fn(
+            get_apply_fn_flax_module(critic), shared_fn, train_shared=True
+        )
         if key is not None:
             actor_key, critic_key = jax.random.split(key)
             observation = dummy_observation(observation_space)

@@ -20,6 +20,9 @@ A2C·PPO·SPO·TPPO에 적용한다. 표의 키는 `loss/` 접두사를 생략�
 | `kl_divergence`                                        | PPO·SPO의 exact `KL(old \|\| new)`. 연속 정책은 Gaussian KL의 행동 차원 합을 상태별로 평균하고, 이산 정책은 categorical KL을 사용한다. TPPO의 기존 exact KL도 유지한다. |
 | `policy_std_mean/min/max`, `log_std_mean/min/max`      | 연속 정책 Gaussian 파라미터의 표준편차와 log 표준편차. Bounded action 표본의 표준편차는 아니다.                                                                         |
 
+이미지 관측에서는 `val_coef * critic_loss`의 gradient도 actor와 공유하는 CNN에 더해진다. 이 항은
+`actor_objective`에는 없지만 `optim/actor_grad_norm_pre_clip`에는 포함된다.
+
 Rollout 통계는 rollout마다 한 번 측정한다. Surrogate 목적함수, KL, clip fraction,
 정책 scale, optimizer 지표는 각 minibatch의 업데이트 시점에서 계산한 뒤 epoch 전체를 평균한다.
 
