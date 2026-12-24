@@ -1,7 +1,7 @@
 """Config-driven experiment sweep runner (``exp``).
 
 Reads a YAML sweep definition and launches each variant as an isolated
-subprocess invoking the selected runner console script. Process-per-variant
+subprocess running ``python -m experiments.cli.<runner>``. Process-per-variant
 preserves the JAX/XLA + GPU-memory isolation the legacy shell scripts relied on.
 
 YAML schema
