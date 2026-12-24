@@ -53,11 +53,17 @@ def bounded_policy_ratio(log_ratio, loss_degree=1):
     return jnp.exp(jnp.minimum(log_ratio, MAX_LOG_RATIO / loss_degree))
 
 
-def kl_divergence_discrete(p, q, eps: float = 1e-8):
-    # eps guards log(0); the outer weight uses the raw p so zero-mass atoms drop out.
-    log_p = jnp.log(p + eps)
-    log_q = jnp.log(q + eps)
-    return jnp.sum(p * (log_p - log_q))
+def categorical_log_prob(log_probs, action):
+    return jnp.take_along_axis(log_probs, action.astype(jnp.int32), axis=1)
+
+
+def categorical_entropy(log_probs):
+    return -jnp.sum(jnp.exp(log_probs) * log_probs, axis=-1, keepdims=True)
+
+
+def kl_divergence_discrete(log_p, log_q):
+    """KL(p || q) from ``log_softmax`` outputs, which stay finite where a probability underflows."""
+    return jnp.sum(jnp.exp(log_p) * (log_p - log_q))
 
 
 def kl_divergence_continuous(p, q):

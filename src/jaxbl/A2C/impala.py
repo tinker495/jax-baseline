@@ -4,6 +4,7 @@ import optax
 
 from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
+from jaxbl.math.policy_math import categorical_entropy
 
 
 class IMPALA(IMPALA_Family):
@@ -123,8 +124,8 @@ class IMPALA(IMPALA_Family):
 
     def _actor_loss_discrete(self, actor_params, obses, actions, adv, key):
         logit = self.actor(actor_params, key, obses)
-        prob, log_prob = self.get_logprob(logit, actions, key, out_prob=True)
-        entropy_h = -jnp.sum(prob * jnp.log(jnp.maximum(prob, 1e-8)), axis=-1, keepdims=True)
+        log_probs, log_prob = self.get_logprob(logit, actions, key, out_prob=True)
+        entropy_h = categorical_entropy(log_probs)
         if self.use_entropy_adv_shaping:
             psi_h = jnp.minimum(
                 self.ent_coef * entropy_h, jnp.abs(adv) / self.entropy_adv_shaping_kappa

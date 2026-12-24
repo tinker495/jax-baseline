@@ -36,7 +36,8 @@ def add_args(parser):
     parser.add_argument("--actor_model", type=str, help="actor network JSON file")
     parser.add_argument("--critic_model", type=str, help="critic network JSON file")
     parser.add_argument("--optimizer", type=str, default="rmsprop", help="optimaizer")
-    parser.add_argument("--ent_coef", type=float, default=0.1, help="entropy coefficient")
+    parser.add_argument("--ent_coef", type=float, default=0.01, help="entropy coefficient")
+    parser.add_argument("--use_entropy_adv_shaping", action="store_true")
 
 
 def build_env(args):
@@ -56,6 +57,7 @@ def _common(a):
         "buffer_size": int(a.buffer_size),
         "optimizer_factory": make_batch_scaled_optimizer_factory(a.optimizer, a.batch),
         "ent_coef": a.ent_coef,
+        "use_entropy_adv_shaping": a.use_entropy_adv_shaping,
         "rho_max": a.rho_max,
         "log_dir": a.logdir,
         "seed": a.seed,

@@ -7,6 +7,7 @@ from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.policy_math import (
     bounded_policy_ratio,
+    categorical_entropy,
     kl_divergence_continuous,
     kl_divergence_discrete,
 )
@@ -249,11 +250,11 @@ class IMPALA_TPPO(IMPALA_Family):
         adv,
         key,
     ):
-        prob, log_prob = self.get_logprob(
+        log_probs, log_prob = self.get_logprob(
             self.actor(actor_params, key, obses), actions, key, out_prob=True
         )
         # Paper's entropy: H = -sum(p * log(p)) >= 0
-        entropy_h = -jnp.sum(prob * jnp.log(jnp.maximum(prob, 1e-8)), axis=-1, keepdims=True)
+        entropy_h = categorical_entropy(log_probs)
         if self.use_entropy_adv_shaping:
             # Paper's shaping: psi(H) = min(alpha * H, |A| / kappa) >= 0
             psi_h = jnp.minimum(
@@ -263,7 +264,7 @@ class IMPALA_TPPO(IMPALA_Family):
         adv = jax.lax.stop_gradient(adv)
 
         ratio = bounded_policy_ratio(log_prob - old_act_prob)
-        kl = jax.vmap(kl_divergence_discrete)(old_prob, prob)
+        kl = jax.vmap(kl_divergence_discrete)(old_prob, log_probs)
         actor_loss = -jnp.mean(
             jnp.where(
                 (kl >= self.kl_range) & (adv * (ratio - 1.0) > 0.0),

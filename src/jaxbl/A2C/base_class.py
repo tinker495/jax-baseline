@@ -31,6 +31,7 @@ from jaxbl.core.rollout_stats import EpisodeTracker, device_episode_step
 from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.core.training_session import TrainingSession
 from jaxbl.math.jax_utils import convert_normalized_obs
+from jaxbl.math.policy_math import categorical_log_prob
 from jaxbl.optim import OptimizerFactory, require_optimizer_factory
 
 
@@ -40,18 +41,8 @@ def _sample_continuous(mu, std, key):
 
 
 @jax.jit
-def _sample_discrete(prob, key):
-    return jax.random.categorical(key, jnp.log(prob), axis=-1)[:, None]
-
-
-def _categorical_policy(logits):
-    prob = jnp.clip(jax.nn.softmax(logits, axis=-1), 1e-8, 1.0)
-    return prob / jnp.sum(prob, axis=-1, keepdims=True)
-
-
-@jax.jit
-def _categorical_log_prob(prob, action):
-    return jnp.log(jnp.take_along_axis(prob, action.astype(jnp.int32), axis=1))
+def _sample_discrete(log_probs, key):
+    return jax.random.categorical(key, log_probs, axis=-1)[:, None]
 
 
 def _continuous_log_prob(prob, action):
@@ -99,7 +90,7 @@ class Actor_Critic_Policy_Gradient_Family:
         learning_rate=3e-4,
         batch_size=32,
         ent_coef=0.01,
-        use_entropy_adv_shaping=True,
+        use_entropy_adv_shaping=False,
         entropy_adv_shaping_kappa=2.0,
         log_interval=200,
         log_dir=None,
@@ -270,7 +261,7 @@ class Actor_Critic_Policy_Gradient_Family:
             logger_run.log_metric(name, value, steps)
 
     def _get_actions_discrete(self, actor_params, obses, key=None) -> jnp.ndarray:
-        return _categorical_policy(self.actor(actor_params, key, convert_normalized_obs(obses)))
+        return jax.nn.log_softmax(self.actor(actor_params, key, convert_normalized_obs(obses)))
 
     def _get_actions_continuous(
         self, actor_params, obses, key=None
@@ -299,7 +290,7 @@ class Actor_Critic_Policy_Gradient_Family:
         policy = self._get_actions(actor_params, obs)
         if self.action_type == "discrete":
             actions = _sample_discrete(policy, sample_key)
-            old_policy = (_categorical_log_prob(policy, actions), policy)
+            old_policy = (categorical_log_prob(policy, actions), policy)
             step_actions = actions
         else:
             mu, std, _ = policy
@@ -328,10 +319,10 @@ class Actor_Critic_Policy_Gradient_Family:
             return jnp.argmax(policy, axis=1, keepdims=True)
         return self.conv_action(policy[0])
 
-    def get_logprob_discrete(self, prob, action, key, out_prob=False):
-        prob = _categorical_policy(prob)
-        log_prob = _categorical_log_prob(prob, action)
-        return (prob, log_prob) if out_prob else log_prob
+    def get_logprob_discrete(self, logits, action, key, out_prob=False):
+        log_probs = jax.nn.log_softmax(logits)
+        log_prob = categorical_log_prob(log_probs, action)
+        return (log_probs, log_prob) if out_prob else log_prob
 
     def get_logprob_continuous(self, prob, action, key, out_prob=False):
         log_prob = _continuous_log_prob(prob, action)

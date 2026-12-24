@@ -5,6 +5,7 @@ from jaxbl.A2C.surrogate_base import SurrogatePolicyGradient
 from jaxbl.math.metrics import gaussian_metrics, policy_ratio_metrics
 from jaxbl.math.policy_math import (
     bounded_policy_ratio,
+    categorical_entropy,
     kl_divergence_continuous,
     kl_divergence_discrete,
 )
@@ -41,11 +42,11 @@ class SPO(SurrogatePolicyGradient):
 
     def _actor_loss_discrete(self, actor_params, obses, actions, old_policy, adv, key):
         old_prob, old_distribution = old_policy
-        prob, log_prob = self.get_logprob(
+        log_probs, log_prob = self.get_logprob(
             self.actor(actor_params, key, obses), actions, key, out_prob=True
         )
         # Paper's entropy: H = -sum(p * log(p)) >= 0
-        entropy_h = -jnp.sum(prob * jnp.log(jnp.maximum(prob, 1e-8)), axis=-1, keepdims=True)
+        entropy_h = categorical_entropy(log_probs)
         if self.use_entropy_adv_shaping:
             # Paper's shaping: psi(H) = min(alpha * H, |A| / kappa) >= 0
             psi_h = jnp.minimum(
@@ -68,7 +69,7 @@ class SPO(SurrogatePolicyGradient):
             "loss/actor_loss": actor_loss,
             "loss/entropy_loss": entropy_loss,
             "loss/kl_divergence": jnp.mean(
-                jax.vmap(kl_divergence_discrete, in_axes=(0, 0, None))(old_distribution, prob, 0.0)
+                jax.vmap(kl_divergence_discrete)(old_distribution, log_probs)
             ),
             **policy_ratio_metrics(log_prob, old_prob, self.ppo_eps),
         }

@@ -20,6 +20,7 @@ from jaxbl.core.sebulba import Actor, Policy
 from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.IMPALA.rollouts import ImpalaBatch, RolloutQueue
 from jaxbl.math.jax_utils import convert_normalized_obs
+from jaxbl.math.policy_math import categorical_log_prob
 from jaxbl.math.returns import get_vtrace
 from jaxbl.optim import OptimizerFactory, require_optimizer_factory
 
@@ -44,7 +45,7 @@ class IMPALA_Family:
         batch_size=1024,
         sample_size=1,
         ent_coef=0.01,
-        use_entropy_adv_shaping=True,
+        use_entropy_adv_shaping=False,
         entropy_adv_shaping_kappa=2.0,
         rho_max=1.0,
         log_interval=100,
@@ -143,11 +144,10 @@ class IMPALA_Family:
             else self.get_logprob_continuous
         )
 
-    def get_logprob_discrete(self, prob, action, key, out_prob=False):
-        prob = jnp.clip(jax.nn.softmax(prob), 1e-5, 1.0)
-        action = action.astype(jnp.int32)
-        log_prob = jnp.log(jnp.take_along_axis(prob, action, axis=1))
-        return (prob, log_prob) if out_prob else log_prob
+    def get_logprob_discrete(self, logits, action, key, out_prob=False):
+        log_probs = jax.nn.log_softmax(logits)
+        log_prob = categorical_log_prob(log_probs, action)
+        return (log_probs, log_prob) if out_prob else log_prob
 
     def get_logprob_continuous(self, prob, action, key, out_prob=False):
         mu, log_std = prob
@@ -220,7 +220,7 @@ class IMPALA_Family:
         key, sample_key = jax.random.split(key)
         output = self.actor(actor_params, None, convert_normalized_obs(obses))
         if self.action_type == "discrete":
-            log_probs = jnp.log(jax.nn.softmax(output))
+            log_probs = jax.nn.log_softmax(output)
             actions = jax.random.categorical(sample_key, log_probs)[:, None]
             log_prob = jnp.take_along_axis(log_probs, actions, axis=1)
             return jnp.concatenate((actions, log_prob), axis=1), key
