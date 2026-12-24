@@ -11,18 +11,13 @@ from importlib import import_module
 
 import jax
 
-from env_builder.env_builder import get_env_info
+from env_builder.env_builder import get_env_info, missing_video_groups
 from experiments.checkpoint_store import FileCheckpointStore
 from experiments.cli._common import load_runtime_env
 from experiments.cli._loggers import resolve_logger_factory
 from experiments.cli._validation import parse_runner_args
 from experiments.run_metadata import collect_run_metadata
-from experiments.runtime_adapters import (
-    headless_test,
-    make_progress,
-    missing_video_groups,
-    record_and_test,
-)
+from experiments.runtime_adapters import headless_test, make_progress, record_and_test
 from jaxbl.core.hparams import get_hyper_params
 from model_builder.model_config import load_model_config
 

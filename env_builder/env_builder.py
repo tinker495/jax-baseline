@@ -3,6 +3,7 @@ import warnings
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
+from importlib.util import find_spec
 from typing import Any, Literal
 
 import gymnasium as gym
@@ -40,6 +41,7 @@ __all__ = [
     "get_env_builder",
     "get_env_info",
     "get_env_type",
+    "missing_video_groups",
 ]
 
 
@@ -61,6 +63,18 @@ def get_env_type(env_id: str) -> str:
     if module.startswith("shimmy."):
         return module.split(".")[1]
     return module.split(".")[0]
+
+
+def missing_video_groups(env_info: EnvInfo) -> dict[str, str]:
+    """Map each module that recording this environment lacks to its dependency group."""
+    required = {"imageio_ffmpeg": "other"}
+    if env_info["runtime"]["backend"] == "gymnasium" and get_env_type(env_info["env_id"]) in (
+        "box2d",
+        "classic_control",
+        "toy_text",
+    ):
+        required["pygame"] = "box2d"
+    return {module: group for module, group in required.items() if find_spec(module) is None}
 
 
 def _action_meta(action_space) -> tuple[list[int], Literal["discrete", "continuous"]]:
