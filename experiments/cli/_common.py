@@ -1,4 +1,4 @@
-"""Shared helpers for jax_baselines command-line entry points."""
+"""Shared helpers for jaxbl command-line entry points."""
 
 import os
 
@@ -32,9 +32,7 @@ def set_default_xla_flags() -> None:
     shell value still wins; repeated runs reuse compiled update steps instead of
     recompiling them at startup."""
     os.environ.setdefault("XLA_FLAGS", XLA_FLAGS)
-    os.environ.setdefault(
-        "JAX_COMPILATION_CACHE_DIR", os.path.expanduser("~/.cache/jax_baselines/xla")
-    )
+    os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.expanduser("~/.cache/jaxbl/xla"))
 
 
 def default_logdir(family: str) -> str:

@@ -17,8 +17,8 @@ from experiments.cli._loggers import resolve_logger_factory
 from experiments.cli._validation import parse_runner_args
 from experiments.run_metadata import collect_run_metadata
 from experiments.runtime_adapters import headless_test, make_progress, record_and_test
-from jax_baselines.core.distributed_runtime import DistributedRuntime
-from jax_baselines.core.hparams import get_hyper_params
+from jaxbl.core.distributed_runtime import DistributedRuntime
+from jaxbl.core.hparams import get_hyper_params
 from model_builder.model_config import load_model_config
 
 

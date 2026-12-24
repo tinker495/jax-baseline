@@ -1,6 +1,6 @@
 """Weights & Biases logging backend (``--logger wandb``).
 
-Satisfies :class:`jax_baselines.core.runtime_adapters.LoggerRun`. ``wandb`` is an
+Satisfies :class:`jaxbl.core.runtime_adapters.LoggerRun`. ``wandb`` is an
 optional dependency (it ships in the ``dev`` group, so ``uv sync`` installs it);
 it is imported lazily by :func:`make_wandb_logger_factory` only when
 ``--logger wandb`` is selected, so the core never needs it. Selecting it
@@ -17,7 +17,7 @@ import numpy as np
 
 from experiments.run_metadata import tracking_experiment_name, write_run_metadata
 from experiments.runtime_adapters import create_run_directory
-from jax_baselines.core.hparams import get_hyper_params
+from jaxbl.core.hparams import get_hyper_params
 
 
 def _import_wandb():

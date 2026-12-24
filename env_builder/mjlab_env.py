@@ -14,14 +14,14 @@ from gymnasium import spaces
 
 from env_builder.metrics import EnvMetrics, metric_leaves
 from env_builder.observations import _to_numpy, normalize_observation
-from jax_baselines.core.env_protocols import (
+from jaxbl.core.env_protocols import (
     EnvInfo,
     Observation,
     ObservationSpace,
     SingleEnv,
     VectorizedEnv,
 )
-from jax_baselines.core.runtime_adapters import MetricLogger
+from jaxbl.core.runtime_adapters import MetricLogger
 
 Array: TypeAlias = np.ndarray | jax.Array
 

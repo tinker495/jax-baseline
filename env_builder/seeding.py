@@ -2,7 +2,7 @@ from typing import Optional
 
 import gymnasium as gym
 
-from jax_baselines.core.seeding import key_gen, seed_prngs, set_global_seeds
+from jaxbl.core.seeding import key_gen, seed_prngs, set_global_seeds
 
 __all__ = ["key_gen", "seed_env", "seed_prngs", "set_global_seeds"]
 

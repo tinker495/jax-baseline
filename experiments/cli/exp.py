@@ -163,7 +163,7 @@ def _iter_commands(config, cli_overrides=None, *, config_dir: Path | None = None
             merged[name] = str((config_dir / model_path).resolve())
         variant_argv = _build_args(merged)
         parse_runner_args(RUNNERS[runner], variant_argv, prog=script)
-        command = [script, *variant_argv]
+        command = [sys.executable, "-m", f"experiments.cli.{runner}", *variant_argv]
         if runtime["xvfb"]:
             command = ["xvfb-run", "-a", *command]
         yield command

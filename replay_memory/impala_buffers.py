@@ -11,7 +11,7 @@ adapter depends on the core.
 
 import cpprb
 
-from jax_baselines.core.distributed_runtime import batch
+from jaxbl.core.distributed_runtime import batch
 
 
 class EpochBuffer:

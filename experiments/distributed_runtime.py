@@ -9,9 +9,9 @@ from importlib import import_module
 
 import numpy as np
 
-from jax_baselines.APE_X.common_servers import Logger_server, Param_server
-from jax_baselines.core.distributed_runtime import ImpalaRolloutNeed, batch
-from jax_baselines.core.seeding import seed_prngs
+from jaxbl.APE_X.common_servers import Logger_server, Param_server
+from jaxbl.core.distributed_runtime import ImpalaRolloutNeed, batch
+from jaxbl.core.seeding import seed_prngs
 
 
 def _ray():

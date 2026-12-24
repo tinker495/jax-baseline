@@ -11,10 +11,10 @@ from experiments.cli._run import (
     run_family,
 )
 from experiments.optimizers import make_optimizer_factory
-from jax_baselines.A2C.a2c import A2C
-from jax_baselines.PPO.ppo import PPO
-from jax_baselines.SPO.spo import SPO
-from jax_baselines.TPPO.tppo import TPPO
+from jaxbl.A2C.a2c import A2C
+from jaxbl.PPO.ppo import PPO
+from jaxbl.SPO.spo import SPO
+from jaxbl.TPPO.tppo import TPPO
 
 
 def add_args(parser):

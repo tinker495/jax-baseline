@@ -14,14 +14,14 @@ from experiments.optimizers import (
     make_batch_scaled_optimizer_factory,
     make_optimizer_factory,
 )
-from jax_baselines.CrossQ.crossq import CrossQ
-from jax_baselines.DDPG.ddpg import DDPG
-from jax_baselines.FlashSAC.flashsac import FlashSAC
-from jax_baselines.SAC.sac import SAC
-from jax_baselines.TD3.td3 import TD3
-from jax_baselines.TD7.td7 import TD7
-from jax_baselines.TQC.tqc import TQC
-from jax_baselines.XQC.xqc import XQC
+from jaxbl.CrossQ.crossq import CrossQ
+from jaxbl.DDPG.ddpg import DDPG
+from jaxbl.FlashSAC.flashsac import FlashSAC
+from jaxbl.SAC.sac import SAC
+from jaxbl.TD3.td3 import TD3
+from jaxbl.TD7.td7 import TD7
+from jaxbl.TQC.tqc import TQC
+from jaxbl.XQC.xqc import XQC
 from replay_memory.replay_factory import make_replay_buffer
 
 

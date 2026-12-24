@@ -10,11 +10,11 @@ from experiments.cli._run import (
     run_distributed_family,
 )
 from experiments.optimizers import make_batch_scaled_optimizer_factory
-from jax_baselines.APE_X.worker import Ape_X_Worker
-from jax_baselines.C51.apex_c51 import APE_X_C51
-from jax_baselines.DQN.apex_dqn import APE_X_DQN
-from jax_baselines.IQN.apex_iqn import APE_X_IQN
-from jax_baselines.QRDQN.apex_qrdqn import APE_X_QRDQN
+from jaxbl.APE_X.worker import Ape_X_Worker
+from jaxbl.C51.apex_c51 import APE_X_C51
+from jaxbl.DQN.apex_dqn import APE_X_DQN
+from jaxbl.IQN.apex_iqn import APE_X_IQN
+from jaxbl.QRDQN.apex_qrdqn import APE_X_QRDQN
 from replay_memory.replay_factory import make_apex_replay
 
 

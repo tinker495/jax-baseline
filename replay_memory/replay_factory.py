@@ -4,7 +4,7 @@ This wraps constructors in `replay_memory.cpprb_buffers` so callers
 don't need to duplicate branching logic for prioritized / n-step / multi.
 """
 
-from jax_baselines.core.replay_protocol import (
+from jaxbl.core.replay_protocol import (
     ApeXReplayTopology,
     LocalReplayNeed,
     SelfPredictionReplayNeed,

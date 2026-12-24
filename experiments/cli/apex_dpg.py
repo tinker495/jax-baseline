@@ -10,9 +10,9 @@ from experiments.cli._run import (
     run_distributed_family,
 )
 from experiments.optimizers import make_batch_scaled_optimizer_factory
-from jax_baselines.APE_X.dpg_worker import Ape_X_Worker
-from jax_baselines.DDPG.apex_ddpg import APE_X_DDPG
-from jax_baselines.TD3.apex_td3 import APE_X_TD3
+from jaxbl.APE_X.dpg_worker import Ape_X_Worker
+from jaxbl.DDPG.apex_ddpg import APE_X_DDPG
+from jaxbl.TD3.apex_td3 import APE_X_TD3
 from replay_memory.replay_factory import make_apex_replay
 
 
