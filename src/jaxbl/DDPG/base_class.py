@@ -58,8 +58,11 @@ def merge_actor_metrics(metrics, actor_metrics, actor_updated):
     return {**metrics, **actor_metrics}, counts
 
 
-def _cpu_device():
-    """The CPU backend, or None when JAX_PLATFORMS excludes it (acting then stays on device)."""
+def _host_acting_device():
+    """The CPU backend for acting beside an accelerator, or None when acting stays on the default
+    backend: it is already the CPU, or JAX_PLATFORMS excludes the CPU."""
+    if jax.default_backend() == "cpu":
+        return None
     try:
         return jax.devices("cpu")[0]
     except RuntimeError:
@@ -137,7 +140,7 @@ class Deterministic_Policy_Gradient_Family:
         # per step instead of an accelerator round trip (0.25 vs 2.0 ms for FlashSAC's actor on
         # Humanoid under WSL2). Observation statistics live on the accelerator, so obs_rms_norm
         # keeps the device path.
-        self._host_device = None if obs_rms_norm else _cpu_device()
+        self._host_device = None if obs_rms_norm else _host_acting_device()
         self._host_state = None
         self._host_state_source = None
         self.env_builder = env_builder
@@ -587,16 +590,25 @@ class Deterministic_Policy_Gradient_Family:
             or len(source) != len(leaves)
             or any(new is not old for new, old in zip(leaves, source))
         ):
-            self._host_state = jax.device_put(state, self._host_device)
+            self._host_state = self._copy_to_host_device(state)
             self._host_state_source = leaves
         if self._action_key.devices() != {self._host_device}:
-            self._move_action_carries(self._host_device)
+            self._move_action_carries_to_host()
         obs = jax.device_put(obs, self._host_device)
         return np.asarray(self._policy_action_from_state(self._host_state, obs, eval, steps))
 
-    def _move_action_carries(self, device):
-        """Place every array ``_policy_action_from_state`` carries between calls on ``device``."""
-        self._action_key = jax.device_put(self._action_key, device)
+    def _copy_to_host_device(self, tree):
+        """Copy a tree of arrays to the CPU backend through one explicit download.
+
+        ``jax.device_put(gpu_array, cpu)`` blocks on each leaf in turn and is an implicit
+        device-to-host transfer to ``jax.transfer_guard``; ``jax.device_get`` starts every
+        copy before waiting and is explicit.
+        """
+        return jax.device_put(jax.device_get(tree), self._host_device)
+
+    def _move_action_carries_to_host(self):
+        """Move every array ``_policy_action_from_state`` carries between calls to the CPU backend."""
+        self._action_key = self._copy_to_host_device(self._action_key)
 
     def _random_warmup_actions(self):
         shape = (self.worker_size, self.action_size[0])

@@ -111,16 +111,15 @@ class DDPG(Deterministic_Policy_Gradient_Family):
         description += self._rollout_pbar_suffix()
         return description
 
-    def _move_action_carries(self, device):
-        super()._move_action_carries(device)
+    def _move_action_carries_to_host(self):
+        super()._move_action_carries_to_host()
         (
             self._ou_noise,
             self._exploration_step,
             self._exploration_steps,
             self.epsilon,
-        ) = jax.device_put(
-            (self._ou_noise, self._exploration_step, self._exploration_steps, self.epsilon),
-            device,
+        ) = self._copy_to_host_device(
+            (self._ou_noise, self._exploration_step, self._exploration_steps, self.epsilon)
         )
 
     def _policy_action_from_state(self, state, obs, eval, steps):

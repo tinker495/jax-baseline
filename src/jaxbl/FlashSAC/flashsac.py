@@ -201,10 +201,10 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
         )
         return actions
 
-    def _move_action_carries(self, device):
-        super()._move_action_carries(device)
-        self._noise, self._noise_count, self._noise_period = jax.device_put(
-            (self._noise, self._noise_count, self._noise_period), device
+    def _move_action_carries_to_host(self):
+        super()._move_action_carries_to_host()
+        self._noise, self._noise_count, self._noise_period = self._copy_to_host_device(
+            (self._noise, self._noise_count, self._noise_period)
         )
 
     def _get_actions(self, state, obses, key, noise, count, period):
