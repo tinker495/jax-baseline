@@ -24,10 +24,9 @@ from experiments.cli._common import LOG_DIR_ENV, LOGGER_ENV, load_runtime_env
 from experiments.cli._loggers import DEFAULT_LOGGER, LOGGER_BACKENDS
 
 # How to install each viewer if it is missing from the current environment.
-# These ship in the dev dependency group, so `uv sync` is the usual fix.
 _INSTALL_HINT = {
-    "tensorboard": "uv sync   (installs it via the dev group; or: uv pip install 'tensorboard' 'setuptools<81')",
-    "aim": "uv sync   (installs it via the dev group; or: uv pip install aim)",
+    "tensorboard": "uv sync --group dashboard",
+    "aim": "uv sync --group aim",
 }
 
 

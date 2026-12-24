@@ -39,7 +39,28 @@ __all__ = [
     "VectorizedEnv",
     "get_env_builder",
     "get_env_info",
+    "get_env_type",
 ]
+
+
+def get_env_type(env_id: str) -> str:
+    try:
+        spec = gym.spec(env_id)
+    except (gym.error.NameNotFound, gym.error.NamespaceNotFound) as error:
+        # Importing the Atari wrappers registers the Atari ids.
+        try:
+            import env_builder.atari_wrappers  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(f"{env_id!r} is not registered with Gymnasium. {exc}") from error
+        spec = gym.spec(env_id)
+    module = str(spec.entry_point).partition(":")[0]
+    if module.startswith("ale_py"):
+        return "atari_env"
+    if module.startswith("gymnasium.envs."):
+        return module.split(".")[2]
+    if module.startswith("shimmy."):
+        return module.split(".")[1]
+    return module.split(".")[0]
 
 
 def _action_meta(action_space) -> tuple[list[int], Literal["discrete", "continuous"]]:
@@ -191,10 +212,10 @@ def get_env_builder(
                 render_mode=render_mode,
                 reuse_for_eval=reuse_for_eval and render_mode is None,
             )
-        from env_builder.atari_wrappers import get_env_type, make_wrap_atari
-
-        env_type, _ = get_env_type(env_name)
+        env_type = get_env_type(env_name)
         if env_type == "atari_env":
+            from env_builder.atari_wrappers import make_wrap_atari
+
             env = make_wrap_atari(env_name, clip_rewards=True)
         else:
             env = gym.make(env_name, render_mode=render_mode)
@@ -580,15 +601,14 @@ class GymVectorizedEnv(VectorizedEnv):
 
         # Create vectorized environment using gymnasium
         # For Atari, we need to use custom wrappers, so we use AsyncVectorEnv with explicit constructors
-        from env_builder.atari_wrappers import get_env_type, make_wrap_atari
-
-        env_type, _ = get_env_type(env_id)
-        self._is_atari = env_type == "atari_env"
+        self._is_atari = get_env_type(env_id) == "atari_env"
         spec = gym.spec(env_id)
 
         def make_env(worker_index):
             def _make():
                 if self._is_atari:
+                    from env_builder.atari_wrappers import make_wrap_atari
+
                     env = make_wrap_atari(env_id, clip_rewards=True)
                 else:
                     env = gym.make(spec, render_mode=render_mode)

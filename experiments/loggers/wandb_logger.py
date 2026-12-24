@@ -1,7 +1,7 @@
 """Weights & Biases logging backend (``--logger wandb``).
 
 Satisfies :class:`jaxbl.core.runtime_adapters.LoggerRun`. ``wandb`` is an
-optional dependency (it ships in the ``dev`` group, so ``uv sync`` installs it);
+optional dependency (``uv sync --group wandb`` installs it);
 it is imported lazily by :func:`make_wandb_logger_factory` only when
 ``--logger wandb`` is selected, so the core never needs it. Selecting it
 uninstalled raises a clear, actionable error.
@@ -26,7 +26,7 @@ def _import_wandb():
     except ImportError as exc:
         raise SystemExit(
             "--logger wandb requires the optional 'wandb' dependency, which is not installed.\n"
-            "Install it with:  uv sync   (it ships in the dev group; or:  uv pip install wandb)"
+            "Install it with:  uv sync --group wandb"
         ) from exc
     return wandb
 

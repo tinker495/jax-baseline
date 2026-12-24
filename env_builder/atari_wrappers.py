@@ -1,11 +1,18 @@
 import os
 from collections import deque
 
-import ale_py
-import cv2
 import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
+
+try:
+    import ale_py
+    import cv2
+except ImportError as exc:
+    raise ImportError(
+        f"Atari environments need the 'atari' dependency group ({exc}); "
+        "install it with: uv sync --group atari"
+    ) from exc
 
 gym.register_envs(ale_py)
 os.environ.setdefault("PATH", "")
@@ -253,16 +260,3 @@ def make_wrap_atari(env_id="Breakout-v0", clip_rewards=False):
         env = ClipRewardEnv(env)
     env = FrameStack(env, 4)
     return env
-
-
-def get_env_type(env_id):
-    module = str(gym.spec(env_id).entry_point).partition(":")[0]
-    if module.startswith("ale_py"):
-        env_type = "atari_env"
-    elif module.startswith("gymnasium.envs."):
-        env_type = module.split(".")[2]
-    elif module.startswith("shimmy."):
-        env_type = module.split(".")[1]
-    else:
-        env_type = module.split(".")[0]
-    return env_type, env_id

@@ -1,7 +1,7 @@
 """Aim logging backend (``--logger aim``).
 
 Satisfies :class:`jaxbl.core.runtime_adapters.LoggerRun`. ``aim`` is an
-optional dependency (it ships in the ``dev`` group, so ``uv sync`` installs it);
+optional dependency (``uv sync --group aim`` installs it);
 it is imported lazily by :func:`make_aim_logger_factory` only when
 ``--logger aim`` is selected, so the core never needs it. Selecting it
 uninstalled raises a clear, actionable error.
@@ -26,7 +26,7 @@ def _import_aim():
     except ImportError as exc:
         raise SystemExit(
             "--logger aim requires the optional 'aim' dependency, which is not installed.\n"
-            "Install it with:  uv sync   (it ships in the dev group; or:  uv pip install aim)"
+            "Install it with:  uv sync --group aim"
         ) from exc
     return aim
 

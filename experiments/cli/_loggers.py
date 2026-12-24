@@ -4,9 +4,9 @@ Maps the ``--logger`` name to a logger factory (the callable shape
 ``(run_name, experiment_name, local_dir, agent) -> logger``).
 
 Concrete backends live under ``experiments.loggers``; their third-party
-dependencies (``wandb``, ``aim``) are optional dependencies (in the dev group) imported lazily, so the
+dependencies (``wandb``, ``aim``) are optional dependency groups imported lazily, so the
 default (``tensorboard``) requires neither to be installed. Selecting a backend
-whose extra is not installed raises a clear, actionable error.
+whose group is not installed raises a clear, actionable error.
 
 This is the single shared CLI helper: :func:`add_logger_args` is called once by
 the family runners, so the flags are not duplicated across the six family

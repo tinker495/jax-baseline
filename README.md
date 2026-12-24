@@ -44,27 +44,28 @@ This installs `jaxbl` with `jax`, `numpy`, and `optax>=0.2.5`, and nothing from 
 
 ### Reference runners
 
-`uv sync` installs the core together with the `dev` and `reference` dependency groups into `.venv`. `ferrb` is built from source at this step, which requires a [Rust toolchain](https://rustup.rs/) 1.93 or later.
+`uv sync` installs the core together with the `dev` and `reference` dependency groups into `.venv`. `ferrb` is built from source at this step, which requires a [Rust toolchain](https://rustup.rs/) 1.93 or later. These default groups are enough to train on the Gymnasium classic control environments, such as `CartPole-v1` and `Pendulum-v1`, including with APE-X and IMPALA.
 
-Environments need additional groups. For classic control, Box2D, Atari, and MuJoCo:
+Other environments and optional features need additional groups. To add Box2D, Atari, and MuJoCo environments and record the test video:
 
 ```bash
 uv sync --group atari --group box2d --group mujoco --group other
 ```
 
-| Group           | Needed for                                                                                 |
-| --------------- | ------------------------------------------------------------------------------------------ |
-| `atari`         | Every Gymnasium environment, not only Atari, because the adapter imports the Atari wrapper |
-| `box2d`         | Box2D environments, and rendering classic control                                          |
-| `mujoco`        | Gymnasium MuJoCo environments                                                              |
-| `other`         | The test video that `qnet`, `dpg`, and `pg` record after training                          |
-| `envpool`       | `--env_backend envpool`                                                                    |
-| `mjlab`         | `--env_backend mjlab`; requires Python below 3.14                                          |
-| `haiku`         | `--model_lib haiku`                                                                        |
-| `wandb`, `aim`  | `--logger wandb`, `--logger aim`                                                           |
-| `dashboard`     | The TensorBoard viewer                                                                     |
-| `all-reference` | All of the above except `mjlab`, plus JAX with CUDA 12                                     |
+| Group           | Needed for                                                          |
+| --------------- | ------------------------------------------------------------------- |
+| `atari`         | Atari environments                                                  |
+| `box2d`         | Box2D environments, and rendering classic control in the test video |
+| `mujoco`        | Gymnasium MuJoCo environments                                       |
+| `other`         | The test video that `qnet`, `dpg`, and `pg` record after training   |
+| `envpool`       | `--env_backend envpool`                                             |
+| `mjlab`         | `--env_backend mjlab`; requires Python below 3.14                   |
+| `haiku`         | `--model_lib haiku`                                                 |
+| `wandb`, `aim`  | `--logger wandb`, `--logger aim`                                    |
+| `dashboard`     | The TensorBoard viewer                                              |
+| `all-reference` | All of the above except `mjlab`, plus JAX with CUDA 12              |
 
+- **Test video:** `qnet`, `dpg`, and `pg` record the final test. If a package needed for recording is missing, they print a warning with the install command before training and run the test without video.
 - **NVIDIA GPU:** add `--extra cuda12`. It is the only extra; everything else is a dependency group.
 - **mjlab:** it conflicts with `other` and `all-reference`. Follow the [mjlab guide](experiments/configs/mjlab/README.md).
 - **Atari ROMs:** accept the license through AutoROM before the first Atari run:
