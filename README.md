@@ -28,7 +28,7 @@ Jax-Baseline is a collection of reinforcement learning algorithms written in JAX
 
 - **Core:** the algorithms receive environments, networks, optimizers, replay, and loggers from the caller. [`examples/minimal_pure_jax_sac.py`](examples/minimal_pure_jax_sac.py) trains `jaxbl.SAC` with a hand-written environment, raw JAX networks, and a NumPy replay buffer.
 - **Replay:** [`ferrb`](https://github.com/tinker495/ferrb), written in Rust, holds every replay buffer in CPU memory. [Flashbax](https://github.com/instadeepai/flashbax) holds replay in GPU memory. The local `qnet` and `dpg` runners choose with `--memory_backend {auto,cpu,gpu}`; `auto` follows the device of the environment's observations.
-- **Sebulba APE-X and IMPALA:** one actor thread steps all workers and selects their actions with a single compiled call, while the main thread learns. Everything runs in one process.
+- **Sebulba APE-X and IMPALA:** one actor thread steps all workers and selects their actions with a single compiled call, while the main thread learns. Everything runs in one process. When IMPALA learns on a GPU, it selects actions on the CPU unless the observations are images, because a small network finishes there before a GPU round trip would.
 
 ## Installation
 

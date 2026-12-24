@@ -30,7 +30,7 @@ Jax-Baseline은 JAX로 작성한 강화학습 알고리즘 모음입니다. 두 
 
 - **코어:** 알고리즘은 환경, 네트워크, optimizer, replay, logger를 호출자에게서 받습니다. [`examples/minimal_pure_jax_sac.py`](../../examples/minimal_pure_jax_sac.py)는 직접 작성한 환경, 순수 JAX 네트워크, NumPy replay 버퍼로 `jaxbl.SAC`를 학습합니다.
 - **Replay:** CPU 메모리의 replay 버퍼는 모두 Rust로 작성한 [`ferrb`](https://github.com/tinker495/ferrb)가 맡고, GPU 메모리의 replay는 [Flashbax](https://github.com/instadeepai/flashbax)가 맡습니다. 로컬 `qnet`·`dpg` runner는 `--memory_backend {auto,cpu,gpu}`로 고릅니다. `auto`는 환경 관측이 놓인 장치를 따릅니다.
-- **Sebulba APE-X·IMPALA:** 액터 스레드 하나가 모든 worker를 진행시키며 compiled 호출 한 번으로 행동을 고르고, 메인 스레드는 학습합니다. 모두 프로세스 하나에서 실행됩니다.
+- **Sebulba APE-X·IMPALA:** 액터 스레드 하나가 모든 worker를 진행시키며 compiled 호출 한 번으로 행동을 고르고, 메인 스레드는 학습합니다. 모두 프로세스 하나에서 실행됩니다. GPU에서 학습하는 IMPALA는 관측이 이미지가 아니면 CPU에서 행동을 고릅니다. 작은 네트워크는 GPU를 한 번 왕복하는 것보다 CPU에서 더 빨리 끝나기 때문입니다.
 
 ## 설치
 
