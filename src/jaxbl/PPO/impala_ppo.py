@@ -2,6 +2,7 @@ import jax
 import jax.numpy as jnp
 
 from jaxbl.IMPALA.surrogate_base import SurrogateIMPALA
+from jaxbl.math.policy_math import bounded_policy_ratio
 
 
 class IMPALA_PPO(SurrogateIMPALA):
@@ -22,7 +23,7 @@ class IMPALA_PPO(SurrogateIMPALA):
         adv = jax.lax.stop_gradient(adv)
 
         is_ratio = jnp.clip(jnp.exp(mu_prob - pi_prob), 0.0, 2.0)
-        ratio = is_ratio * jnp.exp(log_prob - mu_prob)
+        ratio = is_ratio * bounded_policy_ratio(log_prob - mu_prob)
         cross_entropy1 = -adv * ratio
         cross_entropy2 = -adv * jnp.clip(ratio, 1.0 - self.ppo_eps, 1.0 + self.ppo_eps)
         actor_loss = jnp.mean(jnp.maximum(cross_entropy1, cross_entropy2))
@@ -53,7 +54,7 @@ class IMPALA_PPO(SurrogateIMPALA):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - mu_prob)
+        ratio = bounded_policy_ratio(log_prob - mu_prob)
         cross_entropy1 = -adv * ratio
         cross_entropy2 = -adv * jnp.clip(ratio, 1.0 - self.ppo_eps, 1.0 + self.ppo_eps)
         actor_loss = jnp.mean(jnp.maximum(cross_entropy1, cross_entropy2))

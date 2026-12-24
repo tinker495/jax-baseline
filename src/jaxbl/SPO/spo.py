@@ -3,7 +3,11 @@ import jax.numpy as jnp
 
 from jaxbl.A2C.surrogate_base import SurrogatePolicyGradient
 from jaxbl.math.metrics import gaussian_metrics, policy_ratio_metrics
-from jaxbl.math.policy_math import kl_divergence_continuous, kl_divergence_discrete
+from jaxbl.math.policy_math import (
+    bounded_policy_ratio,
+    kl_divergence_continuous,
+    kl_divergence_discrete,
+)
 
 
 class SPO(SurrogatePolicyGradient):
@@ -50,7 +54,7 @@ class SPO(SurrogatePolicyGradient):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - old_prob)
+        ratio = bounded_policy_ratio(log_prob - old_prob, loss_degree=2)
         # SPO loss: -E{r_t(θ)·Â(s_t,a_t) - |Â(s_t,a_t)|/(2ε)·[r_t(θ) - 1]²}
         spo_term1 = ratio * adv
         spo_term2 = jnp.abs(adv) / (2 * self.ppo_eps) * jnp.square(ratio - 1)
@@ -89,7 +93,7 @@ class SPO(SurrogatePolicyGradient):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - old_prob)
+        ratio = bounded_policy_ratio(log_prob - old_prob, loss_degree=2)
         # SPO loss: -E{r_t(θ)·Â(s_t,a_t) - |Â(s_t,a_t)|/(2ε)·[r_t(θ) - 1]²}
         spo_term1 = ratio * adv
         spo_term2 = jnp.abs(adv) / (2 * self.ppo_eps) * jnp.square(ratio - 1)

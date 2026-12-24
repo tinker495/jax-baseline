@@ -5,7 +5,11 @@ import optax
 from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
-from jaxbl.math.policy_math import kl_divergence_continuous, kl_divergence_discrete
+from jaxbl.math.policy_math import (
+    bounded_policy_ratio,
+    kl_divergence_continuous,
+    kl_divergence_discrete,
+)
 
 
 class IMPALA_TPPO(IMPALA_Family):
@@ -145,8 +149,8 @@ class IMPALA_TPPO(IMPALA_Family):
         adv = jnp.vstack(adv)
         if self.mu_ratio != 0.0:
             mu_prob = jnp.vstack(mu_log_prob)
-            out_prob = jnp.log(
-                self.mu_ratio * jnp.exp(mu_prob) + (1.0 - self.mu_ratio) * jnp.exp(pi_prob)
+            out_prob = jnp.logaddexp(
+                jnp.log(self.mu_ratio) + mu_prob, jnp.log(1.0 - self.mu_ratio) + pi_prob
             )
             return obses, actions, vs, prob, out_prob, rho, adv
         else:
@@ -308,7 +312,7 @@ class IMPALA_TPPO(IMPALA_Family):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - old_act_prob)
+        ratio = bounded_policy_ratio(log_prob - old_act_prob)
         kl = jax.vmap(kl_divergence_discrete)(old_prob, prob)
         actor_loss = -jnp.mean(
             jnp.where(
@@ -354,7 +358,7 @@ class IMPALA_TPPO(IMPALA_Family):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - old_act_prob)
+        ratio = bounded_policy_ratio(log_prob - old_act_prob)
         kl = jax.vmap(kl_divergence_continuous)(old_prob_std, prob_std)
         actor_loss = -jnp.mean(
             jnp.where(

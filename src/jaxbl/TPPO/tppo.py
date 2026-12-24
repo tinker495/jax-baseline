@@ -8,7 +8,11 @@ from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
 from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
-from jaxbl.math.policy_math import kl_divergence_continuous, kl_divergence_discrete
+from jaxbl.math.policy_math import (
+    bounded_policy_ratio,
+    kl_divergence_continuous,
+    kl_divergence_discrete,
+)
 from jaxbl.math.returns import (
     get_gaes,
     normalize_advantage,
@@ -276,7 +280,7 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - old_act_prob)
+        ratio = bounded_policy_ratio(log_prob - old_act_prob)
         kl = jax.vmap(kl_divergence_discrete)(old_prob, prob)
         actor_loss = -jnp.mean(
             adv * ratio
@@ -330,7 +334,7 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
             adv += psi_h
         adv = jax.lax.stop_gradient(adv)
 
-        ratio = jnp.exp(log_prob - old_act_prob)
+        ratio = bounded_policy_ratio(log_prob - old_act_prob)
         kl = jax.vmap(kl_divergence_continuous)(old_prob_std, prob_std)
         actor_loss = -jnp.mean(
             adv * ratio

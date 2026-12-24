@@ -3,6 +3,11 @@ import math
 import jax
 import jax.numpy as jnp
 
+# Bound on the log of the highest power of the policy ratio in a loss. exp overflows float32 at
+# ~88.7, but adaptive optimizers square the gradient, so that power overflows from ~44.4. The rest
+# of the range is headroom for the advantage and the score function.
+MAX_LOG_RATIO = 20.0
+
 
 def entropy_target_from_sigma(action_dim: int, sigma_target: float) -> float:
     if sigma_target <= 0:
@@ -36,6 +41,16 @@ def q_log_pi(q, entropy_tau, clip=False, min_clip=-1.0, max_clip=0.0):
     if clip:
         tau_log_pi = jnp.clip(tau_log_pi, min_clip, max_clip)
     return q_submax, tau_log_pi
+
+
+def bounded_policy_ratio(log_ratio, loss_degree=1):
+    """exp(log_ratio), bounded so that the loss, its gradient and the squared gradient stay finite.
+
+    ``loss_degree`` is the highest power of the ratio in the loss: 1 for PPO and TPPO, 2 for the
+    squared penalty of SPO. An unbounded ratio also turns a zero advantage into ``0 * inf = NaN``.
+    Ratios above the bound get no gradient.
+    """
+    return jnp.exp(jnp.minimum(log_ratio, MAX_LOG_RATIO / loss_degree))
 
 
 def kl_divergence_discrete(p, q, eps: float = 1e-8):
