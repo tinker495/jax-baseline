@@ -12,7 +12,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from jaxbl.core.env_protocols import EnvironmentMetadata, EvaluationContextEnv
-from jaxbl.core.runtime_adapters import MetricLogger
+from jaxbl.core.runtime_adapters import MetricLogger, MetricTotalLogger
 
 
 def metric_leaves(values: Mapping[str, Any]) -> dict[str, Any]:
@@ -100,7 +100,10 @@ class EnvMetrics:
                 totals[name] += float(value)
                 weights[name] += self._weights[names]
         for name, total in totals.items():
-            logger.log_metric(f"{namespace}/{name}", total / weights[name], steps)
+            if isinstance(logger, MetricTotalLogger):
+                logger.log_metric_total(f"{namespace}/{name}", total, weights[name])
+            else:
+                logger.log_metric(f"{namespace}/{name}", total / weights[name], steps)
         self._sums.clear()
         self._weights.clear()
 

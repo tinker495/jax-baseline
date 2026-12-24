@@ -1,4 +1,4 @@
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 
 import jax
 import numpy as np
@@ -227,11 +227,10 @@ def record_and_test(env_builder, logger_run, actions_eval_fn, episode, conv_acti
     """
 
     env, test_env, *_ = get_local_env_info(env_builder)
-    try:
+    with ExitStack() as environments:
+        environments.callback(test_env.close)
+        if env is not test_env:
+            environments.callback(env.close)
         return run_test_episodes(
             test_env, actions_eval_fn, episode, conv_action, logger_run=logger_run
         )
-    finally:
-        env.close()
-        if test_env is not env:
-            test_env.close()

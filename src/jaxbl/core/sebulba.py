@@ -5,7 +5,6 @@ vector environment, skipping autoreset rows, episode metrics, the parameter hand
 life of the thread are the same for all of them and live here.
 """
 
-import statistics
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
@@ -53,16 +52,26 @@ class RolloutMetrics:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._values: defaultdict[str, list[float]] = defaultdict(list)
+        # Sum and sample count behind each name.
+        self._totals = self._empty()
+
+    @staticmethod
+    def _empty() -> defaultdict[str, tuple[float, int]]:
+        return defaultdict(lambda: (0.0, 0))
 
     def log_metric(self, key: str, value: Any, step: int | None = None) -> None:
+        self.log_metric_total(key, float(value), 1)
+
+    def log_metric_total(self, key: str, total: float, weight: int) -> None:
+        """Add ``weight`` samples that sum to ``total``."""
         with self._lock:
-            self._values[key].append(float(value))
+            previous_total, previous_weight = self._totals[key]
+            self._totals[key] = previous_total + total, previous_weight + weight
 
     def drain(self) -> dict[str, float]:
         with self._lock:
-            values, self._values = self._values, defaultdict(list)
-        return {key: statistics.fmean(value) for key, value in values.items()}
+            totals, self._totals = self._totals, self._empty()
+        return {key: total / weight for key, (total, weight) in totals.items()}
 
 
 class Actor:

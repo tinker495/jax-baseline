@@ -21,6 +21,14 @@ class MetricLogger(Protocol):
 
 
 @runtime_checkable
+class MetricTotalLogger(MetricLogger, Protocol):
+    """Sink that keeps averaging, so it takes each mean as its sum and sample count."""
+
+    def log_metric_total(self, key: str, total: float, weight: int) -> None:
+        ...
+
+
+@runtime_checkable
 class LoggerRun(MetricLogger, Protocol):
     """The stable contract the Algorithm Core logs through inside a run.
 

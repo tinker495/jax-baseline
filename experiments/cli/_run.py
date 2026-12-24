@@ -72,6 +72,15 @@ def actor_critic_policy_kwargs(args: Namespace) -> dict[str, object]:
     return options
 
 
+# Updating the aggregate also overwrites every direction, so it has to be restored first.
+_TRANSFER_GUARDS = (
+    "jax_transfer_guard",
+    "jax_transfer_guard_host_to_device",
+    "jax_transfer_guard_device_to_device",
+    "jax_transfer_guard_device_to_host",
+)
+
+
 @contextmanager
 def _transfer_guard(args: Namespace) -> Iterator[None]:
     """Training-loop scope where implicit host<->device transfers raise (AGENTS.md hot path)."""
@@ -79,12 +88,13 @@ def _transfer_guard(args: Namespace) -> Iterator[None]:
         yield
         return
     # `jax.transfer_guard` only covers the calling thread, and actor threads need the check too.
-    previous = jax.config.values["jax_transfer_guard"]
+    previous = {name: jax.config.values[name] for name in _TRANSFER_GUARDS}
     jax.config.update("jax_transfer_guard", "disallow")
     try:
         yield
     finally:
-        jax.config.update("jax_transfer_guard", previous)
+        for name, level in previous.items():
+            jax.config.update(name, level)
 
 
 def _build_agent(runner: FamilyRunner, argv: list[str] | None):
