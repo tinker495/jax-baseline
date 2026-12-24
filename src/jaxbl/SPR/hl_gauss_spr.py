@@ -113,35 +113,6 @@ class HL_GAUSS_SPR(SPR):
             keepdims=True,
         )
 
-    def get_last_idx(self, params, obses, actions, filled, key):
-        if self.n_step == 1:
-            batch_size = next(iter(obses.values())).shape[0]
-            return jnp.zeros((batch_size, 1), jnp.int32), jnp.ones((batch_size, 1), jnp.bool_)
-        parsed_filled = jnp.reshape(filled[:, : self.n_step], (-1, self.n_step))
-        last_idxs = jnp.argmax(
-            parsed_filled * jnp.arange(1, self.n_step + 1), axis=1, keepdims=True
-        )
-        if not self.off_policy_fix:
-            return last_idxs, parsed_filled
-        action_obs = jax.tree.map(lambda value: value[:, 1 : self.n_step], obses)
-        pred_actions = jax.vmap(
-            lambda o: self._get_actions(params, o, key).squeeze(),
-            in_axes=1,
-            out_axes=1,
-        )(
-            action_obs
-        )  # B x n_step - 1
-        action_equal = jnp.not_equal(
-            pred_actions, jnp.squeeze(actions[:, 1 : self.n_step + 1])
-        )  # B x n_step - 1
-        minimum_not_equal = 1 + jnp.argmax(
-            action_equal * jnp.arange(self.n_step, 1, -1), axis=1, keepdims=True
-        )
-        last_idxs = jnp.minimum(last_idxs, minimum_not_equal)
-        # fill partial filled
-        parsed_filled = jnp.less_equal(jnp.arange(0, self.n_step), last_idxs)
-        return last_idxs, parsed_filled
-
     def _train_step(
         self,
         params,
