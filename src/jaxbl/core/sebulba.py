@@ -41,6 +41,11 @@ class VectorStep:
     truncateds: np.ndarray
     active: np.ndarray
 
+    @property
+    def done(self) -> np.ndarray:
+        """Rows whose episode ended with this step."""
+        return np.logical_or(self.terminateds, self.truncateds) & self.active
+
 
 # `(params, obs, episode_starts) -> (actions, log_probs)` on the host. `params` is None until the
 # first `Actor.publish`, and `episode_starts` marks the rows whose observation begins an episode.
@@ -77,9 +82,9 @@ class RolloutMetrics:
 class Actor:
     """Acts for all workers on its own thread for as long as :meth:`running` is entered.
 
-    ``store_step`` receives every step on the actor thread. One that waits, such as for room in a
-    queue, has to give up once ``stopping`` is set; a learner that waits for the actor has to call
-    :meth:`raise_if_failed` meanwhile.
+    ``store_step`` receives every step on the actor thread, while the workers already take the
+    next one. One that waits, such as for room in a queue, has to give up once ``stopping`` is
+    set; a learner that waits for the actor has to call :meth:`raise_if_failed` meanwhile.
 
     Episode metrics are averaged over all workers. ``metric_suffixes``, one per worker, adds the
     same metrics under each worker's own name.
@@ -102,6 +107,9 @@ class Actor:
         self._metric_names = [
             tuple(dict.fromkeys(("", suffix))) for suffix in metric_suffixes or [""] * worker_num
         ]
+        # Reward and length so far of every worker's episode.
+        self._scores = np.zeros(worker_num, dtype=np.float64)
+        self._lengths = np.zeros(worker_num, dtype=np.int64)
         self._params: Any = None
         self._rollout: Future[None]
         self.stopping = threading.Event()
@@ -131,38 +139,43 @@ class Actor:
 
     def _run(self) -> None:
         worker_num = len(self._metric_names)
-        scores = np.zeros(worker_num, dtype=np.float64)
-        lengths = np.zeros(worker_num, dtype=np.int64)
         episode_starts = np.ones(worker_num, dtype=bool)
         # Rows whose current step only resets them.
         resetting = np.zeros(worker_num, dtype=bool)
+        # The latest step, not recorded yet.
+        finished: VectorStep | None = None
 
         while not self.stopping.is_set():
             obs = self._env.current_obs()
             actions, log_probs = self._policy(self._params, obs, episode_starts)
             self._env.step(actions)
+            # Recorded only now, while the workers take the next step instead of waiting for this.
+            if finished is not None:
+                self._record(finished)
             next_obs, rewards, terminateds, truncateds, infos = self._env.get_result()
-            active = ~resetting
-            self._store_step(
-                VectorStep(
-                    obs, actions, log_probs, rewards, next_obs, terminateds, truncateds, active
-                )
+            finished = VectorStep(
+                obs, actions, log_probs, rewards, next_obs, terminateds, truncateds, ~resetting
             )
 
-            self._progress.env_steps += int(active.sum())
-            scores[active] += rewards[active]
-            lengths[active] += 1
-            done = np.logical_or(terminateds, truncateds) & active
-            log_environment_metrics(self._env, self.metrics, None, flush=bool(done.any()))
-            for worker in np.flatnonzero(done):
-                for suffix in self._metric_names[worker]:
-                    self.metrics.log_metric(f"rollout/episode_reward{suffix}", scores[worker])
-                    self.metrics.log_metric(f"rollout/episode_length{suffix}", lengths[worker])
-                    self.metrics.log_metric(f"rollout/timeout_rate{suffix}", truncateds[worker])
-            scores[done] = 0.0
-            lengths[done] = 0
-
             autoreset = vector_autoreset_mask(self._env, terminateds, truncateds, infos)
-            episode_starts = resetting | (done & ~autoreset)
-            resetting = done & autoreset
+            episode_starts = resetting | (finished.done & ~autoreset)
+            resetting = finished.done & autoreset
+        if finished is not None:
+            self._record(finished)
         log_environment_metrics(self._env, self.metrics, None)
+
+    def _record(self, step: VectorStep) -> None:
+        """Hand over one step and update the counts and episode metrics."""
+        self._store_step(step)
+        active, done = step.active, step.done
+        self._progress.env_steps += int(active.sum())
+        self._scores[active] += step.rewards[active]
+        self._lengths[active] += 1
+        log_environment_metrics(self._env, self.metrics, None, flush=bool(done.any()))
+        for worker in np.flatnonzero(done):
+            for suffix in self._metric_names[worker]:
+                self.metrics.log_metric(f"rollout/episode_reward{suffix}", self._scores[worker])
+                self.metrics.log_metric(f"rollout/episode_length{suffix}", self._lengths[worker])
+                self.metrics.log_metric(f"rollout/timeout_rate{suffix}", step.truncateds[worker])
+        self._scores[done] = 0.0
+        self._lengths[done] = 0

@@ -13,6 +13,7 @@ from jaxbl.core.checkpoint_state import ACCheckpointState
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
 from jaxbl.core.env_info import prepare_actor_env
 from jaxbl.core.env_protocols import ActorEnvAdapter
+from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
 from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
 from jaxbl.core.sebulba import Actor, Policy
@@ -127,6 +128,10 @@ class IMPALA_Family:
         self.observation_space = env_info["observation_space"]
         self.action_size = env_info["action_size"]
         self.action_type = env_info["action_type"]
+        # Images keep the accelerator, which makes up for its round trip on a convolutional
+        # network. None is the default device.
+        has_images = any(len(shape) >= 3 for shape in self.observation_space.values())
+        self._acting_device = None if has_images else host_acting_device()
         print("observation size : ", self.observation_space)
         print("action size : ", self.action_size)
         print("worker_size : ", self.num_workers)
@@ -210,27 +215,40 @@ class IMPALA_Family:
         }
 
     def _sample_actions(self, actor_params, obses, key):
-        """Actions of all workers with their behavior log-probabilities, and the advanced key."""
+        """Actions of all workers with their behavior log-probability as the last column, and the
+        advanced key."""
         key, sample_key = jax.random.split(key)
         output = self.actor(actor_params, None, convert_normalized_obs(obses))
         if self.action_type == "discrete":
             log_probs = jnp.log(jax.nn.softmax(output))
             actions = jax.random.categorical(sample_key, log_probs)[:, None]
-            return actions, jnp.take_along_axis(log_probs, actions, axis=1), key
+            log_prob = jnp.take_along_axis(log_probs, actions, axis=1)
+            return jnp.concatenate((actions, log_prob), axis=1), key
         mean, log_std = output
         noise = jax.random.normal(sample_key, mean.shape, mean.dtype)
         actions = mean + jnp.exp(log_std) * noise
-        return actions, self.get_logprob_continuous(output, actions, None), key
+        log_prob = self.get_logprob_continuous(output, actions, None)
+        return jnp.concatenate((actions, log_prob), axis=1), key
+
+    def _acting_params(self):
+        """The current policy parameters, on the device that chooses the actions."""
+        if self._acting_device is None:
+            return self.actor_params
+        return copy_to_host_device(self.actor_params, self._acting_device)
 
     def _make_policy(self) -> Policy:
         sample_actions = jax.jit(self._sample_actions)
         key = next(self.key_seq)
+        if self._acting_device is not None:
+            key = copy_to_host_device(key, self._acting_device)
 
         def policy(actor_params, obses, episode_starts):
             nonlocal key
             # Env boundary: one explicit upload of the observations, one download of the results.
-            actions, log_probs, key = sample_actions(actor_params, jax.device_put(obses), key)
-            return jax.device_get((actions, log_probs))
+            obses = jax.device_put(obses, self._acting_device)
+            results, key = sample_actions(actor_params, obses, key)
+            results = jax.device_get(results)
+            return results[:, :-1], results[:, -1:]
 
         return policy
 
@@ -280,7 +298,7 @@ class IMPALA_Family:
         )
         # Every recorded step carries its own log-probability, so parameters may change within a
         # rollout. The first ones are the initial parameters.
-        actor.publish(self.actor_params)
+        actor.publish(self._acting_params())
         completed_iterations = 0
         lossque: deque[jax.Array] = deque(maxlen=10)
         with actor.running():
@@ -291,7 +309,7 @@ class IMPALA_Family:
                 progress.update_steps += self._optimizer_updates_per_train_step()
                 lossque.append(losses["loss/critic_loss"])
                 if steps % self.update_freq == 0:
-                    actor.publish(self.actor_params)
+                    actor.publish(self._acting_params())
                 if steps % self.log_interval == 0:
                     self._log(logger_run, steps, jax.device_get(losses))
                 if steps % log_interval == 0:

@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.core.env_protocols import EnvAdapter
+from jaxbl.core.host_acting import copy_to_host_device
 from jaxbl.core.normalization import FlashSACRewardNormalizer
 from jaxbl.DDPG.base_class import (
     Deterministic_Policy_Gradient_Family,
@@ -203,8 +204,8 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
 
     def _move_action_carries_to_host(self):
         super()._move_action_carries_to_host()
-        self._noise, self._noise_count, self._noise_period = self._copy_to_host_device(
-            (self._noise, self._noise_count, self._noise_period)
+        self._noise, self._noise_count, self._noise_period = copy_to_host_device(
+            (self._noise, self._noise_count, self._noise_period), self._host_device
         )
 
     def _get_actions(self, state, obses, key, noise, count, period):

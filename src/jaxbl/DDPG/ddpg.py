@@ -10,6 +10,7 @@ import numpy as np
 import optax
 
 from jaxbl.core.env_protocols import EnvAdapter
+from jaxbl.core.host_acting import copy_to_host_device
 from jaxbl.DDPG.base_class import Deterministic_Policy_Gradient_Family
 from jaxbl.DDPG.metrics import critic_metrics
 from jaxbl.DDPG.ou_noise import ou_step
@@ -118,8 +119,9 @@ class DDPG(Deterministic_Policy_Gradient_Family):
             self._exploration_step,
             self._exploration_steps,
             self.epsilon,
-        ) = self._copy_to_host_device(
-            (self._ou_noise, self._exploration_step, self._exploration_steps, self.epsilon)
+        ) = copy_to_host_device(
+            (self._ou_noise, self._exploration_step, self._exploration_steps, self.epsilon),
+            self._host_device,
         )
 
     def _policy_action_from_state(self, state, obs, eval, steps):
