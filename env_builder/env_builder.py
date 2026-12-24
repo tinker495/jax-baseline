@@ -1,4 +1,5 @@
 import random
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
@@ -809,4 +810,21 @@ class GymVectorizedEnv(VectorizedEnv):
         return _autoreset_mask(terminateds, truncateds)
 
     def close(self):
-        self.env.close()
+        try:
+            self.env.close(timeout=5)
+        except (EOFError, OSError):
+            # Gymnasium aborts on the broken pipe of a dead worker before it stops the others.
+            for process in self.env.processes:
+                if process.is_alive():
+                    process.terminate()
+            deadline = time.monotonic() + 5
+            for process in self.env.processes:
+                process.join(max(0.0, deadline - time.monotonic()))
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+            for pipe in self.env.parent_pipes:
+                # Gymnasium drops the pipe of a worker that raised.
+                if pipe is not None:
+                    pipe.close()
+            self.env.closed = True
