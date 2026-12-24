@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 from contextlib import ExitStack, closing, nullcontext
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +11,7 @@ from tensorboardX.summary import hparams
 from tqdm.auto import trange
 
 from experiments.run_metadata import write_run_metadata
-from jaxbl.core.env_protocols import EnvInfo, EvaluationContextEnv, VectorizedEvalEnv
+from jaxbl.core.env_protocols import EvaluationContextEnv, VectorizedEvalEnv
 from jaxbl.core.eval import run_test_episodes
 from jaxbl.core.hparams import add_hparams
 
@@ -121,20 +120,6 @@ class TensorboardLogger:
 
 def make_progress(*args, **kwargs):
     return trange(*args, **kwargs)
-
-
-def missing_video_groups(env_info: EnvInfo) -> dict[str, str]:
-    """Map each module that recording this environment lacks to its dependency group."""
-    from env_builder.env_builder import get_env_type
-
-    required = {"imageio_ffmpeg": "other"}
-    if env_info["runtime"]["backend"] == "gymnasium" and get_env_type(env_info["env_id"]) in (
-        "box2d",
-        "classic_control",
-        "toy_text",
-    ):
-        required["pygame"] = "box2d"
-    return {module: group for module, group in required.items() if find_spec(module) is None}
 
 
 class _VideoRecorder:
