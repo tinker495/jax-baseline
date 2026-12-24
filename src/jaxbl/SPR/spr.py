@@ -384,7 +384,9 @@ class SPR(Q_Network_Family):
         batched_rewards = rewards[batch_idxes]
         batched_not_terminateds = not_terminateds[batch_idxes]
         batched_filled = filled[batch_idxes]
-        batched_weights = weights[batch_idxes] if self.prioritized_replay else 1
+        batched_weights = (
+            weights[batch_idxes] if self.prioritized_replay else jnp.ones(batch_idxes.shape)
+        )
 
         def f(updates, input, reset):
             params, target_params, opt_state, key = updates
