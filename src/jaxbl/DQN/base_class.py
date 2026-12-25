@@ -539,12 +539,11 @@ class Q_Network_Family:
     def _scheduled_epsilon(self, steps):
         if self.param_noise:
             return 0.0
-        epsilon = self.exploration_initial_eps
-        if self._exploration_steps > 0:
-            epsilon += min(max(steps / self._exploration_steps, 0.0), 1.0) * (
-                self.exploration_final_eps - self.exploration_initial_eps
-            )
-        return epsilon
+        if self._exploration_steps <= 0:
+            return self.exploration_final_eps
+        return self.exploration_initial_eps + min(steps / self._exploration_steps, 1.0) * (
+            self.exploration_final_eps - self.exploration_initial_eps
+        )
 
     def _epsilon_schedule(self):
         """Epsilon at each refresh point of the rollout loop, until it stops changing.
