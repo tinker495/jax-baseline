@@ -155,8 +155,8 @@ def _common(a):
 def _bbf_optimizer_factory(a):
     """BBF's optimizer, with its own weight decay.
 
-    HL-Gauss BBF has always run AdamW with eps=1e-8 and ignored ``--optimizer``. Aligning
-    it with plain BBF changes training, so it needs learning curves first.
+    HL-Gauss BBF has always run AdamW with eps=1e-8, so the parser rejects ``--optimizer``
+    for it. Aligning it with plain BBF changes training, so it needs learning curves first.
     """
     if a.hl_gauss:
         return make_optimizer_factory("adamw", eps=1e-8, weight_decay=0.1)
@@ -273,6 +273,7 @@ QNET_RUNNER = FamilyRunner(
     build_env=build_env,
     algos=ALGOS,
     maker_pkg="model_builder.{lib}.qnet",
+    rejects_unused_options=True,
 )
 
 

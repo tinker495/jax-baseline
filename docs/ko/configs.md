@@ -121,5 +121,6 @@ uv run python -m experiments.cli.exp experiments/configs/atari/dqn_breakout.yaml
 계열 간 비교에는 위 지표 중 목적에 맞는 단위를 사용한다.
 
 `--dry-run`은 활성 variant 전체의 옵션 이름·값·알고리즘 및 모델 backend 조합·모델 JSON을
-검사한다. 오류가 있으면 variant 실행과 모델 export 전에 실패한다. 실제 환경 생성이나
+검사한다. `qnet` runner는 선택한 알고리즘이 쓰지 않는 옵션도 거부하므로, 알고리즘 전용 옵션은
+`base`가 아니라 variant에 둔다. 오류가 있으면 variant 실행과 모델 export 전에 실패한다. 실제 환경 생성이나
 장치 할당은 하지 않으므로 환경 설치 상태·관측/행동 공간·GPU 가용성은 실행 시 확인한다.

@@ -37,6 +37,9 @@ class FamilyRunner:
     build_env: Callable[[Namespace], tuple]  # args -> (env_builder, policy_kwargs)
     algos: dict[str, AlgoSpec]
     maker_pkg: str  # builder package with a "{lib}" placeholder, e.g. "model_builder.{lib}.dpg"
+    # Fail on a given option that the selected algorithm's ``build`` does not read.
+    # Only for families whose ``build`` functions never read a runner option such as ``steps``.
+    rejects_unused_options: bool = False
 
 
 def resolve_maker(runner: FamilyRunner, spec: AlgoSpec, args: Namespace):
