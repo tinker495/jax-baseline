@@ -34,6 +34,11 @@ class BBF(SPR):
             "double_q": True,
             "dueling_model": True,
             "n_step": 10,
+            # SPR always explores with NoisyNet and zeroes its epsilon schedule. BBF can run
+            # without NoisyNet, so it restores the schedule of Q_Network_Family.
+            "exploration_initial_eps": 1.0,
+            "exploration_final_eps": 0.02,
+            "exploration_fraction": 0.3,
             "prioritized_replay": True,
             "target_network_update_freq": 0,
             **kwargs,
