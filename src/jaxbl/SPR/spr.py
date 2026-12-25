@@ -28,7 +28,7 @@ from jaxbl.math.metrics import (
     td_metrics,
 )
 from jaxbl.math.param_updates import (
-    filter_like_tree,
+    reset_tau_tree,
     scaled_by_reset_with_filter,
     soft_update,
     tree_random_normal_like,
@@ -176,11 +176,7 @@ class SPR(Q_Network_Family):
         ) = model_builder(next(self.key_seq), print_model=True)
         self.target_params = tree_random_normal_like(next(self.key_seq), self.params)
         if self.scaled_by_reset:
-            self.reset_hardsoft = filter_like_tree(
-                self.params,
-                "qnet",
-                (lambda x, filtered: jnp.ones_like(x) if filtered else jnp.ones_like(x) * 0.2),
-            )  # hard_reset for qnet and scaled_by_reset for the rest
+            self.reset_taus = reset_tau_tree(self.params, "qnet", 0.2)
             self.soft_reset_freq = 40000
         self.opt_state = self.optimizer.init(self.params)
         self.delta_bar = (self.categorial_max - self.categorial_min) / (self.categorial_bar_n - 1)
@@ -451,7 +447,7 @@ class SPR(Q_Network_Family):
             if reset:
                 # Shrink-and-perturb on a host-scheduled update (see `_reset_period`).
                 params, opt_state = scaled_by_reset_with_filter(
-                    params, opt_state, self.optimizer, key, True, self.reset_hardsoft
+                    params, opt_state, self.optimizer, key, True, self.reset_taus
                 )
             target_q = jnp.sum(
                 target_distribution * self._categorial_bar(),

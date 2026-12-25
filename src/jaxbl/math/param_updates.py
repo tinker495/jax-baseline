@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from typing import Any, TypeVar
 
 import jax
@@ -76,27 +75,27 @@ def scaled_by_reset_with_filter(
     return soft_reseted, optimizer.init(soft_reseted)
 
 
-def filter_like_tree(tensors: PyTree, name_filter: str, filter_fn: Callable):
-    # name_filter: "qnet"
-    # filter_fn: lambda x,filtered: jnp.ones_like(x) if filtered else jnp.ones_like(x) * 0.2
-    # make a new tree with the same structure as the input tree, but with the values filtered by the filter_fn
-    # for making tau = 1.0 for qnet and tau = 0.2 for the rest
-    # this making hard_reset for qnet and scaled_by_reset for the rest
-    def sigma_filter(x, sigma):
-        return jnp.zeros_like(x) if sigma else x
+def reset_tau_tree(tensors: PyTree, hard_reset_name: str, soft_tau: float) -> PyTree:
+    """Per-leaf share of fresh weights that `scaled_by_reset_with_filter` mixes in.
 
-    # noisynet's sigma is 0.0 for did not reset noisynet noise
-    tensors = jax.tree_util.tree_map(lambda x: x, tensors)
+    Leaves below a ``hard_reset_name`` module are fully redrawn (1.0), noisy-net sigmas are kept
+    (0.0), and every other leaf takes ``soft_tau``. The shares are Python floats: a compiled
+    update reads them from its closure, and embedding device arrays there copies them to the host.
+    """
 
-    def _filter_like_tree(tensors, filtered: bool):
-        for name, value in tensors.items():
-            if isinstance(value, dict):
-                tensors[name] = _filter_like_tree(value, filtered or name_filter in name)
-            else:
-                tensors[name] = sigma_filter(filter_fn(value, filtered), "sigma" in name)
-        return tensors
+    def taus(tensors, tau):
+        return {
+            name: (
+                taus(value, 1.0 if hard_reset_name in name else tau)
+                if isinstance(value, dict)
+                else 0.0
+                if "sigma" in name
+                else tau
+            )
+            for name, value in tensors.items()
+        }
 
-    return _filter_like_tree(tensors, False)
+    return taus(tensors, soft_tau)
 
 
 def hard_update(new_tensors: PyTree, old_tensors: PyTree, steps: int, update_period: int):
