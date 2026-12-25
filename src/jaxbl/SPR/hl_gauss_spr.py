@@ -13,7 +13,7 @@ from jaxbl.math.distributional import (
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import replay_metrics
 from jaxbl.math.param_updates import (
-    filter_like_tree,
+    reset_tau_tree,
     scaled_by_reset_with_filter,
     soft_update,
 )
@@ -90,11 +90,7 @@ class HL_GAUSS_SPR(SPR):
         # the online params. Both are valid target-init regimes; difference is intentional.
         self.target_params = deepcopy(self.params)
         if self.scaled_by_reset:
-            self.reset_hardsoft = filter_like_tree(
-                self.params,
-                "qnet",
-                (lambda x, filtered: jnp.ones_like(x) if filtered else jnp.ones_like(x) * 0.2),
-            )  # hard_reset for qnet and scaled_by_reset for the rest
+            self.reset_taus = reset_tau_tree(self.params, "qnet", 0.2)
             self.soft_reset_freq = 40000
 
         self.opt_state = self.optimizer.init(self.params)
@@ -112,35 +108,6 @@ class HL_GAUSS_SPR(SPR):
             axis=1,
             keepdims=True,
         )
-
-    def get_last_idx(self, params, obses, actions, filled, key):
-        if self.n_step == 1:
-            batch_size = next(iter(obses.values())).shape[0]
-            return jnp.zeros((batch_size, 1), jnp.int32), jnp.ones((batch_size, 1), jnp.bool_)
-        parsed_filled = jnp.reshape(filled[:, : self.n_step], (-1, self.n_step))
-        last_idxs = jnp.argmax(
-            parsed_filled * jnp.arange(1, self.n_step + 1), axis=1, keepdims=True
-        )
-        if not self.off_policy_fix:
-            return last_idxs, parsed_filled
-        action_obs = jax.tree.map(lambda value: value[:, 1 : self.n_step], obses)
-        pred_actions = jax.vmap(
-            lambda o: self._get_actions(params, o, key).squeeze(),
-            in_axes=1,
-            out_axes=1,
-        )(
-            action_obs
-        )  # B x n_step - 1
-        action_equal = jnp.not_equal(
-            pred_actions, jnp.squeeze(actions[:, 1 : self.n_step + 1])
-        )  # B x n_step - 1
-        minimum_not_equal = 1 + jnp.argmax(
-            action_equal * jnp.arange(self.n_step, 1, -1), axis=1, keepdims=True
-        )
-        last_idxs = jnp.minimum(last_idxs, minimum_not_equal)
-        # fill partial filled
-        parsed_filled = jnp.less_equal(jnp.arange(0, self.n_step), last_idxs)
-        return last_idxs, parsed_filled
 
     def _train_step(
         self,
@@ -251,7 +218,7 @@ class HL_GAUSS_SPR(SPR):
             if reset:
                 # Shrink-and-perturb on a host-scheduled update (see `_reset_period`).
                 params, opt_state = scaled_by_reset_with_filter(
-                    params, opt_state, self.optimizer, key, True, self.reset_hardsoft
+                    params, opt_state, self.optimizer, key, True, self.reset_taus
                 )
             target_q = self.hl_gauss.to_scalar(jnp.expand_dims(target_distribution, 1)).mean()
             return (params, target_params, opt_state, subkey), (
