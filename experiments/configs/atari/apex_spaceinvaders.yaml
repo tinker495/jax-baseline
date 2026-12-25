@@ -21,5 +21,3 @@ variants:
     n_step: 3
     initial_eps: 0.4
     eps_decay: 7
-    max: 10
-    min: -10

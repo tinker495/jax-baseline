@@ -273,7 +273,6 @@ QNET_RUNNER = FamilyRunner(
     build_env=build_env,
     algos=ALGOS,
     maker_pkg="model_builder.{lib}.qnet",
-    rejects_unused_options=True,
 )
 
 

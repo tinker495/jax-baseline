@@ -30,8 +30,6 @@ base:
   reward_normalization: true
   target_update_tau: 0.01
   ent_coef: auto_0.005
-  sigma_target: 0.15
-  actor_update_period: 2
   optimizer: adam
 variants:
   - {algo: TQC, enabled: true}

@@ -126,6 +126,10 @@ def build_env(args):
     return env_builder, policy_kwargs
 
 
+def _reward_normalization(a, *, default):
+    return default if a.reward_normalization is None else a.reward_normalization
+
+
 def _common(a):
     return {
         "num_workers": a.worker,
@@ -148,11 +152,7 @@ def _common(a):
         "optimizer_factory": make_batch_scaled_optimizer_factory(a.optimizer, a.batch),
         "replay_factory": make_replay_buffer,
         "use_checkpointing": a.use_checkpointing,
-        "reward_normalization": (
-            a.algo in ("XQC", "FlashSAC")
-            if a.reward_normalization is None
-            else a.reward_normalization
-        ),
+        "reward_normalization": _reward_normalization(a, default=False),
     }
 
 
@@ -192,6 +192,7 @@ ALGOS = {
             ),
             "lr_transition_steps": max(1, int(a.steps) // a.train_freq * a.gradient_steps),
             "optimizer_factory": make_optimizer_factory(a.optimizer, eps=1e-8),
+            "reward_normalization": _reward_normalization(a, default=True),
         },
     ),
     "CrossQ": AlgoSpec(
@@ -211,6 +212,7 @@ ALGOS = {
             "target_network_update_tau": a.target_update_tau,
             "ent_coef": a.ent_coef if a.ent_coef is not None else "auto_0.01",
             "sigma_target": a.sigma_target,
+            "reward_normalization": _reward_normalization(a, default=True),
         },
     ),
     "TQC": AlgoSpec(
@@ -254,9 +256,7 @@ ALGOS = {
             "log_dir": a.logdir,
             "optimizer_factory": make_batch_scaled_optimizer_factory(a.optimizer, a.batch),
             "replay_factory": make_replay_buffer,
-            "reward_normalization": (
-                False if a.reward_normalization is None else a.reward_normalization
-            ),
+            "reward_normalization": _reward_normalization(a, default=False),
         },
     ),
 }

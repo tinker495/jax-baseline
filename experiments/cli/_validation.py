@@ -21,6 +21,13 @@ if TYPE_CHECKING:
     from experiments.cli._run import FamilyRunner
 
 
+# Options that the runner applies to every algorithm, even when only some ``build`` functions
+# also read them: FlashSAC derives the length of its learning-rate schedule from ``steps``.
+_RUNNER_OPTIONS = frozenset(
+    {"algo", "env", "model_lib", "experiment_name", "steps", "eval_num", "log_interval"}
+)
+
+
 def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentParser:
     parser = ArgumentParser(prog=prog, allow_abbrev=False)
     runner.add_args(parser)
@@ -58,7 +65,7 @@ def _unused_options(
     """Options given in ``argv`` that other algorithms read and the selected one does not.
 
     The ``build`` functions are the only record of what each algorithm uses. An option that
-    none of them reads belongs to the runner and applies to every algorithm.
+    none of them reads, or that is in ``_RUNNER_OPTIONS``, applies to every algorithm.
     """
     unset = object()
     # Placeholders keep argparse from filling in defaults, so only given options replace them.
@@ -66,7 +73,9 @@ def _unused_options(
     algorithm_options = set().union(
         *(_options_read(spec.build, args) for spec in runner.algos.values())
     )
-    unused = algorithm_options - _options_read(runner.algos[args.algo].build, args)
+    unused = (
+        algorithm_options - _RUNNER_OPTIONS - _options_read(runner.algos[args.algo].build, args)
+    )
     return [f"--{name}" for name, value in given.items() if value is not unset and name in unused]
 
 
@@ -124,11 +133,8 @@ def parse_runner_args(
     for name in {"learning_rate", "optimizer_eps", "max_grad_norm", "desired_kl"} & values.keys():
         if values[name] is not None and values[name] <= 0:
             parser.error(f"--{name} must be positive")
-    if "desired_kl" in values and args.desired_kl is not None:
-        if args.algo != "PPO":
-            parser.error("--desired_kl is only supported for PPO")
-        if args.lr_annealing:
-            parser.error("--desired_kl cannot be combined with --lr_annealing")
+    if "desired_kl" in values and args.desired_kl is not None and args.lr_annealing:
+        parser.error("--desired_kl cannot be combined with --lr_annealing")
     for name in {
         "gamma",
         "lamda",
@@ -175,12 +181,11 @@ def parse_runner_args(
                     raise ValueError("TD7 models require at least one hidden layer")
     except (OSError, TypeError, ValueError) as exc:
         parser.error(str(exc))
-    if runner.rejects_unused_options:
-        unused = _unused_options(runner, parser, argv, args)
-        if unused:
-            parser.error(
-                f"with the given arguments, --algo {args.algo} does not use {', '.join(unused)}"
-            )
+    unused = _unused_options(runner, parser, argv, args)
+    if unused:
+        parser.error(
+            f"with the given arguments, --algo {args.algo} does not use {', '.join(unused)}"
+        )
     args.steps = int(args.steps)
     if "buffer_size" in values:
         args.buffer_size = int(args.buffer_size)

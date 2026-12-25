@@ -153,12 +153,11 @@ def _ppo_like(a):
     }
 
 
-def _ppo_build(a):
+def _clipped_build(a):
     return {
         **_ppo_like(a),
         "ppo_eps": a.ppo_eps,
         "value_clip": a.value_clip,
-        **({"desired_kl": a.desired_kl} if a.algo == "PPO" else {}),
     }
 
 
@@ -171,9 +170,9 @@ def _tppo_build(a):
 
 ALGOS = {
     "A2C": AlgoSpec(A2C, "ac", _common),
-    "PPO": AlgoSpec(PPO, "ac", _ppo_build),
+    "PPO": AlgoSpec(PPO, "ac", lambda a: {**_clipped_build(a), "desired_kl": a.desired_kl}),
     "TPPO": AlgoSpec(TPPO, "ac", _tppo_build),
-    "SPO": AlgoSpec(SPO, "ac", _ppo_build),
+    "SPO": AlgoSpec(SPO, "ac", _clipped_build),
 }
 
 
