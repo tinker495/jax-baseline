@@ -131,6 +131,19 @@ class SPR(Q_Network_Family):
 
         super().__init__(env_builder, model_builder_maker, **spr_kwargs)
 
+    def get_env_setup(self):
+        super().get_env_setup()
+        # The latent transition is convolutional, and `_train_step` indexes and augments
+        # B x K x H x W x C sequences.
+        if any(len(shape) != 3 for shape in self.observation_space.values()):
+            self.env.close()
+            if self.eval_env is not self.env:
+                self.eval_env.close()
+            raise ValueError(
+                f"{type(self).__name__} requires image observations of shape (H, W, C), "
+                f"got observation_space={self.observation_space}"
+            )
+
     def get_memory_setup(self):
         replay_factory = require_replay_factory(self.replay_factory, "ReplayBufferFactory")
         priority = (
@@ -359,11 +372,7 @@ class SPR(Q_Network_Family):
         obses = convert_normalized_obs(obses)
         actions = actions.astype(jnp.int32)
         not_terminateds = 1.0 - terminateds
-        # Only image leaves (B x K x H x W x C) are augmented; the rank is static.
-        obses = jax.tree.map(
-            lambda value: self._image_augmentation(value, key) if value.ndim >= 5 else value,
-            obses,
-        )
+        obses = jax.tree.map(lambda value: self._image_augmentation(value, key), obses)
 
         batch_idxes = jnp.arange(next(iter(obses.values())).shape[0]).reshape(
             -1, self.batch_size

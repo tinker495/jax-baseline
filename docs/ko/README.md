@@ -150,7 +150,7 @@ mjlab의 행동은 연속값이므로 Q-Net 계열에서는 쓸 수 없습니다
 
 ### 구현된 알고리즘
 
-모든 알고리즘에 Flax 모델 빌더가 있습니다. Haiku 빌더는 BBF, CrossQ, XQC, FlashSAC을 제외한 알고리즘에 있습니다.
+모든 알고리즘에 Flax 모델 빌더가 있습니다. Haiku 빌더는 BBF, CrossQ, XQC, FlashSAC을 제외한 알고리즘에 있습니다. SPR과 BBF는 이미지 관측이 필요합니다.
 
 #### Q-Net 계열
 
