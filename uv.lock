@@ -1686,7 +1686,7 @@ wandb = [
 requires-dist = [
     { name = "jax" },
     { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda12'" },
-    { name = "jax", extras = ["cuda13"], marker = "extra == 'cuda13'" },
+    { name = "jax", extras = ["cuda13"], marker = "extra == 'cuda13'", specifier = ">=0.7.0" },
     { name = "numpy" },
     { name = "optax", specifier = ">=0.2.5" },
 ]

@@ -303,13 +303,15 @@ class IMPALA_Family:
         actor.publish(self._acting_params())
         completed_iterations = 0
         lossque: deque[jax.Array] = deque(maxlen=10)
+        # Dispatch returns before the update runs. When the actor chooses actions on the learner's
+        # accelerator, it would wait behind every update queued there. Actors that run on the CPU,
+        # for vector observations or in CPU-only runs, do not need the learner to wait.
+        wait_for_update = self._acting_device is None and jax.default_backend() != "cpu"
         with actor.running():
             for steps in pbar:
                 actor.raise_if_failed()
                 batch = rollouts.sample(actor.raise_if_failed)
-                # Dispatch returns before the update runs. When the actor chooses actions on the
-                # same accelerator, it would wait behind every update queued there.
-                if self._acting_device is None and lossque:
+                if wait_for_update and lossque:
                     jax.block_until_ready(lossque[-1])
                 losses = self.train_step(batch)
                 completed_iterations = steps + 1
