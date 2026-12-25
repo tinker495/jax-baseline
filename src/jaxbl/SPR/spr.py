@@ -91,7 +91,6 @@ class SPR(Q_Network_Family):
         self,
         env_builder: Callable,
         model_builder_maker,
-        off_policy_fix=False,
         spr_weight=5.0,
         scaled_by_reset=False,
         categorial_bar_n=51,
@@ -103,7 +102,6 @@ class SPR(Q_Network_Family):
 
         self.shift_size = 4
         self.prediction_depth = 5
-        self.off_policy_fix = off_policy_fix
         self.scaled_by_reset = scaled_by_reset
         self.intensity_scale = 0.05
         self.spr_weight = float(spr_weight)
@@ -233,11 +231,6 @@ class SPR(Q_Network_Family):
         """Static bound on the n-step length of a chunk that starts at ``first_update``."""
         return self.n_step
 
-    @property
-    def _cuts_off_policy(self):
-        """Whether returns stop at the first off-policy action; one step has none to cut."""
-        return self.off_policy_fix and self.n_step > 1
-
     def _compile_common_functions(self):
         super()._compile_common_functions()
         # One call scans a whole chunk; its reset positions and return horizon are part of
@@ -345,26 +338,6 @@ class SPR(Q_Network_Family):
         )
         return last_idxs, parsed_filled
 
-    def _cut_off_policy(self, last_idxs, target_params, target_features, actions, key):
-        """Stop each return before its first stored action that is not greedy.
-
-        The return then bootstraps from that step's observation, as Watkins's Q(lambda)
-        does. Step 0 is the action being evaluated, so it never cuts the return.
-        ``target_features[:, t]`` encodes the observation of step ``t + 1``.
-        """
-        greedy_actions = jax.vmap(
-            lambda features: self._greedy_actions(self.model(target_params, key, features))[:, 0],
-            in_axes=1,
-            out_axes=1,
-        )(
-            target_features[:, : self.n_step - 1]
-        )  # B x n_step - 1
-        is_greedy = greedy_actions == actions[:, 1 : self.n_step, 0]
-        # The number of leading greedy steps is also the index of the last step to sum.
-        greedy_steps = jnp.sum(jnp.cumprod(is_greedy, axis=1), axis=1, keepdims=True)
-        last_idxs = jnp.minimum(last_idxs, greedy_steps)
-        return last_idxs, jnp.arange(self.n_step) <= last_idxs
-
     def _train_step(
         self,
         params,
@@ -405,31 +378,24 @@ class SPR(Q_Network_Family):
         )
         n_step, gamma = self._return_schedule(steps)
         gamma_steps = jnp.power(gamma, jnp.arange(self.n_step, dtype=jnp.float32))
-        # The target network encodes steps 1..encoded_steps once and every consumer shares
-        # them: self-prediction, the off-policy cut, and a bootstrap that falls inside.
-        encoded_steps = self.prediction_depth
-        if self._cuts_off_policy:
-            encoded_steps = max(encoded_steps, self.n_step)
 
         def f(updates, input, reset):
             params, target_params, opt_state, key = updates
             obses, actions, rewards, not_terminateds, filled, weights = input
             key, subkey = jax.random.split(key)
             parsed_obses = jax.tree.map(lambda value: value[:, 0], obses)
+            # The target network encodes steps 1..prediction_depth once; self-prediction and
+            # a bootstrap that falls inside share them.
             target_features = jax.vmap(self.preproc, in_axes=(None, None, 1), out_axes=1)(
                 target_params,
                 key,
-                jax.tree.map(lambda value: value[:, 1 : encoded_steps + 1], obses),
-            )  # B x encoded_steps x feature
+                jax.tree.map(lambda value: value[:, 1 : self.prediction_depth + 1], obses),
+            )  # B x prediction_depth x feature
             last_idxs, parsed_filled = self.get_last_idx(filled, n_step)
-            if self._cuts_off_policy:
-                last_idxs, parsed_filled = self._cut_off_policy(
-                    last_idxs, target_params, target_features, actions, key
-                )
             parsed_nxtobses = jax.tree.map(lambda value: _take_step(value, last_idxs + 1), obses)
             nxt_target_features = (
                 _take_step(target_features, last_idxs)
-                if horizon <= encoded_steps
+                if horizon <= self.prediction_depth
                 else self.preproc(target_params, key, parsed_nxtobses)
             )
             parsed_actions = jnp.reshape(actions[:, 0], (-1, 1, 1))
@@ -457,7 +423,7 @@ class SPR(Q_Network_Family):
             )(
                 params,
                 target_params,
-                target_features[:, : self.prediction_depth],
+                target_features,
                 actions[:, : self.prediction_depth],
                 filled[:, : self.prediction_depth],
                 parsed_obses,
@@ -642,7 +608,4 @@ class SPR(Q_Network_Family):
             run_name = "SR-" + run_name
         if self.munchausen:
             run_name = "M-" + run_name
-        if self.off_policy_fix:
-            n_step_str = "OF_"
-            run_name = n_step_str + run_name
         return run_name
