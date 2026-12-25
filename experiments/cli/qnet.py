@@ -51,11 +51,6 @@ def add_args(parser):
         default=1,
         help="n step setting when n > 1 is n step td method",
     )
-    parser.add_argument(
-        "--off_policy_fix",
-        action="store_true",
-        help="cut n-step returns at the first off-policy action (SPR only)",
-    )
     parser.add_argument("--munchausen", action="store_true")
     parser.add_argument("--steps", type=float, default=1e6, help="step size")
     parser.add_argument(
@@ -160,8 +155,8 @@ def _common(a):
 def _bbf_optimizer_factory(a):
     """BBF's optimizer, with its own weight decay.
 
-    HL-Gauss BBF has always run AdamW with eps=1e-8 and ignored ``--optimizer``. Aligning
-    it with plain BBF changes training, so it needs learning curves first.
+    HL-Gauss BBF has always run AdamW with eps=1e-8, so the parser rejects ``--optimizer``
+    for it. Aligning it with plain BBF changes training, so it needs learning curves first.
     """
     if a.hl_gauss:
         return make_optimizer_factory("adamw", eps=1e-8, weight_decay=0.1)
@@ -206,7 +201,7 @@ ALGOS = {
         },
     ),
     # SPR forces a self-prediction loop: its old construction block carries a
-    # reduced kwarg set (off_policy_fix/scaled_by_reset + categorial bounds, no
+    # reduced kwarg set (scaled_by_reset + categorial bounds, no
     # target_update/per/double/dueling/exploration/n_step/train_freq), so it does
     # NOT reuse _common().
     "SPR": AlgoSpec(
@@ -221,7 +216,6 @@ ALGOS = {
             "batch_size": a.batch,
             "buffer_size": int(a.buffer_size),
             "memory_backend": a.memory_backend,
-            "off_policy_fix": a.off_policy_fix,
             "scaled_by_reset": a.scaled_by_reset,
             "munchausen": a.munchausen,
             "gradient_steps": a.gradient_steps,
@@ -239,7 +233,7 @@ ALGOS = {
         },
     ),
     # BBF likewise carries its own reduced set (exploration + categorial bounds, no
-    # target_update/per/double/dueling/n_step/off_policy_fix/scaled_by_reset).
+    # target_update/per/double/dueling/n_step/scaled_by_reset).
     "BBF": AlgoSpec(
         BBF,
         "bbf",
@@ -279,6 +273,7 @@ QNET_RUNNER = FamilyRunner(
     build_env=build_env,
     algos=ALGOS,
     maker_pkg="model_builder.{lib}.qnet",
+    rejects_unused_options=True,
 )
 
 

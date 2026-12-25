@@ -12,7 +12,6 @@ class BBF(SPR):
         self,
         env_builder: callable,
         model_builder_maker,
-        off_policy_fix=False,
         spr_weight=5.0,
         categorial_bar_n=51,
         categorial_max=250,
@@ -20,12 +19,6 @@ class BBF(SPR):
         hl_gauss: bool = False,
         **kwargs,
     ):
-        if off_policy_fix:
-            raise ValueError(
-                "BBF does not support off_policy_fix: it anneals its return length "
-                "instead of cutting returns at the first off-policy action"
-            )
-
         # Set BBF-specific defaults. spr_weight/categorial_* (and
         # shift_size/prediction_depth/intensity_scale) are owned by SPR.__init__;
         # setting them on self here would be clobbered when super() reapplies SPR's

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from argparse import ArgumentParser, Namespace
+from collections.abc import Callable
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,37 @@ def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentP
         "bfloat16 trades accuracy for speed like mixed precision",
     )
     return parser
+
+
+def _options_read(build: Callable[[Namespace], dict], args: Namespace) -> set[str]:
+    """Names of the options that ``build`` reads for these argument values."""
+    reads: set[str] = set()
+
+    class RecordingNamespace(Namespace):
+        def __getattribute__(self, name):
+            reads.add(name)
+            return super().__getattribute__(name)
+
+    build(RecordingNamespace(**vars(args)))
+    return reads
+
+
+def _unused_options(
+    runner: FamilyRunner, parser: ArgumentParser, argv: list[str] | None, args: Namespace
+) -> list[str]:
+    """Options given in ``argv`` that other algorithms read and the selected one does not.
+
+    The ``build`` functions are the only record of what each algorithm uses. An option that
+    none of them reads belongs to the runner and applies to every algorithm.
+    """
+    unset = object()
+    # Placeholders keep argparse from filling in defaults, so only given options replace them.
+    given = vars(parser.parse_args(argv, Namespace(**dict.fromkeys(vars(args), unset))))
+    algorithm_options = set().union(
+        *(_options_read(spec.build, args) for spec in runner.algos.values())
+    )
+    unused = algorithm_options - _options_read(runner.algos[args.algo].build, args)
+    return [f"--{name}" for name, value in given.items() if value is not unset and name in unused]
 
 
 def parse_runner_args(
@@ -97,11 +129,6 @@ def parse_runner_args(
             parser.error("--desired_kl is only supported for PPO")
         if args.lr_annealing:
             parser.error("--desired_kl cannot be combined with --lr_annealing")
-    if "hl_gauss" in values and args.hl_gauss and args.algo not in ("C51", "SPR", "BBF"):
-        parser.error("--hl_gauss is only supported for C51, SPR and BBF")
-    if "off_policy_fix" in values and args.off_policy_fix and args.algo != "SPR":
-        reason = "; BBF anneals its return length instead" if args.algo == "BBF" else ""
-        parser.error(f"--off_policy_fix is only supported for SPR{reason}")
     for name in {
         "gamma",
         "lamda",
@@ -148,6 +175,12 @@ def parse_runner_args(
                     raise ValueError("TD7 models require at least one hidden layer")
     except (OSError, TypeError, ValueError) as exc:
         parser.error(str(exc))
+    if runner.rejects_unused_options:
+        unused = _unused_options(runner, parser, argv, args)
+        if unused:
+            parser.error(
+                f"with the given arguments, --algo {args.algo} does not use {', '.join(unused)}"
+            )
     args.steps = int(args.steps)
     if "buffer_size" in values:
         args.buffer_size = int(args.buffer_size)

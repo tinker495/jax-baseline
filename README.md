@@ -148,7 +148,7 @@ mjlab actions are continuous, so the Q-Net family cannot use it.
 
 ### Implemented Algorithms
 
-Every algorithm has a Flax model builder. Haiku builders exist for all of them except BBF, CrossQ, XQC, and FlashSAC.
+Every algorithm has a Flax model builder. Haiku builders exist for all of them except BBF, CrossQ, XQC, and FlashSAC. SPR and BBF require image observations.
 
 #### Q-Net bases
 
