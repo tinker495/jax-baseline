@@ -3,10 +3,8 @@
 from jaxbl.A2C.a2c import A2C
 from jaxbl.A2C.impala import IMPALA
 from jaxbl.BBF.bbf import BBF
-from jaxbl.BBF.hl_gauss_bbf import HL_GAUSS_BBF
 from jaxbl.C51.apex_c51 import APE_X_C51
 from jaxbl.C51.c51 import C51
-from jaxbl.C51.hl_gauss_c51 import HL_GAUSS_C51
 from jaxbl.core.checkpoint_store import CheckpointStore, NoOpCheckpointStore
 from jaxbl.core.env_protocols import (
     ActorEnvAdapter,
@@ -56,7 +54,6 @@ from jaxbl.QRDQN.qrdqn import QRDQN
 from jaxbl.SAC.sac import SAC
 from jaxbl.SPO.impala_spo import IMPALA_SPO
 from jaxbl.SPO.spo import SPO
-from jaxbl.SPR.hl_gauss_spr import HL_GAUSS_SPR
 from jaxbl.SPR.spr import SPR
 from jaxbl.TD3.apex_td3 import APE_X_TD3
 from jaxbl.TD3.td3 import TD3
@@ -84,9 +81,6 @@ __all__ = [
     # Off-policy discrete (Q-Net)
     "DQN",
     "FQF",
-    "HL_GAUSS_BBF",
-    "HL_GAUSS_C51",
-    "HL_GAUSS_SPR",
     "IMPALA",
     "IMPALA_PPO",
     "IMPALA_SPO",

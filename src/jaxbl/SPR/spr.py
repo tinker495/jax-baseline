@@ -1,4 +1,5 @@
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -16,10 +17,9 @@ from jaxbl.core.replay_protocol import (
 from jaxbl.DQN.base_class import Q_Network_Family
 from jaxbl.DQN.training import QNetTrainResult
 from jaxbl.math.distributional import (
-    CategoricalBackend,
-    DistributionalBackend,
     MunchausenSpec,
     distributional_td_target,
+    make_distributional_backend,
 )
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import (
@@ -84,6 +84,8 @@ class SPR(Q_Network_Family):
     supports_bulk_training = True
     flat_bulk_batches = True
     _uses_rng = True
+    # Share of fresh weights a reset mixes in outside the Q-head, which it fully redraws.
+    _reset_share = 0.2
 
     def __init__(
         self,
@@ -95,6 +97,7 @@ class SPR(Q_Network_Family):
         categorial_bar_n=51,
         categorial_max=250,
         categorial_min=-250,
+        hl_gauss: bool = False,
         **kwargs,
     ):
 
@@ -107,6 +110,9 @@ class SPR(Q_Network_Family):
         self.categorial_bar_n = categorial_bar_n
         self.categorial_max = float(categorial_max)
         self.categorial_min = float(categorial_min)
+        self.hl_gauss = hl_gauss
+        if hl_gauss:
+            self._run_name = "HL_GAUSS_" + self._run_name
 
         # Set SPR-specific defaults
         spr_kwargs: dict[str, Any] = {
@@ -116,7 +122,9 @@ class SPR(Q_Network_Family):
             "train_freq": 1,
             "double_q": True,
             "dueling_model": True,
-            "n_step": 3,  # n_step 3 is better than 10 in breakout
+            # n_step 3 is better than 10 in breakout. HL-Gauss has not been re-tuned and keeps
+            # 10; align it only with experimental confirmation.
+            "n_step": 10 if hl_gauss else 3,
             "prioritized_replay": True,
             "param_noise": True,
             "target_network_update_freq": 0,
@@ -124,21 +132,6 @@ class SPR(Q_Network_Family):
         }
 
         super().__init__(env_builder, model_builder_maker, **spr_kwargs)
-
-    @property
-    def _backend(self) -> DistributionalBackend:
-        """Value representation of the Q-head's per-action distributions."""
-        return CategoricalBackend(
-            support_min=self.categorial_min,
-            support_max=self.categorial_max,
-            delta=self.delta_bar,
-            n_bins=self.categorial_bar_n,
-        )
-
-    def _value_support(self) -> jax.Array:
-        return jnp.linspace(
-            self.categorial_min, self.categorial_max, self.categorial_bar_n, dtype=jnp.float32
-        )
 
     def get_memory_setup(self):
         replay_factory = require_replay_factory(self.replay_factory, "ReplayBufferFactory")
@@ -181,19 +174,35 @@ class SPR(Q_Network_Family):
             self.prediction,
             self.params,
         ) = model_builder(next(self.key_seq), print_model=True)
-        self.target_params = tree_random_normal_like(next(self.key_seq), self.params)
-        if self.scaled_by_reset:
-            self.reset_taus = reset_tau_tree(self.params, "qnet", 0.2)
+        self.target_params = self._initial_target_params()
+        if self._resets:
+            self.reset_taus = reset_tau_tree(self.params, "qnet", self._reset_share)
             self.soft_reset_freq = 40000
         self.opt_state = self.optimizer.init(self.params)
-        self.delta_bar = (self.categorial_max - self.categorial_min) / (self.categorial_bar_n - 1)
+        self._backend = make_distributional_backend(
+            hl_gauss=self.hl_gauss,
+            support_min=self.categorial_min,
+            support_max=self.categorial_max,
+            n_bins=self.categorial_bar_n,
+        )
 
         # Use common JIT compilation
         self._compile_common_functions()
 
+    def _initial_target_params(self):
+        """Random target weights; HL-Gauss SPR has always copied the online ones instead."""
+        if self.hl_gauss:
+            return deepcopy(self.params)
+        return tree_random_normal_like(next(self.key_seq), self.params)
+
+    @property
+    def _resets(self):
+        """Whether updates periodically shrink-and-perturb the parameters."""
+        return self.scaled_by_reset
+
     def get_behavior_params(self):
-        """SPR uses target_params if scaled_by_reset, otherwise params for behavior."""
-        return self.target_params if self.scaled_by_reset else self.params
+        """Learners that reset act with the smoother target_params, the others with params."""
+        return self.target_params if self._resets else self.params
 
     def get_q(self, params, obses, key=None) -> jnp.ndarray:
         return self.model(params, key, self.preproc(params, key, obses))
@@ -206,8 +215,8 @@ class SPR(Q_Network_Family):
 
     @property
     def _reset_period(self):
-        """Shrink-and-perturb period; plain SPR resets only with ``scaled_by_reset``."""
-        return self.soft_reset_freq if self.scaled_by_reset else None
+        """Shrink-and-perturb period, or ``None`` without resets."""
+        return self.soft_reset_freq if self._resets else None
 
     def _scheduled_resets(self, first_update, updates):
         """Indexes, within updates numbered ``first_update...``, that shrink-and-perturb."""
@@ -541,9 +550,9 @@ class SPR(Q_Network_Family):
         total_loss = mean_centropy + self.spr_weight * rprloss
         if not diagnostics:
             return total_loss, (centropy, mean_centropy, rprloss, {})
-        value_support = self._value_support()
-        q_values = jnp.sum(distribution * value_support, axis=1)
-        target_values = jnp.sum(target_distribution * value_support, axis=1)
+        atoms = self._backend.atoms
+        q_values = jnp.sum(distribution * atoms, axis=1)
+        target_values = jnp.sum(target_distribution * atoms, axis=1)
         return total_loss, (
             centropy,
             mean_centropy,
@@ -552,7 +561,7 @@ class SPR(Q_Network_Family):
                 **array_metrics(q_values, "loss/q"),
                 **array_metrics(target_values, "loss/target"),
                 **td_metrics(q_values, target_values),
-                **categorical_metrics(distribution, target_distribution, value_support),
+                **categorical_metrics(distribution, target_distribution, atoms),
                 "loss/unweighted_loss": jnp.mean(centropy),
                 "loss/total_loss": total_loss,
                 "loss/weighted_rprloss": self.spr_weight * rprloss,

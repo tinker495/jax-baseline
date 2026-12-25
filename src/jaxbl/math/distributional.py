@@ -1,17 +1,18 @@
 """Pure distributional TD-target operator and backends.
 
 This module owns the *scalar scaffolding* shared by every distributional Q-Net
-``_target`` (C51, apex_c51, HL-Gauss C51/SPR/BBF): double-Q action selection,
-Munchausen reward shaping, and the action-mixture weights. The
-representation-specific projection step is delegated to a **Distributional
-backend** (``CategoricalBackend`` or ``HLGaussBackend``).
+``_target`` (C51, apex_c51, SPR, BBF): double-Q action selection, Munchausen
+reward shaping, and the action-mixture weights. The representation-specific
+projection step is delegated to a **Distributional backend**
+(``CategoricalBackend`` or ``HLGaussBackend``), which
+``make_distributional_backend`` selects from an agent's ``hl_gauss`` option.
 
 Everything here is pure (no network calls, no ``self``, no PRNG) so it is
 unit-testable with synthetic arrays. Callers compute next-state / current-state
 distributions with their own ``get_q`` and pass them in.
 
 See ``CONTEXT.md`` for the locked domain vocabulary and canonical-semantics
-decisions (the canonical Munchausen form is ``c51.py`` / ``hl_gauss_c51.py``).
+decisions (the canonical Munchausen form is ``c51.py``).
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ class HLGaussTransform:
     Maps a scalar onto a fixed support by integrating a Gaussian over each bin
     (``to_probs``), and recovers a scalar as the support-weighted mean of a
     distribution (``to_scalar``). This is the histogram-loss / Gaussian-smoothing
-    representation shared by the HL-Gauss variants of C51, BBF and SPR.
+    representation behind the ``hl_gauss`` option of C51, SPR and BBF.
 
     Stores only scalar geometry so ``support`` and ``centers`` are constructed
     inside traced functions and constant-folded by XLA with zero host-device copies.
@@ -43,15 +44,6 @@ class HLGaussTransform:
     support_max: float
     n_bins: int
     sigma_ratio: float = 0.75
-
-    @classmethod
-    def build(cls, categorial_min, categorial_max, categorial_bar_n, sigma_ratio=0.75):
-        return cls(
-            support_min=float(categorial_min),
-            support_max=float(categorial_max),
-            n_bins=int(categorial_bar_n),
-            sigma_ratio=float(sigma_ratio),
-        )
 
     @property
     def support(self) -> jax.Array:
@@ -138,6 +130,11 @@ def categorical_projection(
 class DistributionalBackend(Protocol):
     """Seam between the shared target operator and a value representation."""
 
+    @property
+    def atoms(self) -> jax.Array:
+        """``[bins]`` value each bin represents."""
+        ...
+
     def action_values(self, dist: jax.Array) -> jax.Array:
         """Map ``[B, A, bins]`` distributions to ``[B, A]`` scalar action values."""
         ...
@@ -179,12 +176,12 @@ class CategoricalBackend:
     n_bins: int
 
     @property
-    def support(self) -> jax.Array:
+    def atoms(self) -> jax.Array:
         return jnp.linspace(self.support_min, self.support_max, self.n_bins, dtype=jnp.float32)
 
     def action_values(self, dist: jax.Array) -> jax.Array:
-        # dist: [B, A, bins], support: [bins] -> [B, A]
-        return jnp.sum(dist * self.support, axis=2)
+        # dist: [B, A, bins], atoms: [bins] -> [B, A]
+        return jnp.sum(dist * self.atoms, axis=2)
 
     def project(
         self,
@@ -195,7 +192,7 @@ class CategoricalBackend:
         not_terminated: jax.Array,
         gamma: jax.Array,
     ) -> tuple[jax.Array, dict[str, jax.Array]]:
-        support = self.support
+        support = self.atoms
         if entropy_shift is None:
             entropy_shift = jnp.zeros(weights.shape, dtype=support.dtype)
         # per-action shifted support: [B, A, bins]
@@ -229,6 +226,10 @@ class HLGaussBackend:
 
     hl_gauss: HLGaussTransform
 
+    @property
+    def atoms(self) -> jax.Array:
+        return self.hl_gauss.centers
+
     def action_values(self, dist: jax.Array) -> jax.Array:
         # dist: [B, A, bins] -> [B, A]
         return self.hl_gauss.to_scalar(dist)
@@ -252,6 +253,20 @@ class HLGaussBackend:
         return self.hl_gauss.to_probs(target_q), support_metrics(
             jnp.ones_like(target_q), target_q, self.hl_gauss.support[0], self.hl_gauss.support[-1]
         )
+
+
+def make_distributional_backend(
+    *, hl_gauss: bool, support_min: float, support_max: float, n_bins: int
+) -> DistributionalBackend:
+    """Select the value representation of a distributional Q-head."""
+    if hl_gauss:
+        return HLGaussBackend(HLGaussTransform(support_min, support_max, n_bins))
+    return CategoricalBackend(
+        support_min=support_min,
+        support_max=support_max,
+        delta=(support_max - support_min) / (n_bins - 1),
+        n_bins=n_bins,
+    )
 
 
 @dataclass(frozen=True)
