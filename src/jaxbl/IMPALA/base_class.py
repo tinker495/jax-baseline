@@ -306,7 +306,12 @@ class IMPALA_Family:
         with actor.running():
             for steps in pbar:
                 actor.raise_if_failed()
-                losses = self.train_step(rollouts.sample(actor.raise_if_failed))
+                batch = rollouts.sample(actor.raise_if_failed)
+                # Dispatch returns before the update runs. When the actor chooses actions on the
+                # same accelerator, it would wait behind every update queued there.
+                if self._acting_device is None and lossque:
+                    jax.block_until_ready(lossque[-1])
+                losses = self.train_step(batch)
                 completed_iterations = steps + 1
                 progress.update_steps += self._optimizer_updates_per_train_step()
                 lossque.append(losses["loss/critic_loss"])
