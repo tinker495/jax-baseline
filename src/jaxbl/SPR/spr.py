@@ -17,6 +17,7 @@ from jaxbl.DQN.base_class import Q_Network_Family
 from jaxbl.DQN.training import QNetTrainResult
 from jaxbl.math.distributional import (
     CategoricalBackend,
+    DistributionalBackend,
     MunchausenSpec,
     distributional_td_target,
 )
@@ -51,6 +52,11 @@ def _random_crop(key: jax.Array, image: jax.Array, crop_sizes: Sequence[int]) ->
         for k, img_size, crop_size in zip(random_keys, image_shape, crop_sizes)
     ]
     return jax.lax.dynamic_slice(image, slice_starts, crop_sizes)
+
+
+def _take_step(sequence, index):
+    """``sequence[b, index[b]]`` for a B x K x H x W x C sequence and B x 1 indexes."""
+    return jnp.take_along_axis(sequence, jnp.reshape(index, (-1, 1, 1, 1, 1)), axis=1)[:, 0]
 
 
 def scan_with_resets(body, carry, xs, resets):
@@ -119,19 +125,20 @@ class SPR(Q_Network_Family):
 
         super().__init__(env_builder, model_builder_maker, **spr_kwargs)
 
-    def _gamma_steps(self) -> jax.Array:
-        return jnp.power(self.gamma, jnp.arange(self.n_step, dtype=jnp.float32))
+    @property
+    def _backend(self) -> DistributionalBackend:
+        """Value representation of the Q-head's per-action distributions."""
+        return CategoricalBackend(
+            support_min=self.categorial_min,
+            support_max=self.categorial_max,
+            delta=self.delta_bar,
+            n_bins=self.categorial_bar_n,
+        )
 
     def _value_support(self) -> jax.Array:
         return jnp.linspace(
             self.categorial_min, self.categorial_max, self.categorial_bar_n, dtype=jnp.float32
         )
-
-    def _categorial_bar(self) -> jax.Array:
-        return jnp.expand_dims(self._value_support(), axis=0)  # [1, 51]
-
-    def _categorial_bar_3d(self) -> jax.Array:
-        return jnp.expand_dims(self._value_support(), axis=(0, 1))  # [1, 1, 51]
 
     def get_memory_setup(self):
         replay_factory = require_replay_factory(self.replay_factory, "ReplayBufferFactory")
@@ -192,17 +199,10 @@ class SPR(Q_Network_Family):
         return self.model(params, key, self.preproc(params, key, obses))
 
     def _get_actions(self, params, obses, key=None) -> jnp.ndarray:
-        return jnp.expand_dims(
-            jnp.argmax(
-                jnp.sum(
-                    self.get_q(params, convert_normalized_obs(obses), key)
-                    * self._categorial_bar_3d(),
-                    axis=2,
-                ),
-                axis=1,
-            ),
-            axis=1,
-        )
+        return self._greedy_actions(self.get_q(params, convert_normalized_obs(obses), key))
+
+    def _greedy_actions(self, dists) -> jnp.ndarray:
+        return jnp.argmax(self._backend.action_values(dists), axis=1, keepdims=True)
 
     @property
     def _reset_period(self):
@@ -216,10 +216,26 @@ class SPR(Q_Network_Family):
             index for index in range(updates) if period and (first_update + index) % period == 0
         )
 
+    def _return_schedule(self, steps):
+        """n-step length and discount of the returns at update ``steps``."""
+        return self.n_step, self.gamma
+
+    def _return_horizon(self, first_update):
+        """Static bound on the n-step length of a chunk that starts at ``first_update``."""
+        return self.n_step
+
+    @property
+    def _cuts_off_policy(self):
+        """Whether returns stop at the first off-policy action; one step has none to cut."""
+        return self.off_policy_fix and self.n_step > 1
+
     def _compile_common_functions(self):
         super()._compile_common_functions()
-        # One call scans a whole chunk; its reset positions are part of the executable.
-        self._compiled_update = jax.jit(self._update, static_argnames=("diagnostics", "resets"))
+        # One call scans a whole chunk; its reset positions and return horizon are part of
+        # the executable.
+        self._compiled_update = jax.jit(
+            self._update, static_argnames=("diagnostics", "resets", "horizon")
+        )
         self._compiled_action_churn = jax.jit(self._action_churn)
 
     def _updates_in(self, data):
@@ -237,6 +253,7 @@ class SPR(Q_Network_Family):
                 data,
                 diagnostics=context.diagnostics,
                 resets=self._scheduled_resets(context.train_steps_count, self._updates_in(data)),
+                horizon=self._return_horizon(context.train_steps_count),
             )
         )
         if context.collect_diagnostics:
@@ -311,26 +328,27 @@ class SPR(Q_Network_Family):
         batch_size = obs.shape[0]
         return jax.vmap(augment)(obs, jax.random.split(key, batch_size))
 
-    def get_last_idx(self, params, obses, actions, filled, key):
-        """Index of the last step in each n-step return, and the mask of steps it sums.
-
-        With ``off_policy_fix`` the return stops before the first stored action that is not
-        greedy under ``params`` and bootstraps from that step's observation, as Watkins's
-        Q(lambda) does. Step 0 is the action being evaluated, so it never cuts the return.
-        """
-        if self.n_step == 1:
-            batch_size = next(iter(obses.values())).shape[0]
-            return jnp.zeros((batch_size, 1), jnp.int32), jnp.ones((batch_size, 1), jnp.bool_)
-        parsed_filled = jnp.reshape(filled[:, : self.n_step], (-1, self.n_step))
+    def get_last_idx(self, filled, n_step):
+        """Index of the last step in each ``n_step`` return, and the mask of steps it sums."""
+        parsed_filled = jnp.where(jnp.arange(self.n_step) < n_step, filled[:, : self.n_step], 0)
         last_idxs = jnp.argmax(
             parsed_filled * jnp.arange(1, self.n_step + 1), axis=1, keepdims=True
         )
-        if not self.off_policy_fix:
-            return last_idxs, parsed_filled
+        return last_idxs, parsed_filled
+
+    def _cut_off_policy(self, last_idxs, target_params, target_features, actions, key):
+        """Stop each return before its first stored action that is not greedy.
+
+        The return then bootstraps from that step's observation, as Watkins's Q(lambda)
+        does. Step 0 is the action being evaluated, so it never cuts the return.
+        ``target_features[:, t]`` encodes the observation of step ``t + 1``.
+        """
         greedy_actions = jax.vmap(
-            lambda obs: self._get_actions(params, obs, key)[:, 0], in_axes=1, out_axes=1
+            lambda features: self._greedy_actions(self.model(target_params, key, features))[:, 0],
+            in_axes=1,
+            out_axes=1,
         )(
-            jax.tree.map(lambda value: value[:, 1 : self.n_step], obses)
+            target_features[:, : self.n_step - 1]
         )  # B x n_step - 1
         is_greedy = greedy_actions == actions[:, 1 : self.n_step, 0]
         # The number of leading greedy steps is also the index of the last step to sum.
@@ -353,6 +371,7 @@ class SPR(Q_Network_Family):
         weights=1,
         *,
         resets,
+        horizon,
         diagnostics,
     ):
         obses = convert_normalized_obs(obses)
@@ -375,33 +394,42 @@ class SPR(Q_Network_Family):
         batched_weights = (
             weights[batch_idxes] if self.prioritized_replay else jnp.ones(batch_idxes.shape)
         )
+        n_step, gamma = self._return_schedule(steps)
+        gamma_steps = jnp.power(gamma, jnp.arange(self.n_step, dtype=jnp.float32))
+        # The target network encodes steps 1..encoded_steps once and every consumer shares
+        # them: self-prediction, the off-policy cut, and a bootstrap that falls inside.
+        encoded_steps = self.prediction_depth
+        if self._cuts_off_policy:
+            encoded_steps = max(encoded_steps, self.n_step)
 
         def f(updates, input, reset):
             params, target_params, opt_state, key = updates
             obses, actions, rewards, not_terminateds, filled, weights = input
             key, subkey = jax.random.split(key)
-            parsed_obses = jax.tree.map(
-                lambda value: jnp.reshape(value[:, 0], (-1, *value.shape[2:])), obses
-            )
-            last_idxs, parsed_filled = self.get_last_idx(target_params, obses, actions, filled, key)
-            parsed_nxtobses = jax.tree.map(
-                lambda value: jnp.reshape(
-                    jnp.take_along_axis(
-                        value,
-                        jnp.reshape(last_idxs + 1, (-1, 1, 1, 1, 1)),
-                        axis=1,
-                    ),
-                    (-1, *value.shape[2:]),
-                ),
-                obses,
+            parsed_obses = jax.tree.map(lambda value: value[:, 0], obses)
+            target_features = jax.vmap(self.preproc, in_axes=(None, None, 1), out_axes=1)(
+                target_params,
+                key,
+                jax.tree.map(lambda value: value[:, 1 : encoded_steps + 1], obses),
+            )  # B x encoded_steps x feature
+            last_idxs, parsed_filled = self.get_last_idx(filled, n_step)
+            if self._cuts_off_policy:
+                last_idxs, parsed_filled = self._cut_off_policy(
+                    last_idxs, target_params, target_features, actions, key
+                )
+            parsed_nxtobses = jax.tree.map(lambda value: _take_step(value, last_idxs + 1), obses)
+            nxt_target_features = (
+                _take_step(target_features, last_idxs)
+                if horizon <= encoded_steps
+                else self.preproc(target_params, key, parsed_nxtobses)
             )
             parsed_actions = jnp.reshape(actions[:, 0], (-1, 1, 1))
-            rewards = jnp.reshape(rewards[:, : self.n_step], (-1, self.n_step))
-            gamma_steps = self._gamma_steps()
-            parsed_rewards = jnp.sum(rewards * gamma_steps * parsed_filled, axis=1, keepdims=True)
+            parsed_rewards = jnp.sum(
+                rewards[:, : self.n_step] * gamma_steps * parsed_filled, axis=1, keepdims=True
+            )
             parsed_not_terminateds = jnp.take_along_axis(not_terminateds, last_idxs, axis=1)
             parsed_gamma = (
-                jnp.take_along_axis(jnp.expand_dims(gamma_steps, 0), last_idxs, axis=1) * self.gamma
+                jnp.take_along_axis(jnp.expand_dims(gamma_steps, 0), last_idxs, axis=1) * gamma
             )
             target_distribution, target_metrics = self._target(
                 params,
@@ -410,23 +438,19 @@ class SPR(Q_Network_Family):
                 parsed_actions,
                 parsed_rewards,
                 parsed_nxtobses,
+                nxt_target_features,
                 parsed_not_terminateds,
                 parsed_gamma,
                 key,
             )
-            transition_obses = jax.tree.map(
-                lambda value: value[:, : (self.prediction_depth + 1)], obses
-            )
-            transition_actions = actions[:, : self.prediction_depth]
-            transition_filled = filled[:, : self.prediction_depth]
             (_, (centropy, qloss, rprloss, metrics)), grad = jax.value_and_grad(
                 self._loss, has_aux=True
             )(
                 params,
                 target_params,
-                transition_obses,
-                transition_actions,
-                transition_filled,
+                target_features[:, : self.prediction_depth],
+                actions[:, : self.prediction_depth],
+                filled[:, : self.prediction_depth],
                 parsed_obses,
                 parsed_actions,
                 target_distribution,
@@ -449,10 +473,7 @@ class SPR(Q_Network_Family):
                 params, opt_state = scaled_by_reset_with_filter(
                     params, opt_state, self.optimizer, key, True, self.reset_taus
                 )
-            target_q = jnp.sum(
-                target_distribution * self._categorial_bar(),
-                axis=1,
-            )
+            target_q = self._backend.action_values(target_distribution[:, None])
             return (params, target_params, opt_state, subkey), (
                 centropy,
                 qloss,
@@ -497,7 +518,7 @@ class SPR(Q_Network_Family):
         self,
         params,
         target_params,
-        obses,
+        target_features,
         actions,
         filled,
         parsed_obses,
@@ -507,9 +528,13 @@ class SPR(Q_Network_Family):
         key,
         diagnostics,
     ):
-        rprloss = self._represetation_loss(params, target_params, obses, actions, filled, key)
+        # One online encoder pass serves the Q-head and the latent rollout.
+        features = self.preproc(params, key, parsed_obses)
+        rprloss = self._represetation_loss(
+            params, target_params, features, target_features, actions, filled, key
+        )
         distribution = jnp.take_along_axis(
-            self.get_q(params, parsed_obses, key), parsed_actions, axis=1
+            self.model(params, key, features), parsed_actions, axis=1
         )[:, 0]
         centropy = -jnp.sum(target_distribution * jnp.log(distribution + 1e-6), axis=1)
         mean_centropy = jnp.mean(centropy * weights)
@@ -534,13 +559,9 @@ class SPR(Q_Network_Family):
             },
         )
 
-    def _represetation_loss(self, params, target_params, obses, actions, filled, key):
-        initial_obs = jax.tree.map(lambda value: value[:, 0], obses)
-        target_obs = jax.tree.map(lambda value: value[:, 1:], obses)
-        initial_features = self.preproc(params, key, initial_obs)  # B x D
-        target_features = jax.vmap(self.preproc, in_axes=(None, None, 1), out_axes=1)(
-            target_params, key, target_obs
-        )  # B x K x D
+    def _represetation_loss(
+        self, params, target_params, initial_features, target_features, actions, filled, key
+    ):
         target_projection = jax.vmap(self.projection, in_axes=(None, None, 1), out_axes=1)(
             target_params, key, target_features
         )  # B x K x D
@@ -581,37 +602,27 @@ class SPR(Q_Network_Family):
         actions,
         rewards,
         nxtobses,
+        nxt_target_features,
         not_terminateds,
         gammas,
         key,
     ):
-        next_dists = self.get_q(target_params, nxtobses, key)
-        online_next_dists = self.get_q(params, nxtobses, key) if self.double_q else None
-
-        backend = CategoricalBackend(
-            support_min=self.categorial_min,
-            support_max=self.categorial_max,
-            delta=self.delta_bar,
-            n_bins=self.categorial_bar_n,
-        )
-
+        behavior_dists = None
+        munchausen = None
         if self.munchausen:
             behavior_dists = self.get_q(params if self.double_q else target_params, obses, key)
             munchausen = MunchausenSpec(
                 alpha=self.munchausen_alpha, tau=self.munchausen_entropy_tau
             )
-        else:
-            behavior_dists = None
-            munchausen = None
 
         return distributional_td_target(
-            next_dists=next_dists,
+            next_dists=self.model(target_params, key, nxt_target_features),
             actions=jnp.squeeze(actions, axis=2),
             reward=rewards,
             not_terminated=not_terminateds,
             gamma=gammas,
-            backend=backend,
-            online_next_dists=online_next_dists,
+            backend=self._backend,
+            online_next_dists=self.get_q(params, nxtobses, key) if self.double_q else None,
             behavior_dists=behavior_dists,
             munchausen=munchausen,
             return_diagnostics=True,
