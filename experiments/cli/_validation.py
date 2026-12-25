@@ -97,6 +97,8 @@ def parse_runner_args(
             parser.error("--desired_kl is only supported for PPO")
         if args.lr_annealing:
             parser.error("--desired_kl cannot be combined with --lr_annealing")
+    if "hl_gauss" in values and args.hl_gauss and args.algo not in ("C51", "SPR", "BBF"):
+        parser.error("--hl_gauss is only supported for C51, SPR and BBF")
     for name in {
         "gamma",
         "lamda",

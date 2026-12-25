@@ -24,16 +24,11 @@ from model_builder.model_config import load_model_config
 
 @dataclass(frozen=True)
 class AlgoSpec:
-    cls: (
-        type | Callable[[Namespace], type]
-    )  # agent class, or args -> class (e.g. hl_gauss variants)
+    cls: type  # agent class
     builder: str  # maker filename token, e.g. "ddpg"
     build: Callable[[Namespace], dict]  # args -> constructor kwargs
     # (must NOT include env_builder / model_builder_maker / policy_kwargs;
     #  those are threaded by run_family)
-
-    def resolve_cls(self, args: Namespace) -> type:
-        return self.cls if isinstance(self.cls, type) else self.cls(args)
 
 
 @dataclass(frozen=True)
@@ -106,7 +101,7 @@ def _build_agent(runner: FamilyRunner, argv: list[str] | None):
     spec = runner.algos[args.algo]
     maker = resolve_maker(runner, spec, args)
     env_builder, policy_kwargs = runner.build_env(args)
-    agent = spec.resolve_cls(args)(
+    agent = spec.cls(
         env_builder,
         maker,
         policy_kwargs=policy_kwargs,

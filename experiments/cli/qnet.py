@@ -15,14 +15,11 @@ from experiments.optimizers import (
     make_optimizer_factory,
 )
 from jaxbl.BBF.bbf import BBF
-from jaxbl.BBF.hl_gauss_bbf import HL_GAUSS_BBF
 from jaxbl.C51.c51 import C51
-from jaxbl.C51.hl_gauss_c51 import HL_GAUSS_C51
 from jaxbl.DQN.dqn import DQN
 from jaxbl.FQF.fqf import FQF
 from jaxbl.IQN.iqn import IQN
 from jaxbl.QRDQN.qrdqn import QRDQN
-from jaxbl.SPR.hl_gauss_spr import HL_GAUSS_SPR
 from jaxbl.SPR.spr import SPR
 from replay_memory.replay_factory import make_replay_buffer
 
@@ -91,7 +88,11 @@ def add_args(parser):
         "--exploration_fraction", type=float, default=0.3, help="exploration fraction"
     )
     parser.add_argument("--compress_memory", action="store_true")
-    parser.add_argument("--hl_gauss", action="store_true")
+    parser.add_argument(
+        "--hl_gauss",
+        action="store_true",
+        help="represent values as HL-Gauss histograms (C51, SPR and BBF only)",
+    )
     parser.add_argument("--scaled_by_reset", action="store_true")
     parser.add_argument("--use_checkpointing", action="store_true")
     reward_group = parser.add_mutually_exclusive_group()
@@ -153,11 +154,10 @@ def _common(a):
 
 
 def _bbf_optimizer_factory(a):
-    """Preserve BBF-family optimizer policy after moving selection to experiments.
+    """BBF's optimizer, with its own weight decay.
 
-    Plain BBF historically honored the CLI optimizer name, while HL_GAUSS_BBF
-    selected AdamW with weight_decay=0.1 inside setup_model. Keep that
-    algorithm-specific policy in the experiments adapter rather than the core.
+    HL-Gauss BBF has always run AdamW with eps=1e-8 and ignored ``--optimizer``. Aligning
+    it with plain BBF changes training, so it needs learning curves first.
     """
     if a.hl_gauss:
         return make_optimizer_factory("adamw", eps=1e-8, weight_decay=0.1)
@@ -167,9 +167,14 @@ def _bbf_optimizer_factory(a):
 ALGOS = {
     "DQN": AlgoSpec(DQN, "dqn", _common),
     "C51": AlgoSpec(
-        lambda a: HL_GAUSS_C51 if a.hl_gauss else C51,
+        C51,
         "c51",
-        lambda a: {**_common(a), "categorial_max": a.max, "categorial_min": a.min},
+        lambda a: {
+            **_common(a),
+            "categorial_max": a.max,
+            "categorial_min": a.min,
+            "hl_gauss": a.hl_gauss,
+        },
     ),
     "QRDQN": AlgoSpec(
         QRDQN,
@@ -201,7 +206,7 @@ ALGOS = {
     # target_update/per/double/dueling/exploration/n_step/train_freq), so it does
     # NOT reuse _common().
     "SPR": AlgoSpec(
-        lambda a: HL_GAUSS_SPR if a.hl_gauss else SPR,
+        SPR,
         "spr",
         lambda a: {
             "num_workers": a.worker,
@@ -220,6 +225,7 @@ ALGOS = {
             "learning_starts": a.learning_starts,
             "categorial_max": a.max,
             "categorial_min": a.min,
+            "hl_gauss": a.hl_gauss,
             "log_dir": a.logdir,
             "optimizer_factory": make_batch_scaled_optimizer_factory(a.optimizer, a.batch),
             "compress_memory": a.compress_memory,
@@ -231,7 +237,7 @@ ALGOS = {
     # BBF likewise carries its own reduced set (exploration + off_policy_fix +
     # categorial bounds, no target_update/per/double/dueling/n_step/scaled_by_reset).
     "BBF": AlgoSpec(
-        lambda a: HL_GAUSS_BBF if a.hl_gauss else BBF,
+        BBF,
         "bbf",
         lambda a: {
             "num_workers": a.worker,
@@ -252,6 +258,7 @@ ALGOS = {
             "learning_starts": a.learning_starts,
             "categorial_max": a.max,
             "categorial_min": a.min,
+            "hl_gauss": a.hl_gauss,
             "exploration_fraction": a.exploration_fraction,
             "log_dir": a.logdir,
             "optimizer_factory": _bbf_optimizer_factory(a),

@@ -7,9 +7,9 @@ import optax
 from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.DQN.base_class import Q_Network_Family
 from jaxbl.math.distributional import (
-    CategoricalBackend,
     MunchausenSpec,
     distributional_td_target,
+    make_distributional_backend,
 )
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import (
@@ -33,6 +33,7 @@ class C51(Q_Network_Family):
         categorial_bar_n=51,
         categorial_max=250,
         categorial_min=-250,
+        hl_gauss: bool = False,
         **kwargs,
     ):
         # Initialize subclass-specific attributes BEFORE calling super().__init__
@@ -41,6 +42,9 @@ class C51(Q_Network_Family):
         self.categorial_bar_n = categorial_bar_n
         self.categorial_max = float(categorial_max)
         self.categorial_min = float(categorial_min)
+        self.hl_gauss = hl_gauss
+        if hl_gauss:
+            self._run_name = "HL_GAUSS_" + self._run_name
 
         super().__init__(env_builder, model_builder_maker, **kwargs)
 
@@ -60,34 +64,24 @@ class C51(Q_Network_Family):
         self.target_params = deepcopy(self.params)
 
         self.opt_state = self.optimizer.init(self.params)
-        self.delta_bar = (self.categorial_max - self.categorial_min) / (self.categorial_bar_n - 1)
+        self._backend = make_distributional_backend(
+            hl_gauss=self.hl_gauss,
+            support_min=self.categorial_min,
+            support_max=self.categorial_max,
+            n_bins=self.categorial_bar_n,
+        )
 
         # Use common JIT compilation
         self._compile_common_functions()
-
-    def _categorial_bar(self) -> jax.Array:
-        return jnp.expand_dims(
-            jnp.linspace(self.categorial_min, self.categorial_max, self.categorial_bar_n),
-            axis=0,
-        )  # [1, 51]
-
-    def _categorial_bar_3d(self) -> jax.Array:
-        return jnp.expand_dims(self._categorial_bar(), axis=0)  # [1, 1, 51]
 
     def get_q(self, params, obses, key=None) -> jnp.ndarray:
         return self.model(params, key, self.preproc(params, key, obses))
 
     def _get_actions(self, params, obses, key=None) -> jnp.ndarray:
-        return jnp.expand_dims(
-            jnp.argmax(
-                jnp.sum(
-                    self.get_q(params, convert_normalized_obs(obses), key)
-                    * self._categorial_bar_3d(),
-                    axis=2,
-                ),
-                axis=1,
-            ),
+        return jnp.argmax(
+            self._backend.action_values(self.get_q(params, convert_normalized_obs(obses), key)),
             axis=1,
+            keepdims=True,
         )
 
     def _train_step(
@@ -126,9 +120,8 @@ class C51(Q_Network_Family):
         updates, opt_state = self.optimizer.update(
             grad, opt_state, params=params, diagnostics=diagnostics
         )
-        categorial_bar = self._categorial_bar()
-        q_values = jnp.sum(distribution * categorial_bar, axis=1)
-        target_values = jnp.sum(target_distribution * categorial_bar, axis=1)
+        q_values = self._backend.action_values(distribution[:, None])[:, 0]
+        target_values = self._backend.action_values(target_distribution[:, None])[:, 0]
         metrics = {}
         if diagnostics:
             metrics.update(
@@ -137,7 +130,7 @@ class C51(Q_Network_Family):
                     **array_metrics(q_values, "loss/q"),
                     **array_metrics(target_values, "loss/target"),
                     **td_metrics(q_values, target_values),
-                    **categorical_metrics(distribution, target_distribution, categorial_bar[0]),
+                    **categorical_metrics(distribution, target_distribution, self._backend.atoms),
                     **optimizer_metrics(opt_state, "q"),
                     "loss/unweighted_loss": jnp.mean(centropy),
                 }
@@ -179,13 +172,6 @@ class C51(Q_Network_Family):
         next_dists = self.get_q(target_params, nxtobses, key)
         online_next_dists = self.get_q(params, nxtobses, key) if self.double_q else None
 
-        backend = CategoricalBackend(
-            support_min=self.categorial_min,
-            support_max=self.categorial_max,
-            delta=self.delta_bar,
-            n_bins=self.categorial_bar_n,
-        )
-
         if self.munchausen:
             behavior_dists = self.get_q(params if self.double_q else target_params, obses, key)
             munchausen = MunchausenSpec(
@@ -201,7 +187,7 @@ class C51(Q_Network_Family):
             reward=rewards,
             not_terminated=not_terminateds,
             gamma=self._gamma,
-            backend=backend,
+            backend=self._backend,
             online_next_dists=online_next_dists,
             behavior_dists=behavior_dists,
             munchausen=munchausen,

@@ -1,11 +1,12 @@
 import jax.numpy as jnp
 
-from jaxbl.math.param_updates import reset_tau_tree, tree_random_normal_like
+from jaxbl.math.param_updates import tree_random_normal_like
 from jaxbl.SPR.spr import SPR
 
 
 class BBF(SPR):
     _run_name = "BBF"
+    _reset_share = 0.5
 
     def __init__(
         self,
@@ -16,6 +17,7 @@ class BBF(SPR):
         categorial_bar_n=51,
         categorial_max=250,
         categorial_min=-250,
+        hl_gauss: bool = False,
         **kwargs,
     ):
         # Set BBF-specific defaults. off_policy_fix/spr_weight/categorial_* (and
@@ -28,6 +30,7 @@ class BBF(SPR):
             "categorial_bar_n": categorial_bar_n,
             "categorial_max": categorial_max,
             "categorial_min": categorial_min,
+            "hl_gauss": hl_gauss,
             "double_q": True,
             "dueling_model": True,
             "n_step": 10,
@@ -38,41 +41,14 @@ class BBF(SPR):
 
         super().__init__(env_builder, model_builder_maker, **bbf_kwargs)
 
-    def setup_model(self):
-        model_builder = self.model_builder_maker(
-            self.observation_space,
-            self.action_size,
-            self.dueling_model,
-            self.param_noise,
-            self.categorial_bar_n,
-            self.policy_kwargs,
-        )
-        (
-            self.preproc,
-            self.model,
-            self.transition,
-            self.projection,
-            self.prediction,
-            self.params,
-        ) = model_builder(next(self.key_seq), print_model=True)
-        self.target_params = tree_random_normal_like(next(self.key_seq), self.params)
-        self.reset_taus = reset_tau_tree(self.params, "qnet", 0.5)
-        self.soft_reset_freq = 40000
-        self.optimizer = self._make_optimizer(self.learning_rate)
-        self.opt_state = self.optimizer.init(self.params)
-        self.delta_bar = (self.categorial_max - self.categorial_min) / (self.categorial_bar_n - 1)
-
-        # Use common JIT compilation
-        self._compile_common_functions()
+    def _initial_target_params(self):
+        """BBF starts from random target weights with either value representation."""
+        return tree_random_normal_like(next(self.key_seq), self.params)
 
     @property
-    def _reset_period(self):
-        """BBF always shrinks-and-perturbs on this period."""
-        return self.soft_reset_freq
-
-    def get_behavior_params(self):
-        """BBF uses target_params for behavior (training-time actions)."""
-        return self.target_params
+    def _resets(self):
+        """BBF always shrinks-and-perturbs."""
+        return True
 
     @property
     def _cuts_off_policy(self):
@@ -84,6 +60,9 @@ class BBF(SPR):
             jnp.minimum((steps % self.soft_reset_freq) / self.soft_reset_freq, 1 / 4) * 4
         )  # 0 ~ 1 increasing at 1/4
         n_steps = 10 - jnp.round(7 * ratio)  # 10 ~ 3 decreasing at 1/4
+        if self.hl_gauss:
+            # HL-Gauss BBF has always kept the configured discount instead of annealing it.
+            return n_steps, self.gamma
         start_horizon = 1 / (1 - 0.97)
         end_horizon = 1 / (1 - 0.997)
         horizon = (
