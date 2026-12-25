@@ -51,7 +51,11 @@ def add_args(parser):
         default=1,
         help="n step setting when n > 1 is n step td method",
     )
-    parser.add_argument("--off_policy_fix", action="store_true")
+    parser.add_argument(
+        "--off_policy_fix",
+        action="store_true",
+        help="cut n-step returns at the first off-policy action (SPR only)",
+    )
     parser.add_argument("--munchausen", action="store_true")
     parser.add_argument("--steps", type=float, default=1e6, help="step size")
     parser.add_argument(
@@ -234,8 +238,8 @@ ALGOS = {
             "reward_normalization": a.reward_normalization,
         },
     ),
-    # BBF likewise carries its own reduced set (exploration + off_policy_fix +
-    # categorial bounds, no target_update/per/double/dueling/n_step/scaled_by_reset).
+    # BBF likewise carries its own reduced set (exploration + categorial bounds, no
+    # target_update/per/double/dueling/n_step/off_policy_fix/scaled_by_reset).
     "BBF": AlgoSpec(
         BBF,
         "bbf",
@@ -250,7 +254,6 @@ ALGOS = {
             "memory_backend": a.memory_backend,
             "exploration_final_eps": a.final_eps,
             "param_noise": a.noisynet,
-            "off_policy_fix": a.off_policy_fix,
             "munchausen": a.munchausen,
             "gradient_steps": a.gradient_steps,
             "max_bulk_updates_per_pulse": a.max_bulk_updates_per_pulse,

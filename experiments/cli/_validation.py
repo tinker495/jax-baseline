@@ -99,6 +99,9 @@ def parse_runner_args(
             parser.error("--desired_kl cannot be combined with --lr_annealing")
     if "hl_gauss" in values and args.hl_gauss and args.algo not in ("C51", "SPR", "BBF"):
         parser.error("--hl_gauss is only supported for C51, SPR and BBF")
+    if "off_policy_fix" in values and args.off_policy_fix and args.algo != "SPR":
+        reason = "; BBF anneals its return length instead" if args.algo == "BBF" else ""
+        parser.error(f"--off_policy_fix is only supported for SPR{reason}")
     for name in {
         "gamma",
         "lamda",

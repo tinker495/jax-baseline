@@ -20,12 +20,17 @@ class BBF(SPR):
         hl_gauss: bool = False,
         **kwargs,
     ):
-        # Set BBF-specific defaults. off_policy_fix/spr_weight/categorial_* (and
+        if off_policy_fix:
+            raise ValueError(
+                "BBF does not support off_policy_fix: it anneals its return length "
+                "instead of cutting returns at the first off-policy action"
+            )
+
+        # Set BBF-specific defaults. spr_weight/categorial_* (and
         # shift_size/prediction_depth/intensity_scale) are owned by SPR.__init__;
         # setting them on self here would be clobbered when super() reapplies SPR's
         # defaults.
         bbf_kwargs = {
-            "off_policy_fix": off_policy_fix,
             "spr_weight": spr_weight,
             "categorial_bar_n": categorial_bar_n,
             "categorial_max": categorial_max,
@@ -34,6 +39,11 @@ class BBF(SPR):
             "double_q": True,
             "dueling_model": True,
             "n_step": 10,
+            # SPR always explores with NoisyNet and zeroes its epsilon schedule. BBF can run
+            # without NoisyNet, so it restores the schedule of Q_Network_Family.
+            "exploration_initial_eps": 1.0,
+            "exploration_final_eps": 0.02,
+            "exploration_fraction": 0.3,
             "prioritized_replay": True,
             "target_network_update_freq": 0,
             **kwargs,
@@ -49,11 +59,6 @@ class BBF(SPR):
     def _resets(self):
         """BBF always shrinks-and-perturbs."""
         return True
-
-    @property
-    def _cuts_off_policy(self):
-        """BBF anneals its return length instead and ignores ``off_policy_fix``."""
-        return False
 
     def _return_schedule(self, steps):
         ratio = (
