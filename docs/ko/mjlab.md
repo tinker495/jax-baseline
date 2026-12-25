@@ -54,7 +54,7 @@ GPU별 최적값은 아니다. 환경 기본 episode 길이와 curriculum은 유
 
 ### 실행
 
-저장소 루트에서 Python 3.11–3.13과 NVIDIA GPU를 사용한다. 필요한 의존성 그룹과
+저장소 루트에서 Python 3.12–3.13과 NVIDIA GPU를 사용한다. 필요한 의존성 그룹과
 extra를 설치한 환경에서는 `--no-sync`로 해당 설치 구성을 유지한다.
 
 ```bash

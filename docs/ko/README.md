@@ -34,7 +34,7 @@ Jax-Baseline은 JAX로 작성한 강화학습 알고리즘 모음입니다. 두 
 
 ## 설치
 
-[uv](https://docs.astral.sh/uv/)와 Python 3.11 이상을 사용합니다. 저장소를 clone한 뒤 모든 명령을 저장소 루트에서 실행합니다.
+[uv](https://docs.astral.sh/uv/)와 Python 3.12 이상을 사용합니다. 저장소를 clone한 뒤 모든 명령을 저장소 루트에서 실행합니다.
 
 ### 코어만 설치
 
@@ -68,7 +68,7 @@ uv sync --group atari --group box2d --group mujoco --group other
 | `all-reference` | `mjlab`을 제외한 위의 모든 그룹과 CUDA 12용 JAX        |
 
 - **테스트 영상:** `qnet`, `dpg`, `pg`는 최종 테스트를 녹화합니다. 녹화에 필요한 패키지가 없으면 학습 전에 설치 명령을 담은 경고를 출력하고, 테스트를 녹화 없이 실행합니다.
-- **NVIDIA GPU:** `--extra cuda12`를 추가합니다. extra는 이것 하나뿐이고 나머지는 모두 의존성 그룹입니다.
+- **NVIDIA GPU:** `--extra cuda12`와 `--extra cuda13` 중 하나를 추가합니다. 둘은 함께 설치할 수 없습니다. `all-reference`에는 CUDA 12가 들어 있어 `cuda13`과 함께 설치할 수 없습니다. extra는 이 둘뿐이고 나머지는 모두 의존성 그룹입니다.
 - **mjlab:** `other`, `all-reference`와 함께 설치할 수 없습니다. [mjlab 안내](mjlab.md)를 따릅니다.
 - **Atari ROM:** 처음 Atari를 실행하기 전에 AutoROM으로 라이선스에 동의합니다.
 

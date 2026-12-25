@@ -7,7 +7,7 @@ name = "jaxbl"
 version = "0.1.0.dev0"
 description = "Pure-JAX, NN-backend-agnostic reinforcement learning algorithm core."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
     "jax",
@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 cuda12 = ["jax[cuda12]"]
+cuda13 = ["jax[cuda13]"]
 
 [dependency-groups]
 dev = [
@@ -70,6 +71,8 @@ include = ["jaxbl*"]
 package = true
 default-groups = ["dev", "reference"]
 conflicts = [
+    [{ extra = "cuda12" }, { extra = "cuda13" }],
+    [{ extra = "cuda13" }, { group = "all-reference" }],
     [{ group = "mjlab" }, { group = "all-reference" }],
     [{ group = "mjlab" }, { group = "other" }],
 ]
