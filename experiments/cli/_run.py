@@ -26,7 +26,9 @@ from model_builder.model_config import load_model_config
 class AlgoSpec:
     cls: type  # agent class
     builder: str  # maker filename token, e.g. "ddpg"
-    build: Callable[[Namespace], dict]  # args -> constructor kwargs
+    # args -> constructor kwargs. The options it reads are the ones the algorithm accepts, so
+    # it must not branch on ``args.algo``: give an algorithm that differs its own ``build``.
+    build: Callable[[Namespace], dict]
     # (must NOT include env_builder / model_builder_maker / policy_kwargs;
     #  those are threaded by run_family)
 
@@ -37,9 +39,6 @@ class FamilyRunner:
     build_env: Callable[[Namespace], tuple]  # args -> (env_builder, policy_kwargs)
     algos: dict[str, AlgoSpec]
     maker_pkg: str  # builder package with a "{lib}" placeholder, e.g. "model_builder.{lib}.dpg"
-    # Fail on a given option that the selected algorithm's ``build`` does not read.
-    # Only for families whose ``build`` functions never read a runner option such as ``steps``.
-    rejects_unused_options: bool = False
 
 
 def resolve_maker(runner: FamilyRunner, spec: AlgoSpec, args: Namespace):
