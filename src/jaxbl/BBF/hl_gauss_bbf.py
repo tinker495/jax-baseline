@@ -1,5 +1,4 @@
 import jax
-import jax.numpy as jnp
 
 from jaxbl.BBF.bbf import BBF
 from jaxbl.math.distributional import (
@@ -80,6 +79,6 @@ class HL_GAUSS_BBF(BBF):
     def _value_support(self) -> jax.Array:
         return self.hl_gauss.centers
 
-    def _return_schedule(self, steps, xp=jnp):
-        n_steps, _ = super()._return_schedule(steps, xp)
+    def _return_schedule(self, steps):
+        n_steps, _ = super()._return_schedule(steps)
         return n_steps, self.gamma

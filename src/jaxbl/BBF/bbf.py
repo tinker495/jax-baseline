@@ -1,5 +1,4 @@
 import jax.numpy as jnp
-import numpy as np
 
 from jaxbl.math.param_updates import reset_tau_tree, tree_random_normal_like
 from jaxbl.SPR.spr import SPR
@@ -80,11 +79,11 @@ class BBF(SPR):
         """BBF anneals its return length instead and ignores ``off_policy_fix``."""
         return False
 
-    def _return_schedule(self, steps, xp=jnp):
+    def _return_schedule(self, steps):
         ratio = (
-            xp.minimum((steps % self.soft_reset_freq) / self.soft_reset_freq, 1 / 4) * 4
+            jnp.minimum((steps % self.soft_reset_freq) / self.soft_reset_freq, 1 / 4) * 4
         )  # 0 ~ 1 increasing at 1/4
-        n_steps = 10 - xp.round(7 * ratio)  # 10 ~ 3 decreasing at 1/4
+        n_steps = 10 - jnp.round(7 * ratio)  # 10 ~ 3 decreasing at 1/4
         start_horizon = 1 / (1 - 0.97)
         end_horizon = 1 / (1 - 0.997)
         horizon = (
@@ -93,10 +92,18 @@ class BBF(SPR):
         gamma = 1 - 1 / horizon
         return n_steps, gamma
 
+    def _compile_common_functions(self):
+        super()._compile_common_functions()
+        # The n-step length only shrinks within a reset period, so the number of updates
+        # whose return outgrows the prediction depth is also the first update that fits.
+        n_steps, _ = self._return_schedule(jnp.arange(self.soft_reset_freq))
+        self._short_horizon_start = int(jnp.sum(n_steps > self.prediction_depth))
+
     def _return_horizon(self, first_update):
         """Two buckets, so the annealed n-step length compiles at most two executables."""
-        n_step, _ = self._return_schedule(first_update, xp=np)
-        return self.prediction_depth if n_step <= self.prediction_depth else self.n_step
+        if first_update % self.soft_reset_freq < self._short_horizon_start:
+            return self.n_step
+        return self.prediction_depth
 
     def run_name_update(self, run_name):
         if self.munchausen:
