@@ -168,7 +168,6 @@ def run_family(runner: FamilyRunner, argv=None):
                 record_test_fn=partial(
                     test_fn, existing_env=agent.eval_env, training_env=agent.env
                 ),
-                strict_compiles=args.strict_compiles,
             )
         if not args.skip_test:
             agent.test()
@@ -201,7 +200,6 @@ def run_sebulba_family(runner: FamilyRunner, argv=None):
                     args, policy_kwargs=agent.policy_kwargs, run_metadata=run_metadata
                 ),
                 progress_factory=make_progress,
-                strict_compiles=args.strict_compiles,
             )
     finally:
         # `learn` has joined the actor thread, so nothing steps the environment any more.

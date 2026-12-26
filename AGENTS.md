@@ -14,6 +14,15 @@ This project uses JAX JIT to accelerate the repeated work of the training pipeli
 - **Minimization criteria**: Keep data and intermediate results on the device that consumes them, and bundle required transfers at the boundary. Compare per-direction transfer counts, bytes, synchronization cost, and overall throughput before and after a change under identical run conditions. For each transfer that must remain, record its location, why it is needed, and its count. Do not change training semantics to reduce transfers, and do not let the instrumentation itself add repeated device synchronization.
 - **Verification**: Check the hot path for implicit transfers with `with jax.transfer_guard("disallow"):`. This check alone does not cover explicit transfers or eager operations between device arrays, so also inspect actual transfers, synchronization, dispatch, and kernel execution in a profiler trace, and pair that with throughput measurements. Do not declare an optimization complete just because the guard passes or the number of API calls drops.
 
+## Training Code Simplicity and Purity
+
+Training and algorithm code (`src/jaxbl/`, `experiments/`) stays simple, minimal, and purely functional. A reader should see the algorithm, not the tooling that measures it.
+
+- **Core contents**: `src/jaxbl/` holds only RL algorithms, core training loops, math, and minimal progress and episode bookkeeping (`TrainingProgress`, `DeviceEpisodeReports`).
+- **No instrumentation in training code**: Do not add profiling wrappers, `jax.profiler` trace annotations, compile-count monitors, audit-exemption hooks such as `scheduled_compile`, or bottleneck classifiers to `src/jaxbl/` or to a training loop, not even behind an option that is off by default.
+- **CLI options**: Runners offer only functional controls (`--logger none`, `--eval_num 0`, `--skip_test`) and minimal guards at the process boundary (`--strict_transfers` in `experiments/cli/_run.py`).
+- **External measurement**: Measure steady-state throughput, audit compiles, and capture XSpace profiles with [`.agents/skills/perf-audit/`](.agents/skills/perf-audit/SKILL.md), which attaches to an unmodified run. If a measurement needs a new hook, extend the audit script, not the training code.
+
 ## Code Review Rules
 
 These rules are shared by human and AI reviewers. Mechanical checks such as formatting and linting belong to automated tooling, so reviews do not cover them.

@@ -38,12 +38,6 @@ def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentP
         help="fail on any implicit host<->device transfer during training (AGENTS.md hot-path rule)",
     )
     parser.add_argument(
-        "--strict_compiles",
-        action="store_true",
-        help="fail when anything is compiled in the steady state, which starts after the first "
-        "whole log interval with updates",
-    )
-    parser.add_argument(
         "--skip_test",
         action="store_true",
         help="skip the test episodes after training (APE-X and IMPALA never run them)",

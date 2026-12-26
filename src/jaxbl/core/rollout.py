@@ -34,9 +34,12 @@ from jaxbl.core.env_protocols import (
     vector_autoreset_mask,
 )
 from jaxbl.core.eval import eval_due
-from jaxbl.core.performance import TrainingProgress
 from jaxbl.core.replay_protocol import ReplayWriter
-from jaxbl.core.rollout_stats import DeviceEpisodeReports, device_episode_step
+from jaxbl.core.rollout_stats import (
+    DeviceEpisodeReports,
+    TrainingProgress,
+    device_episode_step,
+)
 from jaxbl.core.runtime_adapters import MetricLogger
 
 
