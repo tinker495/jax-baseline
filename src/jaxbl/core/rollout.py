@@ -24,7 +24,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 from jaxbl.core.bulk_training import update_group_iters
@@ -34,8 +33,10 @@ from jaxbl.core.env_protocols import (
     log_environment_metrics,
     vector_autoreset_mask,
 )
+from jaxbl.core.eval import eval_due
+from jaxbl.core.performance import TrainingProgress
 from jaxbl.core.replay_protocol import ReplayWriter
-from jaxbl.core.rollout_stats import TrainingProgress, device_episode_step
+from jaxbl.core.rollout_stats import DeviceEpisodeReports, device_episode_step
 from jaxbl.core.runtime_adapters import MetricLogger
 
 
@@ -108,7 +109,8 @@ class RolloutSpec:
     learning_starts: int
     train_freq: int
     gradient_steps: int
-    eval_freq: int
+    # None: the run never evaluates.
+    eval_freq: int | None
     worker_size: int
     # policy seam (family-specific)
     single_action: Callable[[object, int], ActionSelection]
@@ -211,10 +213,10 @@ class RolloutEngine:
                 loss = spec.train(steps, spec.gradient_steps)
                 lossque.append(loss)
 
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 eval_result = spec.evaluate(steps)
 
-            if log_due and eval_result is not None and len(lossque) > 0:
+            if log_due and len(lossque) > 0:
                 pbar.set_description(spec.describe(eval_result))
             if log_due:
                 spec.progress.log(spec.logger_run, steps)
@@ -292,10 +294,10 @@ class RolloutEngine:
 
             prev_done = done & autoreset & active
 
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 eval_result = spec.evaluate(steps)
 
-            if log_due and eval_result is not None and len(lossque) > 0:
+            if log_due and len(lossque) > 0:
                 pbar.set_description(spec.describe(eval_result))
             if log_due:
                 spec.progress.log(spec.logger_run, steps)
@@ -356,10 +358,10 @@ class RolloutEngine:
                     obs, _ = spec.env.reset()
                 obs = batch_observation(obs)
 
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 eval_result = spec.evaluate(steps)
 
-            if log_due and eval_result is not None and len(lossque) > 0:
+            if log_due and len(lossque) > 0:
                 pbar.set_description(spec.describe(eval_result))
             if log_due:
                 spec.progress.log(spec.logger_run, steps)
@@ -478,10 +480,10 @@ class RolloutEngine:
 
             prev_done = done & autoreset & active
 
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 schedule_eval(steps)
 
-            if log_due and eval_result is not None and len(lossque) > 0:
+            if log_due and len(lossque) > 0:
                 pbar.set_description(spec.describe(eval_result))
             if log_due:
                 spec.progress.log(spec.logger_run, steps)
@@ -516,8 +518,9 @@ class RolloutEngine:
             ),
             spec.memory_device,
         )
-        completed_steps = []
-        completed_rows = []
+        reports = DeviceEpisodeReports(
+            spec.record_rollout_episode, spec.worker_size, log_interval, spec.memory_device
+        )
         pending_pulses = deque()
         pending_evals = deque()
         steps = 0
@@ -526,22 +529,6 @@ class RolloutEngine:
         def flush_checkpoint_pulses():
             while pending_pulses:
                 spec.checkpoint_pulse(*pending_pulses.popleft())
-
-        def flush_reports():
-            if not completed_rows:
-                return
-            with jax.profiler.TraceAnnotation("rollout.metrics"):
-                rows = np.asarray(jax.device_get(jnp.stack(completed_rows)))
-            for time_idx, worker_idx in np.argwhere(rows[..., 0]):
-                row = rows[time_idx, worker_idx]
-                spec.record_rollout_episode(
-                    completed_steps[time_idx],
-                    episode_reward=float(row[1]),
-                    episode_length=int(row[2]),
-                    timeout=float(row[3]),
-                )
-            completed_steps.clear()
-            completed_rows.clear()
 
         for steps in pbar:
             obs = env.current_obs()
@@ -614,21 +601,20 @@ class RolloutEngine:
                         timeout=float(rows[worker, 3]),
                     )
             if not checkpointing:
-                completed_steps.append(steps)
-                completed_rows.append(completed)
-            if steps % spec.eval_freq == 0:
-                flush_reports()
+                reports.add(steps, completed)
+            if eval_due(steps, spec.eval_freq):
+                reports.flush()
                 if pending_pulses:
                     pending_evals.append(steps)
                 else:
                     eval_result = spec.evaluate(steps)
             if log_due:
-                flush_reports()
+                reports.flush()
                 spec.progress.log(spec.logger_run, steps)
-                if eval_result is not None and lossque:
+                if lossque:
                     pbar.set_description(spec.describe(eval_result))
         flush_checkpoint_pulses()
-        flush_reports()
+        reports.flush()
         log_environment_metrics(env, spec.logger_run, steps)
         while pending_evals:
             eval_result = spec.evaluate(pending_evals.popleft())

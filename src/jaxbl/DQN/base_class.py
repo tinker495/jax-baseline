@@ -204,6 +204,9 @@ class Q_Network_Family:
             # Calls overridden setup_model in children
             with jax.default_device(self.memory_device):
                 self.setup_model()
+            # Updates return arrays committed to the replay's device. Starting committed keeps
+            # the first update from changing the signature of every compiled call.
+            self._train_state = jax.device_put(self._train_state, self.memory_device)
 
     def save_params(self, path):
         if self.reward_normalizer is None:
@@ -508,6 +511,7 @@ class Q_Network_Family:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        strict_compiles=False,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -524,6 +528,7 @@ class Q_Network_Family:
             logger_factory=logger_factory,
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
+            strict_compiles=strict_compiles,
         )
 
     def prepare_run(self, total_timesteps):

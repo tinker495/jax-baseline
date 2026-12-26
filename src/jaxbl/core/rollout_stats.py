@@ -14,34 +14,12 @@ average their episodes in :class:`jaxbl.core.sebulba.RolloutMetrics` instead.
 
 import statistics
 from collections import deque
-from dataclasses import dataclass, field
-from time import perf_counter
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from jaxbl.core.eval import log_measurement
-from jaxbl.core.runtime_adapters import MetricLogger
-
-
-@dataclass
-class TrainingProgress:
-    """Performed training transitions and minibatch update rounds for one run.
-
-    Update rounds count a joint actor/critic minibatch once. Time includes
-    evaluation within the training session; evaluation transitions are excluded.
-    """
-
-    env_steps: int = 0
-    update_steps: int = 0
-    started_at: float = field(default_factory=perf_counter)
-
-    def log(self, logger: MetricLogger | None, steps: int) -> None:
-        if logger is None:
-            return
-        logger.log_metric("progress/env_steps", self.env_steps, steps)
-        logger.log_metric("progress/update_steps", self.update_steps, steps)
-        logger.log_metric("time/elapsed_seconds", perf_counter() - self.started_at, steps)
 
 
 @jax.jit
@@ -67,6 +45,59 @@ def device_episode_step(state, rewards, terminateds, truncateds, autoreset):
         terminateds | prev_done,
         completed,
     )
+
+
+@jax.jit
+def _stack_report_block(rows):
+    return jnp.stack(rows)
+
+
+class DeviceEpisodeReports:
+    """Episode rows of :func:`device_episode_step`, kept on the device between downloads.
+
+    A download stacks them in blocks of one length, padded with rows without a completed episode.
+    The number of steps since the last download varies, and stacking just those rows would
+    compile a new program for every length.
+    """
+
+    def __init__(self, record, worker_size, log_interval, device):
+        """``record`` is :meth:`EpisodeTracker.record`."""
+        self._record = record
+        # One block holds the steps of a log interval, unless that would waste device memory.
+        self._block = min(256, log_interval // worker_size + 2)
+        self._padding = jax.device_put(np.zeros((worker_size, 4), dtype=np.float32), device)
+        self._steps = []
+        self._rows = []
+
+    def add(self, steps, completed):
+        self._steps.append(steps)
+        self._rows.append(completed)
+
+    def flush(self, extra=None):
+        """Record the pending episodes; ``extra`` arrays join the download and are returned."""
+        with jax.profiler.TraceAnnotation("rollout.metrics"):
+            padded = self._rows + [self._padding] * (-len(self._rows) % self._block)
+            blocks, extra = jax.device_get(
+                (
+                    [
+                        _stack_report_block(padded[start : start + self._block])
+                        for start in range(0, len(padded), self._block)
+                    ],
+                    extra,
+                )
+            )
+        for start, block in zip(range(0, len(padded), self._block), blocks, strict=True):
+            for time_idx, worker_idx in np.argwhere(block[..., 0]):
+                _, reward, length, timeout = block[time_idx, worker_idx]
+                self._record(
+                    self._steps[start + time_idx],
+                    episode_reward=float(reward),
+                    episode_length=int(length),
+                    timeout=float(timeout),
+                )
+        self._steps.clear()
+        self._rows.clear()
+        return extra
 
 
 class EpisodeTracker:

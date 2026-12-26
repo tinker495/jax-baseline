@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.core.bulk_training import SCAN_UNROLL
+from jaxbl.core.performance import scheduled_compile
 from jaxbl.core.replay_protocol import (
     PriorityNeed,
     SelfPredictionReplayNeed,
@@ -252,6 +253,8 @@ class SPR(Q_Network_Family):
             self._update, static_argnames=("diagnostics", "resets", "horizon")
         )
         self._compiled_action_churn = jax.jit(self._action_churn)
+        # Static flags of the update variants called so far.
+        self._used_variants = set()
 
     def _updates_in(self, data):
         # `_train_step` scans every batch_size slice of `data` as its own update.
@@ -262,15 +265,22 @@ class SPR(Q_Network_Family):
             # The churn probe reuses the device copy of the observations the update consumes.
             data = {**data, "obses": jax.device_put(data["obses"])}
         online_before, target_before = self.params, self.target_params
-        result = QNetTrainResult.from_values(
-            *self._run_update(
-                self._compiled_update,
-                data,
-                diagnostics=context.diagnostics,
-                resets=self._scheduled_resets(context.train_steps_count, self._updates_in(data)),
-                horizon=self._return_horizon(context.train_steps_count),
+        diagnostics = context.diagnostics
+        resets = self._scheduled_resets(context.train_steps_count, self._updates_in(data))
+        horizon = self._return_horizon(context.train_steps_count)
+        # Resets and the annealed horizon bring in new variants long after the first update.
+        variant = (diagnostics, resets, horizon)
+        with scheduled_compile(variant not in self._used_variants):
+            result = QNetTrainResult.from_values(
+                *self._run_update(
+                    self._compiled_update,
+                    data,
+                    diagnostics=diagnostics,
+                    resets=resets,
+                    horizon=horizon,
+                )
             )
-        )
+        self._used_variants.add(variant)
         if context.collect_diagnostics:
             result.report.metrics.update(
                 self._compiled_action_churn(

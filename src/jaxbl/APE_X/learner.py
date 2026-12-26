@@ -15,13 +15,13 @@ from jaxbl.APE_X.exploration import worker_epsilons
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
 from jaxbl.core.env_info import prepare_actor_env
 from jaxbl.core.env_protocols import ActorEnvAdapter
+from jaxbl.core.performance import TrainingProgress
 from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
     PriorityNeed,
     ReplayBufferFactory,
     require_replay_factory,
 )
-from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
 from jaxbl.core.sebulba import Actor, Policy, VectorStep
 from jaxbl.core.seeding import key_gen, set_global_seeds
@@ -204,14 +204,15 @@ class ApexLearner(ABC):
         experiment_name="experiment",
         logger_factory=None,
         progress_factory=None,
+        strict_compiles=False,
     ):
         run_name = self.run_name_update(self._run_name if run_name is None else run_name)
         pbar = (progress_factory or make_progress)(total_trainstep, miniters=log_interval)
         logger = (logger_factory or NoOpLogger)(run_name, experiment_name, self.log_dir, self)
         try:
-            with logger as logger_run:
+            with logger as logger_run, TrainingProgress(strict_compiles) as progress:
                 logger_run.declare_multiline_layout(self.epsilons)
-                self._learn(pbar, log_interval, logger_run)
+                self._learn(pbar, log_interval, logger_run, progress)
                 self.save_params(logger_run.get_local_path(""))
         finally:
             logger.close()
@@ -227,8 +228,7 @@ class ApexLearner(ABC):
             store_mask=step.active,
         )
 
-    def _learn(self, pbar, log_interval, logger_run):
-        progress = TrainingProgress()
+    def _learn(self, pbar, log_interval, logger_run, progress):
         actor = Actor(
             self.env, self._make_policy(), self._store_step, progress, self._metric_suffixes()
         )
@@ -252,13 +252,13 @@ class ApexLearner(ABC):
                 if steps % self.log_interval == 0:
                     losses = jax.device_get({"loss/qloss": loss, "loss/targets": target})
                     self._log(logger_run, steps, {**losses, **actor.metrics.drain()})
-                    progress.log(logger_run, steps)
+                    progress.log(logger_run, steps, warm=actor.acting.is_set())
                 if steps % log_interval == 0:
                     mean_loss = statistics.fmean(map(float, jax.device_get(tuple(lossque))))
                     pbar.set_description(
                         f"buffer len : {len(self.replay_buffer)} loss : {mean_loss:.3f} |"
                     )
-        jax.block_until_ready(self._train_state)
+            progress.finish(logger_run, completed_iterations)
         self._log(logger_run, completed_iterations, actor.metrics.drain())
         progress.log(logger_run, completed_iterations)
 

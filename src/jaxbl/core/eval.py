@@ -14,6 +14,11 @@ from jaxbl.core.env_protocols import (
 )
 
 
+def eval_due(steps, eval_freq):
+    """Whether a periodic evaluation follows this env step; ``None`` never evaluates."""
+    return eval_freq is not None and steps % eval_freq == 0
+
+
 def log_measurement(
     log_metric,
     namespace,

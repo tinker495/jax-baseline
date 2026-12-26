@@ -10,7 +10,7 @@ Jax-Baseline is a collection of reinforcement learning algorithms written in JAX
 ## Features
 
 - Value-based, actor-critic, and deterministic/stochastic policy gradient algorithms behind one set of command-line runners.
-- Training steps compiled with JAX's Just-In-Time (JIT) compilation, with transfers between host and device kept explicit. `--strict_transfers` fails a run on any implicit transfer during training.
+- Training steps compiled with JAX's Just-In-Time (JIT) compilation, with transfers between host and device kept explicit. `--strict_transfers` fails a run on any implicit transfer during training, and `--strict_compiles` on any compilation after warmup.
 - APE-X and IMPALA in a single process, without Ray.
 - CPU replay in Rust and GPU replay in JAX.
 
@@ -129,6 +129,34 @@ uv run --group dashboard python -m experiments.cli.dashboard
 ```
 
 [`.env.example`](.env.example) lists the settings for the logger and the log directory.
+
+### Measure performance
+
+Every runner ends training with a summary of its speed. This command measures a run without logging, evaluation, or test episodes:
+
+```bash
+uv run python -m experiments.cli.dpg --algo SAC --env Pendulum-v1 --steps 5000 --learning_starts 1000 \
+  --logger none --eval_num 0 --skip_test --strict_transfers --strict_compiles
+```
+
+```text
+Performance
+  warmup       : 14.91 s, 8 compiles (7.03 s)
+  steady state : 7.29 s, 274.4 env steps/s, 274.4 updates/s, 0 compiles (0.00 s)
+  peak memory  : 242.8 MiB of 16374.0 MiB on NVIDIA GeForce RTX 4080 SUPER
+```
+
+- **Steady state:** it starts after the first whole log interval with updates, when every stage has been compiled, and ends with training. `qnet`, `dpg`, and `pg` set the interval with `--log_interval`; it is 200 learner iterations for APE-X and 10 for IMPALA. A shorter run reports that it did not reach the steady state. The performance monitor itself adds only two device synchronizations, at the start and the end of the steady state. The training loop keeps its own, such as periodic logging or IMPALA's wait for the accelerator. Periodic evaluations inside it count as training time, so turn them off with `--eval_num 0`.
+- **Compiles:** the time includes tracing and loading from the persistent compilation cache.
+- **Peak memory:** the highest use of accelerator memory by JAX since the process started. CPU runs omit it. It includes scratch buffers that XLA allocates while it compiles on a GPU, which can exceed what training needs (243 MiB instead of 7 MiB in the run above). The runners cache compiled programs, so to compare two setups, run each twice and use the second run.
+
+| Option               | Effect                                                                                                                                                                                                                                                      |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--logger none`      | Writes no metrics, model files, or test video. With the other loggers, the summary is also logged under `performance/`.                                                                                                                                     |
+| `--eval_num 0`       | Skips the periodic and the final evaluation of `qnet`, `dpg`, and `pg`. APE-X and IMPALA never evaluate and do not have this option.                                                                                                                        |
+| `--skip_test`        | Skips the test episodes after training. APE-X and IMPALA accept it, but never run a test.                                                                                                                                                                   |
+| `--strict_transfers` | Fails on an implicit transfer. On a CPU it only catches transfers from host to device, so check the other direction on a GPU.                                                                                                                               |
+| `--strict_compiles`  | Fails when anything is compiled in the steady state, and names the function. Scheduled parameter resets and the annealed return horizon of BBF are allowed. TD7 and runs with `--use_checkpointing` can fail, because their training pulses vary in length. |
 
 ## Implementation Status
 

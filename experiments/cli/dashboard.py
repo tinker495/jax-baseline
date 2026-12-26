@@ -7,6 +7,7 @@ dashboard server:
 - ``tensorboard`` -> ``tensorboard --logdir <logdir> --host <host> [--port ...]``
 - ``aim``         -> ``aim up --repo <repo> --host <host> [--port ...]``
 - ``wandb``       -> cloud-hosted; prints how to view online / sync offline runs.
+- ``none``        -> logging is disabled, so there is no dashboard; says so and exits.
 
 Unknown arguments are forwarded to the underlying viewer, e.g.
 ``uv run python -m experiments.cli.dashboard --port 7000 --reload_interval 5``.
@@ -110,6 +111,9 @@ def main(argv=None) -> int:
 
     if args.logger == "wandb":
         return _wandb_guidance(args.logdir)
+    if args.logger == "none":
+        print("--logger none disables logging, so there is no dashboard to launch.")
+        return 0
 
     prepare = None
     if args.logger == "tensorboard":

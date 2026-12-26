@@ -117,7 +117,7 @@ def collect_run_metadata(
             "interval_step_slots": eval_freq_from_count(
                 args.eval_num, int(args.steps), training_envs[0]["worker_num"]
             ),
-            "final_evaluation": True,
+            "final_evaluation": args.eval_num > 0,
             "shared_training_environment": shared_evaluation_env,
             "seed_rule": "training state restored after evaluation"
             if shared_evaluation_env

@@ -21,10 +21,11 @@ from argparse import ArgumentParser, Namespace
 from functools import partial
 
 from experiments.cli._common import LOGGER_ENV
+from jaxbl.core.runtime_adapters import NoOpLogger
 from model_builder.model_config import MLPConfig, ResidualConfig, model_config_dict
 
 DEFAULT_LOGGER = "tensorboard"
-LOGGER_BACKENDS = ("tensorboard", "wandb", "aim")
+LOGGER_BACKENDS = ("tensorboard", "wandb", "aim", "none")
 
 
 def add_logger_args(parser: ArgumentParser) -> None:
@@ -39,7 +40,8 @@ def add_logger_args(parser: ArgumentParser) -> None:
         type=str,
         default=os.environ.get(LOGGER_ENV, DEFAULT_LOGGER),
         choices=list(LOGGER_BACKENDS),
-        help=f"logging backend (default tensorboard; env ${LOGGER_ENV})",
+        help=f"logging backend (default tensorboard; env ${LOGGER_ENV}); none writes nothing to "
+        "disk: no metrics, no model files and no test video",
     )
     # Weights & Biases (--logger wandb); standard WANDB_* env vars are the defaults.
     # Sweeps group Aim experiments and W&B projects by category; direct runners
@@ -104,6 +106,8 @@ def resolve_logger_factory(
         factory = make_aim_logger_factory(
             args, extra_hparams=model_hparams, run_metadata=run_metadata
         )
+    elif name == "none":
+        factory = NoOpLogger
     else:
         raise SystemExit(f"unknown --logger '{name}', expected one of {list(LOGGER_BACKENDS)}")
     if not model_names:

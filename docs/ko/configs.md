@@ -107,13 +107,14 @@ uv run python -m experiments.cli.exp experiments/configs/atari/dqn_breakout.yaml
 
 일반 `qnet`·`dpg`·`pg` 실행에서는 `eval_eps`로 평가 한 번의 episode 수를 지정한다
 (기본 20). `eval_num`은 전체 학습 중 주기적 평가의 목표 횟수이며, 정상 종료 시 최종
-평가는 별도로 수행한다. Sebulba 계열(`impala`·`apex_*`)의 `rollout/` 지표는 학습 중 행동 정책의 결과이며,
+평가는 별도로 수행한다. `eval_num: 0`이면 둘 다 하지 않는다. Sebulba 계열(`impala`·`apex_*`)의 `rollout/` 지표는 학습 중 행동 정책의 결과이며,
 별도의 frozen-policy 평가로 해석하지 않는다.
 
 | 지표                    | 의미                                                                                                                      |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `progress/env_steps`    | 평가와 자동 reset용 dummy 행을 제외한 실제 학습 transition 수                                                             |
 | `progress/update_steps` | 수행된 minibatch 업데이트 횟수. 같은 minibatch의 actor·critic 갱신은 한 번으로 센다.                                      |
+| `performance/*`         | 종료 시 한 번 기록하는 속도, 컴파일 횟수, 최대 메모리. [성능 측정](README.md#%EC%84%B1%EB%8A%A5-%EC%B8%A1%EC%A0%95) 참고  |
 | `time/elapsed_seconds`  | 학습 시작 이후 경과 시간. 학습 중 평가와 액터 스레드 종료는 포함하고, 환경 생성·모델 초기화·체크포인트 직렬화는 제외한다. |
 
 기존 그래프의 step 축은 유지한다. 일반 계열의 `steps` 예산은 vector worker의 slot 수로

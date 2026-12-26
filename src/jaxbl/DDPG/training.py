@@ -21,6 +21,7 @@ from jaxbl.core.bulk_training import (
     prepare_replay_batch,
     uses_bulk_pulse,
 )
+from jaxbl.core.performance import scheduled_compile
 from jaxbl.core.replay_protocol import DeviceReplayBuffer
 from jaxbl.core.rollout_stats import device_episode_step
 
@@ -187,42 +188,46 @@ class DPGTrainingLifecycle:
 
     # The host train_steps_count schedules the static update flags (and logging/checkpoints);
     # the device counter carried through the compiled update mirrors it for in-jit use.
+    # A reset is a static variant of its own, compiled when the schedule first reaches it.
     def _train_one_bulk_chunk(self, chunk_size, diagnostics):
         plan = self.agent._update_plan(self.agent.train_steps_count + 1, chunk_size, diagnostics)
+        resets = any(flags.reset for pattern, _ in plan for flags in pattern)
         self.agent.train_steps_count += chunk_size
         replay = self.agent.replay_buffer
         # The first sample retains the replay boundary's empty-buffer/argument validation.
         if isinstance(replay, DeviceReplayBuffer) and replay._sample_ready:
             obs_rms = self.agent._policy_update_obs_rms() if self.agent.obs_rms_norm else None
-            (
+            with scheduled_compile(resets):
                 (
-                    self.agent._train_state,
-                    self.agent._train_key,
-                    self.agent._update_count,
-                ),
-                replay.state,
-                replay._key,
-                (priorities, metrics, counts),
-            ) = self._compiled_replay_update(
-                (
-                    self.agent._train_state,
-                    self.agent._train_key,
-                    self.agent._update_count,
-                ),
-                replay.state,
-                replay._key,
-                None if obs_rms is None else obs_rms.stats,
-                None
-                if self.agent.reward_normalizer is None
-                else self.agent.reward_normalizer.stats,
-                plan,
-                chunk_size,
-            )
+                    (
+                        self.agent._train_state,
+                        self.agent._train_key,
+                        self.agent._update_count,
+                    ),
+                    replay.state,
+                    replay._key,
+                    (priorities, metrics, counts),
+                ) = self._compiled_replay_update(
+                    (
+                        self.agent._train_state,
+                        self.agent._train_key,
+                        self.agent._update_count,
+                    ),
+                    replay.state,
+                    replay._key,
+                    None if obs_rms is None else obs_rms.stats,
+                    None
+                    if self.agent.reward_normalizer is None
+                    else self.agent.reward_normalizer.stats,
+                    plan,
+                    chunk_size,
+                )
             return DPGTrainReport(metrics, counts, priorities)
         data = self._prepare_batch(
             self._sample_batch(chunk_size * self.agent.batch_size), chunk_size
         )
-        report = self.agent._train_on_bulk(data, plan)
+        with scheduled_compile(resets):
+            report = self.agent._train_on_bulk(data, plan)
         self._update_priorities(data, report)
         return report
 
@@ -230,7 +235,8 @@ class DPGTrainingLifecycle:
         self.agent.train_steps_count += 1
         flags = self.agent._update_flags(self.agent.train_steps_count, diagnostics)
         data = self._prepare_batch(self._sample_batch())
-        report = self.agent._train_on_batch(data, flags)
+        with scheduled_compile(flags.reset):
+            report = self.agent._train_on_batch(data, flags)
         self._update_priorities(data, report)
         return report
 

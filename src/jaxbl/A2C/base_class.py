@@ -20,14 +20,23 @@ from jaxbl.core.env_protocols import (
     vector_autoreset_mask,
 )
 from jaxbl.core.epoch_buffer import EpochBuffer
-from jaxbl.core.eval import _normalize_action_for_step, evaluate_policy, record_and_test
+from jaxbl.core.eval import (
+    _normalize_action_for_step,
+    eval_due,
+    evaluate_policy,
+    record_and_test,
+)
 from jaxbl.core.normalization import (
     RunningMeanStd,
     normalize_empirical_observation,
     observe_empirical_observations,
 )
 from jaxbl.core.replay_protocol import select_replay_device
-from jaxbl.core.rollout_stats import EpisodeTracker, device_episode_step
+from jaxbl.core.rollout_stats import (
+    DeviceEpisodeReports,
+    EpisodeTracker,
+    device_episode_step,
+)
 from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.core.training_session import TrainingSession
 from jaxbl.math.jax_utils import convert_normalized_obs
@@ -166,6 +175,25 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.setup_model()
             # Behavior-policy PRNG carry; drawn after model init so initial params are unchanged.
             self._action_key = next(self.key_seq)
+        if self._init_setup_model:
+            # Updates return arrays committed to the rollout's device. Starting committed keeps
+            # the first update from changing the signature of every compiled call.
+            (
+                self.actor_params,
+                self.critic_params,
+                self.actor_opt_state,
+                self.critic_opt_state,
+                self._action_key,
+            ) = jax.device_put(
+                (
+                    self.actor_params,
+                    self.critic_params,
+                    self.actor_opt_state,
+                    self.critic_opt_state,
+                    self._action_key,
+                ),
+                self.memory_device,
+            )
 
     def save_params(self, path):
         self.checkpoint_store.save(
@@ -414,6 +442,7 @@ class Actor_Critic_Policy_Gradient_Family:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        strict_compiles=False,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -430,6 +459,7 @@ class Actor_Critic_Policy_Gradient_Family:
             logger_factory=logger_factory,
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
+            strict_compiles=strict_compiles,
         )
 
     def learn_SingleEnv(self, ctx):
@@ -495,10 +525,10 @@ class Actor_Critic_Policy_Gradient_Family:
                 ctx.progress.update_steps += self._optimizer_updates_per_train_step()
                 self.lossque.append(loss)
 
-            if steps % ctx.eval_freq == 0:
+            if eval_due(steps, ctx.eval_freq):
                 eval_result = self.eval(ctx, steps)
 
-            if log_due and eval_result is not None and len(self.lossque) > 0:
+            if log_due and len(self.lossque) > 0:
                 ctx.pbar.set_description(self.description(eval_result))
             if log_due:
                 ctx.progress.log(ctx.logger_run, steps)
@@ -506,6 +536,7 @@ class Actor_Critic_Policy_Gradient_Family:
         ctx.progress.log(ctx.logger_run, steps)
 
     def learn_VectorizedEnv(self, ctx):
+        self.rollout_tracker = EpisodeTracker(ctx.logger_run.log_metric, ctx.log_interval)
         raw_obs = self.env.current_obs()
         device_rollout = self.memory_backend == "gpu" and isinstance(
             next(iter(raw_obs.values())), jax.Array
@@ -524,10 +555,10 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.memory_device,
             )
             transitions = no_transitions
-        completed_steps = []
-        completed_rows = []
+            reports = DeviceEpisodeReports(
+                self.rollout_tracker.record, self.worker_size, ctx.log_interval, self.memory_device
+            )
         self.lossque = deque(maxlen=10)
-        self.rollout_tracker = EpisodeTracker(ctx.logger_run.log_metric, ctx.log_interval)
         eval_result = None
         scores = np.zeros([self.worker_size], dtype=np.float64)
         eplens = np.zeros([self.worker_size], dtype=np.int32)
@@ -601,26 +632,11 @@ class Actor_Critic_Policy_Gradient_Family:
                     truncateds,
                     old_policy=old_policy,
                 )
-                completed_steps.append(steps)
-                completed_rows.append(completed)
+                reports.add(steps, completed)
                 if log_due or next_step is end:
-                    # Episode stats are only read when logging: one stack, one download.
-                    with jax.profiler.TraceAnnotation("rollout.metrics"):
-                        episode_rows, transition_count = jax.device_get(
-                            (jnp.stack(completed_rows), transitions)
-                        )
+                    # Episode stats are only read when logging: one download.
+                    ctx.progress.env_steps += int(reports.flush(transitions))
                     transitions = no_transitions
-                    ctx.progress.env_steps += int(transition_count)
-                    for time_idx, worker_idx in np.argwhere(episode_rows[..., 0]):
-                        row = episode_rows[time_idx, worker_idx]
-                        self.rollout_tracker.record(
-                            completed_steps[time_idx],
-                            episode_reward=float(row[1]),
-                            episode_length=int(row[2]),
-                            timeout=float(row[3]),
-                        )
-                    completed_steps.clear()
-                    completed_rows.clear()
             else:
                 autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
                 if isinstance(rewards, jax.Array):
@@ -681,10 +697,10 @@ class Actor_Critic_Policy_Gradient_Family:
                 actions = next_actions
                 old_policy = next_old_policy
 
-            if steps % ctx.eval_freq == 0:
+            if eval_due(steps, ctx.eval_freq):
                 eval_result = self.eval(ctx, steps)
 
-            if log_due and eval_result is not None and len(self.lossque) > 0:
+            if log_due and len(self.lossque) > 0:
                 ctx.pbar.set_description(self.description(eval_result))
             if log_due:
                 ctx.progress.log(ctx.logger_run, steps)

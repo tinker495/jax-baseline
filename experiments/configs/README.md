@@ -71,12 +71,13 @@ uv run python -m experiments.cli.exp experiments/configs/atari/dqn_breakout.yaml
 
 The format is the same for TensorBoard, Aim, and W&B. If the record cannot be saved, training does not start. In an installation without a Git repository or a lockfile, the record states that this information is missing.
 
-In regular `qnet`, `dpg`, and `pg` runs, `eval_eps` sets the number of episodes per evaluation (20 by default). `eval_num` is the target number of periodic evaluations over the whole training run, and a final evaluation runs separately when training ends normally. The `rollout/` metrics of the Sebulba families (`impala` and `apex_*`) come from the behavior policy during training. Do not read them as a separate evaluation of a frozen policy.
+In regular `qnet`, `dpg`, and `pg` runs, `eval_eps` sets the number of episodes per evaluation (20 by default). `eval_num` is the target number of periodic evaluations over the whole training run, and a final evaluation runs separately when training ends normally. `eval_num: 0` runs neither. The `rollout/` metrics of the Sebulba families (`impala` and `apex_*`) come from the behavior policy during training. Do not read them as a separate evaluation of a frozen policy.
 
 | Metric                  | Meaning                                                                                                                                                                                      |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `progress/env_steps`    | Actual training transitions, excluding evaluation and the dummy rows of automatic resets                                                                                                     |
 | `progress/update_steps` | Minibatch updates performed. Actor and critic updates on the same minibatch count once.                                                                                                      |
+| `performance/*`         | Speed, compile counts, and peak memory, logged once at the end; see [Measure performance](../../README.md#measure-performance)                                                               |
 | `time/elapsed_seconds`  | Time since training started. It includes evaluation during training and shutdown of the actor thread, and excludes environment creation, model initialization, and checkpoint serialization. |
 
 The step axis of existing plots is unchanged. The `steps` budget of the regular families counts vector worker slots and can include dummy rows. The budget of the Sebulba families counts learner iterations. To compare families, use whichever metric above fits the purpose.
