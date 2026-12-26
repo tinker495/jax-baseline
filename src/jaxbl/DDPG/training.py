@@ -191,7 +191,7 @@ class DPGTrainingLifecycle:
         replay = self.agent.replay_buffer
         if isinstance(replay, DeviceReplayBuffer):
             if not self._updates_compiled:
-                replay.require_rows()
+                replay.require_sampleable(self.agent.prioritized_replay_beta0)
                 self._compile_replay_updates()
             (
                 (

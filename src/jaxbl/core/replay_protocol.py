@@ -78,7 +78,7 @@ class DeviceReplayBuffer(ReplayBuffer, Protocol):
     _key: Any
     _pending: Any
 
-    def require_rows(self) -> None:
+    def require_sampleable(self, beta: float) -> None:
         ...
 
     def compile_batch_sizes(self, batch_sizes: Iterable[int], beta: float = 0.4) -> None:

@@ -320,14 +320,19 @@ class FlashbaxReplayBuffer:
         )
 
     def sample(self, batch_size: int, beta=0.4):
-        if batch_size < 1 or not 0 <= beta <= 1:
-            raise ValueError("batch_size must be positive and beta must be in [0, 1]")
-        self.require_rows()
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        self.require_sampleable(beta)
         self._key, batch = self._sample_compiled(self.state, self._key, batch_size, beta)
         return batch
 
-    def require_rows(self):
-        """Raise while the replay is empty. It never empties again, so it asks the device once."""
+    def require_sampleable(self, beta):
+        """Raise for an invalid ``beta`` or an empty replay, before any compiled sampling.
+
+        The replay never empties again, so the device is asked for its size only once.
+        """
+        if self.priority is not None and not 0 <= beta <= 1:
+            raise ValueError("beta must be in [0, 1]")
         if self._sample_ready:
             return
         if len(self) == 0:
