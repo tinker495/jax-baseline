@@ -160,6 +160,11 @@ class FlashbaxReplayBuffer:
             self._key = jax.random.PRNGKey(self.seed)
             self._all_active = jnp.ones(self.worker_size, dtype=bool)
             self._not_truncated = jnp.zeros(self.worker_size, dtype=bool)
+        # Compiled calls return arrays committed to the device. Starting committed keeps the
+        # first add and sample from changing the signature of every later call.
+        self.state, self._pending, self._key = jax.device_put(
+            (self.state, self._pending, self._key), self.device
+        )
         self._sample_ready = False
 
     def __len__(self):
@@ -315,14 +320,34 @@ class FlashbaxReplayBuffer:
         )
 
     def sample(self, batch_size: int, beta=0.4):
-        if batch_size < 1 or not 0 <= beta <= 1:
-            raise ValueError("batch_size must be positive and beta must be in [0, 1]")
-        if not self._sample_ready:
-            if len(self) == 0:
-                raise ValueError("Cannot sample from empty replay")
-            self._sample_ready = True
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        self.require_sampleable(beta)
         self._key, batch = self._sample_compiled(self.state, self._key, batch_size, beta)
         return batch
+
+    def require_sampleable(self, beta):
+        """Raise for an invalid ``beta`` or an empty replay, before any compiled sampling.
+
+        The replay never empties again, so the device is asked for its size only once.
+        """
+        if self.priority is not None and not 0 <= beta <= 1:
+            raise ValueError("beta must be in [0, 1]")
+        if self._sample_ready:
+            return
+        if len(self) == 0:
+            raise ValueError("Cannot sample from empty replay")
+        self._sample_ready = True
+
+    def compile_batch_sizes(self, batch_sizes, beta=0.4):
+        """Compile ``sample`` and ``update_priorities`` for these batch sizes, without a draw."""
+        for size in batch_sizes:
+            self._sample_compiled.lower(self.state, self._key, size, beta).compile()
+            if self.priority is not None:
+                indexes, priorities = jax.device_put(
+                    (np.zeros(size, dtype=np.int32), np.zeros(size, dtype=np.float32)), self.device
+                )
+                self._update_compiled.lower(self.state, indexes, priorities).compile()
 
     def _sample(self, state, key, batch_size, beta):
         key, sample_key = jax.random.split(key)
@@ -338,17 +363,9 @@ class FlashbaxReplayBuffer:
         sampled_priorities = sum_tree.get_batch(state.sum_tree_state, indexes)
         if self.prediction_depth is not None:
             batch = self._sample_sequence(state, batch)
-            minimum = jnp.min(sampled_priorities)
-        else:
-            # ponytail: O(capacity) minimum normalizes IS weights over the whole buffer;
-            # use a min tree if prioritized replay profiling makes this significant.
-            leaves = state.sum_tree_state.nodes[2**state.sum_tree_state.tree_depth - 1 :][
-                : self.max_size
-            ]
-            minimum = jnp.min(jnp.where(leaves > 0, leaves, jnp.inf))
         return key, {
             **batch,
-            "weights": (minimum / sampled_priorities) ** beta,
+            "weights": (jnp.min(sampled_priorities) / sampled_priorities) ** beta,
             "indexes": indexes,
         }
 

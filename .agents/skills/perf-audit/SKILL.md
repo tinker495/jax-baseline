@@ -91,7 +91,7 @@ A run that raises, such as on an implicit transfer, writes no report.
 ## Check the hot-path rules of AGENTS.md
 
 1. `--strict_transfers` passes on the target accelerator: no implicit transfer.
-1. `--strict_compiles` passes. SPR and BBF compile a new variant at a scheduled reset or horizon change; that is expected, so read the list instead of failing the run. Checkpointed training (`--use_checkpointing`, TD7) can compile when the length of its training pulse changes.
+1. `--strict_compiles` passes. A scheduled parameter reset (`--scaled_by_reset`, BBF) and a change of BBF's return horizon compile a new variant; that is expected, so read the list instead of failing the run.
 1. A profiled window past warmup shows no eager operations among the compiled functions, and each remaining copy has a reason. `--trace_transfers` gives its place and count.
 1. Throughput did not drop. Fewer copies or dispatches alone do not prove an improvement.
 

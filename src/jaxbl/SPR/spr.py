@@ -1,6 +1,5 @@
 from collections.abc import Callable, Sequence
 from copy import deepcopy
-from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -229,20 +228,9 @@ class SPR(Q_Network_Family):
         """Shrink-and-perturb period, or ``None`` without resets."""
         return self.soft_reset_freq if self._resets else None
 
-    def _scheduled_resets(self, first_update, updates):
-        """Indexes, within updates numbered ``first_update...``, that shrink-and-perturb."""
-        period = self._reset_period
-        return tuple(
-            index for index in range(updates) if period and (first_update + index) % period == 0
-        )
-
     def _return_schedule(self, steps):
         """n-step length and discount of the returns at update ``steps``."""
         return self.n_step, self.gamma
-
-    def _return_horizon(self, first_update):
-        """Static bound on the n-step length of a chunk that starts at ``first_update``."""
-        return self.n_step
 
     def _compile_common_functions(self):
         super()._compile_common_functions()
@@ -258,7 +246,12 @@ class SPR(Q_Network_Family):
         return data["actions"].shape[0] // self.batch_size
 
     def _train_on_batch(self, data, context):
-        if context.collect_diagnostics:
+        return self._train_on_bulk(data, (context,))
+
+    def _train_on_bulk(self, data, contexts):
+        # One call runs the whole chunk: schedule from its first update, probe on its last.
+        first, last = contexts[0], contexts[-1]
+        if last.collect_diagnostics:
             # The churn probe reuses the device copy of the observations the update consumes.
             data = {**data, "obses": jax.device_put(data["obses"])}
         online_before, target_before = self.params, self.target_params
@@ -266,24 +259,18 @@ class SPR(Q_Network_Family):
             *self._run_update(
                 self._compiled_update,
                 data,
-                diagnostics=context.diagnostics,
-                resets=self._scheduled_resets(context.train_steps_count, self._updates_in(data)),
-                horizon=self._return_horizon(context.train_steps_count),
-            )
+                diagnostics=first.diagnostics,
+                resets=tuple(index for index, context in enumerate(contexts) if context.reset),
+                horizon=self._return_horizon(first.train_steps_count),
+            ),
+            update_count=len(contexts),
         )
-        if context.collect_diagnostics:
+        if last.collect_diagnostics:
             result.report.metrics.update(
                 self._compiled_action_churn(
                     online_before, target_before, self.params, self.target_params, data["obses"]
                 )
             )
-        return result
-
-    def _train_on_bulk(self, data, contexts):
-        # One call runs the whole chunk: schedule from its first update, probe on its last.
-        context = replace(contexts[0], collect_diagnostics=contexts[-1].collect_diagnostics)
-        result = self._train_on_batch(data, context)
-        result.report.update_count = len(contexts)
         return result
 
     def _action_churn(self, online_before, target_before, online_after, target_after, obses):

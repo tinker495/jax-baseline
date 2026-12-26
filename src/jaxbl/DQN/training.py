@@ -3,8 +3,9 @@
 Centralises replay sampling, reward normalization, PER priority updates, and metric/histogram logging
 behind a single training-lifecycle object. Algorithms keep their JIT-compiled
 tuple returns and translate them into a lifecycle result on the Python side via
-`_train_on_batch`. Environment rollout and the checkpoint training pulse live in
-`jaxbl.core.rollout`.
+`_train_on_batch`. Every update program but the scheduled resets is compiled before the
+first update that can need it. Environment rollout and the checkpoint training pulse live
+in `jaxbl.core.rollout`.
 """
 
 from dataclasses import dataclass, field, replace
@@ -13,26 +14,28 @@ import jax
 
 from jaxbl.core.bulk_training import (
     bulk_chunk_schedule,
-    bulk_train_hook,
+    bulk_chunk_sizes,
     host_priority_values,
-    make_train_contexts,
     prepare_replay_batch,
+    rehearsal,
+    resize_batch,
     uses_bulk_pulse,
 )
+from jaxbl.core.replay_protocol import DeviceReplayBuffer
 
 
 @dataclass(frozen=True)
 class QNetTrainContext:
-    """Context passed to an algorithm-specific Q-Net train step."""
+    """Host-side schedule of one update, passed to the algorithm-specific train step."""
 
-    steps: int
     train_steps_count: int
-    gradient_steps: int
     # True for every update of a pulse whose report is logged: diagnostic-only metrics are
     # compiled out of the others.
     diagnostics: bool = False
     # True only for the last train call of a logged pulse (SPR action-churn probe).
     collect_diagnostics: bool = False
+    # Shrink-and-perturb the parameters after this update (SPR family).
+    reset: bool = False
 
 
 @dataclass
@@ -93,6 +96,8 @@ class QNetTrainingLifecycle:
 
     def __init__(self, agent):
         self.agent = agent
+        # Return horizons whose update programs are compiled.
+        self._compiled_horizons: set[int] = set()
 
     def train(self, steps, gradient_steps, logger_run=None, log_interval=None):
         if gradient_steps <= 0:
@@ -101,77 +106,87 @@ class QNetTrainingLifecycle:
         interval = self.agent.log_interval if log_interval is None else log_interval
         # Same gate as _log_report, decided once per pulse before any update runs.
         log_due = bool(logger_run and steps - self.agent._last_log_step >= interval)
-        if self._uses_bulk_pulse(gradient_steps):
-            report = self._train_one_pulse(steps, gradient_steps, log_due)
-        else:
-            reports = []
-            for index in range(gradient_steps):
-                reports.append(
-                    self._train_one_batch(
-                        steps, gradient_steps, log_due, log_due and index == gradient_steps - 1
-                    )
-                )
-
-            report = self.agent._aggregate_train_reports(reports)
+        chunk_sizes = (
+            bulk_chunk_schedule(self.agent, gradient_steps)
+            if uses_bulk_pulse(self.agent)
+            else (None,) * gradient_steps
+        )
+        last = len(chunk_sizes) - 1
+        report = self.agent._aggregate_train_reports(
+            [
+                self._train_one_chunk(chunk_size, log_due, log_due and index == last)
+                for index, chunk_size in enumerate(chunk_sizes)
+            ]
+        )
 
         self._log_report(report, steps, logger_run, log_interval)
         return report.loss
 
-    def _uses_bulk_pulse(self, gradient_steps):
-        return uses_bulk_pulse(self.agent, gradient_steps)
-
-    def _train_one_batch(self, steps, gradient_steps, diagnostics, collect_diagnostics):
-        self.agent.train_steps_count += 1
-        data = self._prepare_batch(self.agent._sample_batch())
-        context = QNetTrainContext(
-            steps=steps,
-            train_steps_count=self.agent.train_steps_count,
-            gradient_steps=gradient_steps,
-            diagnostics=diagnostics,
-            collect_diagnostics=collect_diagnostics,
-        )
-        result = self._normalise_train_result(self.agent._train_on_batch(data, context))
-        self._update_priorities(data, result)
-        return result.report
-
-    def _train_one_pulse(self, steps, gradient_steps, log_due):
-        """Run chunked bulk updates.
+    def _train_one_chunk(self, chunk_size, diagnostics, collect_diagnostics):
+        """Train on one replay sample; ``None`` stands for a single update outside bulk mode.
 
         Bulk mode is a throughput path: one replay sample is split into mini-updates,
         then PER priorities are written back once for the sampled chunk.
         """
-        train_on_bulk = bulk_train_hook(self.agent)
+        agent = self.agent
+        first = agent.train_steps_count + 1
+        agent.train_steps_count += chunk_size or 1
+        reset_period = agent._reset_period
+        contexts = [
+            QNetTrainContext(
+                train_steps_count=step,
+                diagnostics=diagnostics,
+                collect_diagnostics=collect_diagnostics and step == agent.train_steps_count,
+                reset=reset_period is not None and step % reset_period == 0,
+            )
+            for step in range(first, agent.train_steps_count + 1)
+        ]
+        data = agent._sample_batch(len(contexts) * agent.batch_size)
+        horizon = agent._return_horizon(first)
+        if horizon not in self._compiled_horizons:
+            # After the first update, only the annealed horizon of BBF brings in new programs.
+            self._compile_updates(data, first)
+            self._compiled_horizons.add(horizon)
+        data = self._prepare_batch(data, chunk_size)
+        result = self._run_update(data, contexts, chunk_size)
+        self._update_priorities(data, result)
+        return result.report
 
-        reports = []
-        remaining = int(gradient_steps)
-        for chunk_size in bulk_chunk_schedule(self.agent, gradient_steps):
-            contexts = make_train_contexts(
-                self.agent,
-                QNetTrainContext,
-                steps,
-                chunk_size,
-                gradient_steps=chunk_size,
-                diagnostics=log_due,
-            )
-            contexts = (
-                *contexts[:-1],
-                replace(contexts[-1], collect_diagnostics=log_due and remaining == chunk_size),
-            )
-            data = self._prepare_batch(
-                self.agent._sample_batch(chunk_size * self.agent.batch_size), chunk_size
-            )
-            result = self._normalise_train_result(train_on_bulk(data, contexts))
-            self._update_priorities(data, result)
-            reports.append(result.report)
-            remaining -= chunk_size
+    def _run_update(self, data, contexts, chunk_size):
+        return self._normalise_train_result(
+            self.agent._train_on_batch(data, contexts[0])
+            if chunk_size is None
+            else self.agent._train_on_bulk(data, contexts)
+        )
 
-        while remaining > 0:
-            reports.append(
-                self._train_one_batch(steps, gradient_steps, log_due, log_due and remaining == 1)
-            )
-            remaining -= 1
+    def _compile_updates(self, data, first_update):
+        """Rehearse, on a replay sample, every program that updates from ``first_update`` can run.
 
-        return self.agent._aggregate_train_reports(reports)
+        Pulses vary in length, so the first use of a chunk size can come at any point of the
+        run, long after warmup.
+        """
+        agent = self.agent
+        chunk_sizes = bulk_chunk_sizes(agent) if uses_bulk_pulse(agent) else (None,)
+        if isinstance(agent.replay_buffer, DeviceReplayBuffer):
+            agent.replay_buffer.compile_batch_sizes(
+                [(chunk_size or 1) * agent.batch_size for chunk_size in chunk_sizes],
+                *((agent.prioritized_replay_beta0,) if agent.prioritized_replay else ()),
+            )
+        with rehearsal(agent):
+            for diagnostics in (False, True):
+                for chunk_size in chunk_sizes:
+                    updates = chunk_size or 1
+                    batch = self._prepare_batch(
+                        resize_batch(data, updates * agent.batch_size), chunk_size
+                    )
+                    context = QNetTrainContext(first_update, diagnostics)
+                    report = self._run_update(batch, [context] * updates, chunk_size).report
+                    last = report
+                    if diagnostics:
+                        context = replace(context, collect_diagnostics=True)
+                        last = self._run_update(batch, [context] * updates, chunk_size).report
+                # The last report of a logged pulse can carry metrics that the others lack.
+                agent._aggregate_train_reports([report, report, last])
 
     def _prepare_batch(self, data, chunk_size=None):
         return prepare_replay_batch(
