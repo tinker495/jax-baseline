@@ -1,13 +1,12 @@
 """Device-resident replay with Flashbax storage, sampling and priority trees."""
 
-import dataclasses
 from math import prod
 
 import flashbax
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flashbax.buffers import prioritised_trajectory_buffer, sum_tree, trajectory_buffer
+from flashbax.buffers import sum_tree, trajectory_buffer
 
 from jaxbl.core.replay_protocol import LocalReplayNeed, SelfPredictionReplayNeed
 
@@ -17,21 +16,29 @@ MAX_STAGED_STEPS = 64
 MAX_STAGED_BYTES = 64 * 2**20
 
 
-def _resum_paths(tree, leaf_indexes, valid):
-    """Rewrite the ancestors of written leaves as exact sums of their children.
+def _set_priorities(tree, indexes, priorities, valid):
+    """Set leaves of the sum tree and rewrite their ancestors as exact sums of their children.
 
     Flashbax propagates priority *deltas* up the sum tree in float32, so internal sums drift
     from their leaves. A root above the true total lets sampling land on empty
     (zero-priority) slots, whose importance weight is infinite. Recomputing every touched
-    path after each write keeps all internal nodes equal to the sum of their children.
+    path instead keeps all internal nodes equal to the sum of their children. It also runs
+    without a loop: a GPU synchronizes with the host at every iteration of one.
     """
-    nodes = tree.nodes
     first_leaf = 2**tree.tree_depth - 1
-    node = jnp.where(valid, leaf_indexes, 0) + first_leaf
+    nodes = tree.nodes.at[jnp.where(valid, indexes + first_leaf, tree.nodes.size)].set(
+        priorities, mode="drop"
+    )
+    node = jnp.where(valid, indexes, 0) + first_leaf
     for _ in range(tree.tree_depth):
         node = (node - 1) // 2
         nodes = nodes.at[node].set(nodes[2 * node + 1] + nodes[2 * node + 2])
-    return tree.replace(nodes=nodes)
+    return tree.replace(
+        nodes=nodes,
+        max_recorded_priority=jnp.maximum(
+            jnp.max(jnp.where(valid, priorities, 0)), tree.max_recorded_priority
+        ),
+    )
 
 
 def _stratified_indexes(tree, key, batch_size):
@@ -412,13 +419,8 @@ class FlashbaxReplayBuffer:
         )
         if self.priority is not None:
             tree = state.sum_tree_state
-            tree = sum_tree.set_batch_bincount(
-                tree,
-                jnp.where(keep, indexes, tree.nodes.size + 1),
-                jnp.where(keep, tree.max_recorded_priority, 0),
-            )
             state = state.replace(
-                sum_tree_state=_resum_paths(tree, indexes, keep),
+                sum_tree_state=_set_priorities(tree, indexes, tree.max_recorded_priority, keep),
                 running_index=state.running_index + count,
             )
         return state.replace(
@@ -515,16 +517,13 @@ class FlashbaxReplayBuffer:
     def _update_priorities(self, state, indexes, priorities):
         assert self.priority is not None
         indexes = indexes.reshape(-1).astype(jnp.int32)
-        state = prioritised_trajectory_buffer.set_priorities(
-            state,
-            indexes,
-            jnp.abs(priorities.reshape(-1).astype(jnp.float32)) + self.priority.eps,
-            self.priority.alpha,
-            self.device.platform,
-        )
-        return dataclasses.replace(
-            state,
-            sum_tree_state=_resum_paths(
-                state.sum_tree_state, indexes, jnp.ones(indexes.shape, dtype=bool)
-            ),
+        priorities = jnp.abs(priorities.reshape(-1).astype(jnp.float32)) + self.priority.eps
+        return state.replace(
+            sum_tree_state=_set_priorities(
+                state.sum_tree_state,
+                indexes,
+                # Zero stays zero, also with an exponent of zero.
+                jnp.where(priorities == 0, 0, priorities**self.priority.alpha),
+                jnp.ones(indexes.shape, dtype=bool),
+            )
         )
