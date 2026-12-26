@@ -71,11 +71,18 @@ class PrioritizedReplayBuffer(ReplayBuffer, Protocol):
 
 @runtime_checkable
 class DeviceReplayBuffer(ReplayBuffer, Protocol):
-    """Device-resident replay supporting fused compiled add/sample/priority steps."""
+    """Device-resident replay supporting fused compiled add/sample/priority steps.
+
+    ``add`` may hold host transitions back to insert several at once. Reading ``state`` or
+    calling ``flush`` inserts them, so batching never changes what a reader sees.
+    """
 
     state: Any
     _key: Any
     _pending: Any
+
+    def flush(self) -> None:
+        ...
 
     def require_sampleable(self, beta: float) -> None:
         ...
