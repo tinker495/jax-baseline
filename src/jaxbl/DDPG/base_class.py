@@ -9,7 +9,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.core.checkpoint import make_checkpoint_scaffold, snapshot_pytree
 from jaxbl.core.checkpoint_state import CheckpointState
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
@@ -30,6 +29,7 @@ from jaxbl.core.rollout import ActionSelection, CheckpointTrainPulse, RolloutSpe
 from jaxbl.core.rollout_stats import EpisodeTracker
 from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.core.training_session import TrainingSession, off_policy_loop
+from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.DDPG.metrics import stochastic_actor_metrics
 from jaxbl.DDPG.training import DPGTrainingLifecycle, DPGTrainReport
 from jaxbl.math.metrics import MetricTotals, reduce_metrics
@@ -85,7 +85,6 @@ class Deterministic_Policy_Gradient_Family:
     _get_actions: Callable[..., tuple]
     _get_eval_actions: Callable[..., jax.Array]
 
-    supports_bulk_training = True
     # Actor updates on 1-based update steps where (step - offset) % period == 0.
     _actor_schedule = (1, 0)
 
@@ -100,7 +99,7 @@ class Deterministic_Policy_Gradient_Family:
         buffer_size=50000,
         train_freq=1,
         gradient_steps=1,
-        max_bulk_updates_per_pulse=32,
+        max_updates_per_chunk=32,
         batch_size=32,
         n_step=1,
         learning_starts=1000,
@@ -152,7 +151,7 @@ class Deterministic_Policy_Gradient_Family:
         self.learning_starts = learning_starts
         self.train_freq = train_freq
         self.gradient_steps = gradient_steps
-        self.max_bulk_updates_per_pulse = max_bulk_updates_per_pulse
+        self.max_updates_per_chunk = max_updates_per_chunk
         self.prioritized_replay = prioritized_replay
         self.prioritized_replay_eps = prioritized_replay_eps
         self.batch_size = batch_size
@@ -222,7 +221,6 @@ class Deterministic_Policy_Gradient_Family:
             )
         self._compiled_actions = jax.jit(self._get_actions)
         self._compiled_eval_actions = jax.jit(self._get_eval_actions)
-        self._compiled_update = jax.jit(self._counted_update, static_argnums=2)
         self._compiled_updates = jax.jit(self._planned_updates, static_argnums=2)
 
         self.eval_snapshot = None
@@ -544,7 +542,7 @@ class Deterministic_Policy_Gradient_Family:
             priorities = priorities.reshape(-1)
         return carry, (priorities, *reduce_metrics(metrics, metric_counts))
 
-    def _run_update(self, compiled, data, schedule):
+    def _train_chunk(self, data, plan):
         # The lifecycle already placed the batch on device; `indexes` only feeds the
         # host-side priority write-back.
         batch = {name: value for name, value in data.items() if name != "indexes"}
@@ -555,14 +553,10 @@ class Deterministic_Policy_Gradient_Family:
                 metrics,
                 metric_counts,
             ),
-        ) = compiled((self._train_state, self._train_key, self._update_count), batch, schedule)
+        ) = self._compiled_updates(
+            (self._train_state, self._train_key, self._update_count), batch, plan
+        )
         return DPGTrainReport(metrics, metric_counts, priorities)
-
-    def _train_on_batch(self, data, flags):
-        return self._run_update(self._compiled_update, data, flags)
-
-    def _train_on_bulk(self, data, plan):
-        return self._run_update(self._compiled_updates, data, plan)
 
     def _aggregate_train_reports(self, reports):
         if len(reports) == 1:

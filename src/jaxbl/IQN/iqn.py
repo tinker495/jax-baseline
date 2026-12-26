@@ -20,7 +20,6 @@ from jaxbl.optim import optimizer_metrics
 
 class IQN(Q_Network_Family):
     _run_name = "IQN"
-    supports_bulk_training = True
     _uses_rng = True
 
     def __init__(

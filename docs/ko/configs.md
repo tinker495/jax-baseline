@@ -44,7 +44,7 @@ Aim의 experiment와 W&B의 project도 `category`를 사용하므로 같은 카�
 ## 학습 효율을 우선하는 YAML 설계
 
 이 디렉터리의 학습용 YAML은 **실험 목적과 학습 품질을 유지하면서, 지원되는 실행 경로에서
-학습 효율을 최대화하는 기본 설정**으로 설계해야 한다. 충분한 로그 간격, 벌크 학습,
+학습 효율을 최대화하는 기본 설정**으로 설계해야 한다. 충분한 로그 간격, update chunking,
 체크포인팅을 적극 활용해 반복적인 dispatch·CPU↔GPU 동기화·파일 I/O 비용을 줄인다.
 새 설정을 추가하거나 기존 설정을 수정할 때 다음 기준을 적용한다.
 
@@ -54,11 +54,17 @@ Aim의 experiment와 W&B의 project도 `category`를 사용하므로 같은 카�
   이 환경에서 `1000` 같은 작은 기본값은 매 vector step마다 로깅을 유발한다.
   필요한 관측 해상도를 유지하는 충분한 간격을 선택해 상세 진단과 host 전송이
   매번 발생하지 않도록 한다. 디버깅용 짧은 간격은 실행 override로 지정한다.
-- **벌크 학습**: 지원하는 알고리즘에서는 `train_freq`, `gradient_steps`,
-  `max_bulk_updates_per_pulse`를 함께 설계해 여러 update가 compiled pulse로 실행되게 한다.
+- **학습 일정**: `train_freq`, `gradient_steps`, worker 수와 체크포인팅이 언제 몇 번 학습할지를
+  정한다. 한 번에 여러 update를 실행하도록 함께 설계한다.
   환경 상호작용 대비 update 수, actor·target 갱신 주기와 메모리 한도를 확인한다.
   update 비율이 같아도 학습을 모아서 실행하면 행동 정책이 갱신되는 시점은 달라질 수 있다.
-  따라서 chunk 크기를 무조건 키우지 않고 처리량·메모리·학습 성능으로 결정한다.
+  따라서 무조건 많이 모으지 않고 처리량·메모리·학습 성능으로 결정한다.
+- **Update chunking**: `max_updates_per_chunk`(기본 32)는 예정된 update 중 몇 개까지 JIT 호출
+  하나에 담을지 정한다. 학습 시점과 총 update 수는 바뀌지 않는다. 값을 키우면 dispatch가 줄지만
+  컴파일 시간이 늘고, CPU replay에서는 업로드당 메모리와 PER priority 반환 지연도 커진다.
+- **Replay batching**: 별도 옵션이 없다. CPU replay는 chunk 전체의 minibatch를 한 번에 뽑아
+  업로드한다. GPU replay는 JIT 안에서 update마다 minibatch 하나를 뽑고, CPU 환경의 transition은
+  다음에 replay를 읽기 전까지 모아 순서대로 적재한다. 모으기 위해 학습을 늦추지 않는다.
 - **체크포인팅**: 지원하는 `dpg`·`qnet` 설정에서는 `use_checkpointing: true`로
   episode 단위 수집과 학습 pulse를 묶는 경로를 우선 검토한다.
   여기서 체크포인팅은 TD7식 행동 정책 snapshot과 학습 스케줄이며, 모델 파일 저장 주기와는
@@ -73,8 +79,14 @@ Aim의 experiment와 W&B의 project도 `category`를 사용하므로 같은 카�
 
 현재 mjlab의 [FlashSAC G1 설정](../../experiments/configs/mjlab/flashsac_mjlab_g1.yaml)은 충분한 로그 간격과 GPU replay,
 vector step당 두 update를 사용한다. [MuJoCo FlashSAC 설정](../../experiments/configs/mujoco/flashsac_humanoid.yaml)은
-32-step 수집 후 32-update 벌크 학습을 사용하며, 정책 갱신 지연을 주석으로 명시한다.
+32-step 수집 후 32개 update를 chunk 하나로 실행하며, 정책 갱신 지연을 주석으로 명시한다.
 이 값들은 해당 실험의 예시이며 모든 환경에 대한 최적값을 보장하지 않는다.
+
+### 이름이 바뀐 옵션
+
+YAML·CLI·생성자 인자의 `max_bulk_updates_per_pulse`는 `max_updates_per_chunk`로 바뀌었다.
+값과 기본값의 의미는 같으므로 키 이름만 바꾸면 된다. 기존 이름은 받지 않으며 실행기가
+`unrecognized arguments` 오류로 멈춘다.
 
 상속되는 `base`와 variant override를 포함한 최종 실행 인자를 `--dry-run`으로 확인한다.
 처리량·학습 성능 측정 기록은 Git에서 제외된 `runs/`에 보관한다.

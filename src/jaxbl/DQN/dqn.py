@@ -14,7 +14,6 @@ from jaxbl.optim import optimizer_metrics
 
 class DQN(Q_Network_Family):
     _run_name = "DQN"
-    supports_bulk_training = True
 
     def __init__(self, env_builder: callable, model_builder_maker, **kwargs):
         super().__init__(env_builder, model_builder_maker, **kwargs)

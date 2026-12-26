@@ -37,8 +37,8 @@
 ## 실험 설정
 
 - `log_interval`을 명시하고 worker 수와 runner의 step 단위에 맞춥니다. 디버깅용 짧은 간격을 기본값으로 남기지 않습니다.
-- 지원하는 알고리즘에서는 `train_freq`, `gradient_steps`, `max_bulk_updates_per_pulse`를 함께 조정해 벌크 학습을 활용합니다.
-- TD7식 체크포인팅을 지원하면 `use_checkpointing: true`를 먼저 검토합니다. 체크포인팅과 벌크 학습을 모두 쓰지 않으면 이유를 YAML 주석에 남깁니다.
+- `dpg`·`qnet`에서는 `train_freq`와 `gradient_steps`를 함께 조정해 한 번에 여러 update를 학습합니다. `max_updates_per_chunk`는 그중 몇 개를 JIT 호출 하나에 담을지만 정하며 학습 시점과 횟수를 바꾸지 않습니다.
+- TD7식 체크포인팅을 지원하면 `use_checkpointing: true`를 먼저 검토합니다. 체크포인팅도 쓰지 않고 한 번에 여러 update를 학습하지도 않으면 이유를 YAML 주석에 남깁니다.
 - 처리량을 높이려고 update 수, 학습 예산, 평가 의미를 몰래 바꾸지 않습니다.
 - `uv run python -m experiments.cli.exp experiments/configs/<category>/<name>.yaml --dry-run`으로 최종 인자를 확인합니다. `--dry-run`은 처리량이나 학습 성능을 검증하지 않습니다.
 - 측정 기록은 Git에서 제외된 `runs/`에 보관하고, 측정하지 않은 값을 최적값이라고 적지 않습니다.

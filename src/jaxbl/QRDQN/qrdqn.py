@@ -21,7 +21,6 @@ from jaxbl.optim import optimizer_metrics
 
 class QRDQN(Q_Network_Family):
     _run_name = "QRDQN"
-    supports_bulk_training = True
 
     def __init__(
         self,

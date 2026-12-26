@@ -8,12 +8,12 @@ import jax
 import jax.numpy as jnp
 import optax
 
-from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.core.replay_protocol import (
     PriorityNeed,
     SelfPredictionReplayNeed,
     require_replay_factory,
 )
+from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.DQN.base_class import Q_Network_Family, device_update_count
 from jaxbl.DQN.training import QNetTrainResult
 from jaxbl.math.distributional import (
@@ -81,8 +81,7 @@ def scan_with_resets(body, carry, xs, resets):
 
 class SPR(Q_Network_Family):
     _run_name = "SPR"
-    supports_bulk_training = True
-    flat_bulk_batches = True
+    flat_chunks = True
     _uses_rng = True
     # Share of fresh weights a reset mixes in outside the Q-head, which it fully redraws.
     _reset_share = 0.2
@@ -246,10 +245,7 @@ class SPR(Q_Network_Family):
         # `_train_step` scans every batch_size slice of `data` as its own update.
         return data["actions"].shape[0] // self.batch_size
 
-    def _train_on_batch(self, data, context):
-        return self._train_on_bulk(data, (context,))
-
-    def _train_on_bulk(self, data, contexts):
+    def _train_chunk(self, data, contexts):
         # One call runs the whole chunk: schedule from its first update, probe on its last.
         first, last = contexts[0], contexts[-1]
         if last.collect_diagnostics:

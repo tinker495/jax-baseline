@@ -24,7 +24,6 @@ from jaxbl.optim import optimizer_metrics
 
 class C51(Q_Network_Family):
     _run_name = "C51"
-    supports_bulk_training = True
 
     def __init__(
         self,

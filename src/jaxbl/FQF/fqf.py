@@ -20,7 +20,6 @@ from jaxbl.optim import OptimizerFactory, optimizer_metrics, require_optimizer_f
 
 class FQF(Q_Network_Family):
     _run_name = "FQF"
-    supports_bulk_training = True
     _uses_rng = True
 
     def __init__(
