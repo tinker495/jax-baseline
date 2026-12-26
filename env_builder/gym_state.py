@@ -245,7 +245,11 @@ def _preserve_mujoco(env: "MujocoEnv") -> Iterator[None]:
     finally:
         if _copy_model_function()(model._address, saved_model._address) != model._address:
             raise RuntimeError("MuJoCo failed to restore the existing model buffer")
+        # mj_copyData clears the destination's thread pool pointer. Losing it would leak the
+        # worker threads of an environment that called mju_threadpool.
+        threadpool = data.threadpool
         mj_copyData(data, model, saved_data)
+        data.threadpool = threadpool
 
 
 class GymStateWrapper(gym.Wrapper):
@@ -272,8 +276,8 @@ class GymStateWrapper(gym.Wrapper):
             if isinstance(env.unwrapped, NativeMujocoEnv):
                 self._mujoco = env.unwrapped
         if self._mujoco is not None and self._native_context is None:
-            if version("mujoco") != "3.8.1":
-                raise ValueError("Training-env evaluation requires MuJoCo 3.8.1")
+            if version("mujoco") != "3.11.0":
+                raise ValueError("Training-env evaluation requires MuJoCo 3.11.0")
             if self._mujoco.model.nplugin:
                 raise ValueError("MuJoCo plugins require an environment-owned evaluation_context")
             _copy_model_function()

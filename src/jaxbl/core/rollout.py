@@ -146,6 +146,27 @@ class RolloutEngine:
         self.spec.bind_loss_window(lossque)
         return lossque
 
+    def _store_single_step(self, *transition):
+        # A device simulator with one worker returns a host reward and flags beside device
+        # observations. A host replay takes the whole row through one explicit download.
+        if self.spec.memory_device is None and isinstance(
+            next(iter(transition[0].values())), jax.Array
+        ):
+            transition = jax.device_get(transition)
+        self.spec.replay_buffer.add(*transition)
+
+    def _collect_vector_step(self, obs, action):
+        """Collect the pending vector step as host arrays for the host loops and their replay.
+
+        A device simulator's step leaves the device here, in one explicit download. Returns
+        ``(obs, action, rewards, next_obses, terminateds, truncateds, autoreset)``.
+        """
+        env = self.spec.env
+        next_obses, rewards, terminateds, truncateds, infos = env.get_result()
+        autoreset = vector_autoreset_mask(env, terminateds, truncateds, infos)
+        step = (obs, action, rewards, next_obses, terminateds, truncateds, autoreset)
+        return jax.device_get(step) if isinstance(rewards, jax.Array) else step
+
     def learn_single_env(self, pbar, callback=None, log_interval=1000):
         spec = self.spec
         obs, _ = spec.env.reset() if spec.initial_reset is None else spec.initial_reset
@@ -169,7 +190,7 @@ class RolloutEngine:
             next_obs = batch_observation(next_obs)
             if spec.reward_normalization and spec.record_transition is not None:
                 spec.record_transition(reward, terminated, truncated)
-            spec.replay_buffer.add(obs, sel.store_action, reward, next_obs, terminated, truncated)
+            self._store_single_step(obs, sel.store_action, reward, next_obs, terminated, truncated)
             score += float(reward)
             eplen += 1
             obs = next_obs
@@ -220,7 +241,15 @@ class RolloutEngine:
             sel = spec.vector_action(obs, steps)
             spec.env.step(sel.env_action)
 
-            next_obses, rewards, terminateds, truncateds, infos = spec.env.get_result()
+            (
+                obs,
+                action,
+                rewards,
+                next_obses,
+                terminateds,
+                truncateds,
+                autoreset,
+            ) = self._collect_vector_step(obs, sel.store_action)
             done = np.logical_or(terminateds, truncateds)
             active = np.ones(spec.worker_size, dtype=bool) if prev_done is None else ~prev_done
             spec.progress.env_steps += int(active.sum())
@@ -232,7 +261,6 @@ class RolloutEngine:
                 spec.record_transition(rewards, terminateds, truncateds, active)
             scores[active] += rewards[active]
             eplens[active] += 1
-            autoreset = vector_autoreset_mask(spec.env, terminateds, truncateds, infos)
 
             if steps > spec.learning_starts:
                 train_residual += int(active.sum())
@@ -244,7 +272,7 @@ class RolloutEngine:
             store_mask = None if prev_done is None or not prev_done.any() else ~prev_done
             spec.replay_buffer.add(
                 obs,
-                sel.store_action,
+                action,
                 rewards,
                 next_obses,
                 terminateds,
@@ -299,7 +327,7 @@ class RolloutEngine:
             next_obs = batch_observation(next_obs)
             if spec.reward_normalization and spec.record_transition is not None:
                 spec.record_transition(reward, terminated, truncated)
-            spec.replay_buffer.add(obs, sel.store_action, reward, next_obs, terminated, truncated)
+            self._store_single_step(obs, sel.store_action, reward, next_obs, terminated, truncated)
             score += float(reward)
             obs = next_obs
 
@@ -382,7 +410,15 @@ class RolloutEngine:
             spec.env.step(sel.env_action)
             flush_checkpoint_pulses()
 
-            next_obses, rewards, terminateds, truncateds, infos = spec.env.get_result()
+            (
+                obs,
+                action,
+                rewards,
+                next_obses,
+                terminateds,
+                truncateds,
+                autoreset,
+            ) = self._collect_vector_step(obs, sel.store_action)
             done = np.logical_or(terminateds, truncateds)
             active = np.ones(spec.worker_size, dtype=bool) if prev_done is None else ~prev_done
             spec.progress.env_steps += int(active.sum())
@@ -396,12 +432,11 @@ class RolloutEngine:
                 spec.record_transition(rewards, terminateds, truncateds, active)
             scores[active] += rewards[active]
             eplens[active] += 1
-            autoreset = vector_autoreset_mask(spec.env, terminateds, truncateds, infos)
 
             store_mask = None if prev_done is None or not prev_done.any() else ~prev_done
             spec.replay_buffer.add(
                 obs,
-                sel.store_action,
+                action,
                 rewards,
                 next_obses,
                 terminateds,
