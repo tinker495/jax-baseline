@@ -47,6 +47,7 @@ from experiments.cli import _run  # noqa: E402
 import jax  # noqa: E402
 import jaxlib  # noqa: E402
 from jax.profiler import ProfileData, TraceAnnotation  # noqa: E402
+from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family  # noqa: E402
 from jaxbl.core.rollout_stats import DeviceEpisodeReports, TrainingProgress  # noqa: E402
 from jaxbl.core.sebulba import Actor  # noqa: E402
 
@@ -396,7 +397,7 @@ class Mark:
     time: float
     env_steps: int
     update_steps: int
-    # Iterations of the loop so far, in steps of its progress bar.
+    # Steps of the progress bar whose iterations the loop has completed.
     loop_steps: int
     compile_events: int
     transfers: TransferSites
@@ -427,8 +428,12 @@ class Audit:
         self._tracer = TransferTracer() if options.trace_transfers else None
 
         self._progress: TrainingProgress | None = None
+        # Steps of one iteration, and those of all iterations that the loop has asked for.
         self._stride = 0
-        self._iterations = 0
+        self._requested_steps = 0
+        self._completed_steps = 0
+        # The vectorized on-policy loop asks for the next iteration before it runs the current one.
+        self._looks_ahead = False
         self._loop_ended = False
         # False while the policy of an actor thread has yet to act with published parameters.
         self._actor_warm = True
@@ -448,7 +453,6 @@ class Audit:
         # actor thread keeps stepping while the profiler starts and stops.
         self._window_marks: list[Mark] = []
         self._trace: ProfileData | None = None
-        self._window_cut_short = False
 
     def install(self) -> None:
         """Attach to the seams of the runners, for the rest of the process."""
@@ -461,6 +465,7 @@ class Audit:
         log = TrainingProgress.log
         flush_reports = DeviceEpisodeReports.flush
         create_actor = Actor.__init__
+        learn_on_policy = Actor_Critic_Policy_Gradient_Family.learn_VectorizedEnv
 
         def audited_build_agent(*args, **kwargs):
             parsed_args, env_builder, agent = build_agent(*args, **kwargs)
@@ -495,6 +500,10 @@ class Audit:
             self._counts_on_device |= extra is not None
             return flush_reports(reports, extra)
 
+        def audited_learn_on_policy(agent, ctx):
+            self._looks_ahead = True
+            learn_on_policy(agent, ctx)
+
         def audited_create_actor(actor, env, policy, *args, **kwargs):
             self._actor_warm = False
 
@@ -512,6 +521,7 @@ class Audit:
         TrainingProgress.log = audited_log
         DeviceEpisodeReports.flush = audited_flush_reports
         Actor.__init__ = audited_create_actor
+        Actor_Critic_Policy_Gradient_Family.learn_VectorizedEnv = audited_learn_on_policy
 
     @contextmanager
     def _guarded_transfers(self) -> Iterator[None]:
@@ -546,25 +556,38 @@ class Audit:
     # Events of the run, in the order in which they occur.
 
     def on_iteration(self, step: int) -> None:
-        """The loop is about to take the iteration at ``step``, counted like ``--steps``.
-
-        The vectorized on-policy loop asks for each iteration one ahead of time, so its window
-        holds as many iterations as requested but begins and ends one earlier.
-        """
-        if self._options.window is not None:
-            start, end = self._options.window
-            if self._recording is not None:
-                if step >= end:
-                    self._close_window()
-            elif self._trace is None and step >= start:
-                self._open_window()
-        self._iterations += 1
+        """The loop asks for the iteration at ``step``, counted like ``--steps``."""
+        self._requested_steps = step + self._stride
+        self._before_body(step - self._stride if self._looks_ahead else step)
 
     def on_loop_end(self) -> None:
+        """The loop asked for an iteration after the last one."""
+        self._loop_ended = True
+        if self._looks_ahead:
+            # The last body still has to run; ``_finish`` follows it.
+            self._before_body(self._requested_steps - self._stride)
+        else:
+            self._complete_loop()
+
+    def _before_body(self, step: int) -> None:
+        """The loop is about to run the body at ``step`` and has completed every earlier one.
+
+        ``step`` is negative when the loop looks ahead and asks for its first iteration.
+        """
+        self._completed_steps = max(0, step)
+        if self._options.window is None:
+            return
+        start, end = self._options.window
+        if self._recording is not None:
+            if step >= end:
+                self._close_window()
+        elif self._trace is None and step >= start:
+            self._open_window()
+
+    def _complete_loop(self) -> None:
+        self._completed_steps = self._requested_steps
         if self._recording is not None:
             self._close_window()
-            self._window_cut_short = True
-        self._loop_ended = True
 
     def _on_log_boundary(self) -> None:
         updates = self._run_progress.update_steps
@@ -585,6 +608,7 @@ class Audit:
         """The training loop is over; a final evaluation or test may follow."""
         if self._end is not None:
             return
+        self._complete_loop()
         jax.block_until_ready(jax.live_arrays())
         self._end = self._mark()
         jax.config.update("jax_explain_cache_misses", self._explain_cache_misses)
@@ -645,7 +669,7 @@ class Audit:
             time.perf_counter(),
             progress.env_steps,
             progress.update_steps,
-            self._iterations * self._stride,
+            self._completed_steps,
             len(self._compile_events),
             {} if self._tracer is None else self._tracer.snapshot(),
         )
@@ -741,6 +765,7 @@ class Audit:
         if self._options.window is None or self._trace is None:
             return None
         _, opened, closed, _ = self._window_marks
+        _, end = self._options.window
         # Unique, since several audits may share the directory.
         session_id = f"{time.strftime('%Y_%m_%d_%H_%M_%S')}_{os.getpid()}"
         directory = self._options.profile_dir
@@ -748,7 +773,7 @@ class Audit:
         [path] = Path(directory, "plugins", "profile", session_id).glob("*.xplane.pb")
         return {
             "requested_steps": list(self._options.window),
-            "cut_short": self._window_cut_short,
+            "cut_short": closed.loop_steps < end,
             "env_steps": self._env_steps(opened, closed),
             "update_steps": closed.update_steps - opened.update_steps,
             "compiles": self._compiles(opened, closed),
