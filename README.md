@@ -132,6 +132,8 @@ uv run --group dashboard python -m experiments.cli.dashboard
 
 ### Measure performance
 
+#### Throughput
+
 Every runner ends training with a summary of its speed. This command measures a run without logging, evaluation, or test episodes:
 
 ```bash
@@ -157,6 +159,44 @@ Performance
 | `--skip_test`        | Skips the test episodes after training. APE-X and IMPALA accept it, but never run a test.                                                                                                                                                                   |
 | `--strict_transfers` | Fails on an implicit transfer. On a CPU it only catches transfers from host to device, so check the other direction on a GPU.                                                                                                                               |
 | `--strict_compiles`  | Fails when anything is compiled in the steady state, and names the function. Scheduled parameter resets and the annealed return horizon of BBF are allowed. TD7 and runs with `--use_checkpointing` can fail, because their training pulses vary in length. |
+
+#### Trace a window of the run
+
+`--profile_steps START:END` records part of the training with the JAX profiler and prints what limits it. All runners accept it, with or without a logger:
+
+```bash
+uv run python -m experiments.cli.dpg --algo SAC --env Pendulum-v1 --steps 5000 --learning_starts 1000 \
+  --logger none --eval_num 0 --skip_test --strict_transfers --strict_compiles --profile_steps 4000:4100
+```
+
+```text
+Profile of steps 4000:4100
+  window       : 0.449 s, 100 env steps, 100 updates
+  H2D copies   : 500 (5.00/env step, 5.00/update), 0.11 MiB, 0.77 ms
+  D2H copies   : 920 (9.20/env step, 9.20/update), 25.68 MiB, 4.65 ms
+  D2D copies   : 3757 (37.57/env step, 37.57/update), 40.21 MiB, 4.19 ms
+  GPU active   : 1.8% of the window, idle 98.2%
+  GPU kernels  : 5048 (50.48/env step, 50.48/update)
+  dispatches   : 300 (3.00/env step, 3.00/update)
+  host reads   : 920 (9.20/env step, 9.20/update), blocked 172.64 ms
+  stages       : step.action 47.1%, step.env 1.0%, step.record 0.2%, train.sample 18.2%, train.update 27.8%, other 5.6%
+```
+
+START and END count like `--steps` in the [table of runners](#run-experiments): environment transitions for `qnet`, `dpg`, and `pg`, learner iterations for APE-X and IMPALA. The window opens and closes between iterations, so with several workers both ends round up to the next vector step. Start it after the warmup; the summary warns if something was compiled inside. A hundred to a few hundred iterations are enough, and longer traces take a lot of memory.
+
+| Line                       | Meaning                                                                                                                                                                                                    |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `H2D`, `D2H`, `D2D copies` | Copies that the GPU performed from host to device, back, and within the device: their number, size, and duration. One array is at least one copy, so one `device_put` of a batch counts several times.     |
+| `GPU active`               | Share of the window in which at least one kernel ran. Copies do not count.                                                                                                                                 |
+| `GPU kernels`              | Kernels launched. A simulator that runs on the same GPU in this process counts as well, here and in the lines above.                                                                                       |
+| `dispatches`               | Calls of compiled JAX functions, including those of a policy that acts on the CPU.                                                                                                                         |
+| `host reads`               | JAX arrays read by the host, such as with `device_get`, and how long that blocked it. The time includes waiting for the computation.                                                                       |
+| `stages`, `actor thread`   | How the thread that trains spent its time, and the actor thread of APE-X and IMPALA. `train.sample` includes the wait for rollouts. Dispatch is asynchronous, so a stage can wait for the work of another. |
+
+- **Cost:** the window waits for the device once at each end. Tracing slows the steps inside it, and XLA launches kernels one by one instead of in command buffers. Take the throughput from the steady state, which leaves the window out.
+- **Trace files:** they are kept in the run directory, or in `--profile_dir`, and the summary prints the path. Open them with [XProf](https://github.com/openxla/xprof). `--logger none` discards the trace unless `--profile_dir` is given.
+- **CPU runs:** they report the dispatches, host reads, and stages only.
+- **Sweeps:** quote the window in YAML, as in `profile_steps: "4000:4100"`.
 
 ## Implementation Status
 

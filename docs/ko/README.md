@@ -134,6 +134,8 @@ logger와 로그 경로 설정은 [`.env.example`](../../.env.example)에 있습
 
 ### 성능 측정
 
+#### 처리량
+
 모든 runner는 학습이 끝나면 속도 요약을 출력합니다. 다음 명령은 로그, 평가, 테스트 에피소드 없이 측정합니다.
 
 ```bash
@@ -159,6 +161,44 @@ Performance
 | `--skip_test`        | 학습 뒤의 테스트 에피소드를 건너뜁니다. APE-X와 IMPALA도 받지만 원래 테스트를 하지 않습니다.                                                                                                                      |
 | `--strict_transfers` | 암묵적 전송이 생기면 실패합니다. CPU에서는 호스트에서 장치로 가는 전송만 잡으므로 반대 방향은 GPU에서 확인합니다.                                                                                                 |
 | `--strict_compiles`  | 정상 상태에서 컴파일이 일어나면 함수 이름을 알리며 실패합니다. 예정된 파라미터 리셋과 BBF의 return horizon 전환은 허용합니다. TD7과 `--use_checkpointing` 실행은 학습 pulse의 길이가 변하므로 실패할 수 있습니다. |
+
+#### 실행 구간 추적
+
+`--profile_steps START:END`는 학습의 일부를 JAX profiler로 기록하고, 무엇이 속도를 제한하는지 출력합니다. 모든 runner에서 logger가 있든 없든 쓸 수 있습니다.
+
+```bash
+uv run python -m experiments.cli.dpg --algo SAC --env Pendulum-v1 --steps 5000 --learning_starts 1000 \
+  --logger none --eval_num 0 --skip_test --strict_transfers --strict_compiles --profile_steps 4000:4100
+```
+
+```text
+Profile of steps 4000:4100
+  window       : 0.449 s, 100 env steps, 100 updates
+  H2D copies   : 500 (5.00/env step, 5.00/update), 0.11 MiB, 0.77 ms
+  D2H copies   : 920 (9.20/env step, 9.20/update), 25.68 MiB, 4.65 ms
+  D2D copies   : 3757 (37.57/env step, 37.57/update), 40.21 MiB, 4.19 ms
+  GPU active   : 1.8% of the window, idle 98.2%
+  GPU kernels  : 5048 (50.48/env step, 50.48/update)
+  dispatches   : 300 (3.00/env step, 3.00/update)
+  host reads   : 920 (9.20/env step, 9.20/update), blocked 172.64 ms
+  stages       : step.action 47.1%, step.env 1.0%, step.record 0.2%, train.sample 18.2%, train.update 27.8%, other 5.6%
+```
+
+START와 END의 단위는 [runner 표](#%EC%8B%A4%ED%97%98-%EC%8B%A4%ED%96%89)의 `--steps`와 같습니다. `qnet`·`dpg`·`pg`는 환경 전이 수, APE-X와 IMPALA는 learner 반복 수입니다. 구간은 반복과 반복 사이에서 열리고 닫히므로, 워커가 여럿이면 양 끝이 다음 벡터 스텝으로 올림됩니다. 워밍업이 끝난 뒤에 시작하세요. 구간 안에서 컴파일이 일어나면 요약이 알려 줍니다. 반복 백 번에서 수백 번이면 충분하고, 더 길게 기록하면 메모리를 많이 씁니다.
+
+| 줄                         | 의미                                                                                                                                                                                           |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `H2D`, `D2H`, `D2D copies` | GPU가 실제로 수행한 호스트→장치, 장치→호스트, 장치 내부 복사의 횟수, 크기, 시간. 배열마다 한 번 이상 복사하므로 배치를 `device_put` 한 번으로 보내도 여러 번으로 셉니다.                       |
+| `GPU active`               | 구간 중 커널이 하나라도 실행된 시간의 비율. 복사는 넣지 않습니다.                                                                                                                              |
+| `GPU kernels`              | 실행한 커널 수. 같은 프로세스에서 같은 GPU를 쓰는 시뮬레이터의 작업도 이 줄과 위의 줄들에 포함됩니다.                                                                                          |
+| `dispatches`               | 컴파일된 JAX 함수의 호출 수. CPU에서 행동하는 정책의 호출도 포함합니다.                                                                                                                        |
+| `host reads`               | `device_get` 등으로 호스트가 읽은 JAX 배열 수와 그동안 멈춘 시간. 계산이 끝나기를 기다린 시간도 들어 있습니다.                                                                                 |
+| `stages`, `actor thread`   | 학습하는 스레드와 APE-X·IMPALA의 actor 스레드가 시간을 쓴 곳. `train.sample`에는 rollout을 기다린 시간이 들어 있습니다. dispatch는 비동기라서 한 단계가 다른 단계의 작업을 기다릴 수 있습니다. |
+
+- **비용:** 구간의 양 끝에서 장치를 한 번씩 기다립니다. 추적하는 동안에는 스텝이 느려지고, XLA가 커널을 command buffer로 묶지 않고 하나씩 실행합니다. 처리량은 이 구간을 빼고 계산하는 정상 상태의 값을 쓰세요.
+- **추적 파일:** 실행 디렉터리나 `--profile_dir`에 남고, 요약에 경로가 나옵니다. [XProf](https://github.com/openxla/xprof)로 엽니다. `--logger none`이면 `--profile_dir`을 주지 않는 한 버립니다.
+- **CPU 실행:** dispatch, 호스트 읽기, 단계만 보고합니다.
+- **sweep:** YAML에서는 `profile_steps: "4000:4100"`처럼 따옴표로 감쌉니다.
 
 ## 구현 현황
 
