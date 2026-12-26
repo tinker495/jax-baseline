@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
+from pathlib import Path
 
 import jax
 
@@ -19,6 +20,7 @@ from experiments.cli._validation import parse_runner_args
 from experiments.run_metadata import collect_run_metadata
 from experiments.runtime_adapters import headless_test, make_progress, record_and_test
 from jaxbl.core.hparams import get_hyper_params
+from jaxbl.core.profiling import ProfileWindow
 from model_builder.model_config import load_model_config
 
 
@@ -102,6 +104,18 @@ def _transfer_guard(args: Namespace) -> Iterator[None]:
             jax.config.update(name, level)
 
 
+def _profile_window(args: Namespace) -> ProfileWindow | None:
+    if args.profile_steps is None:
+        return None
+    if args.profile_dir is not None:
+        directory = str(Path(args.profile_dir).expanduser().resolve())
+    else:
+        # The run directory itself, which does not exist without a logger. TensorBoard's profile
+        # plugin finds the trace there.
+        directory = None if args.logger == "none" else ""
+    return ProfileWindow(*args.profile_steps, directory=directory)
+
+
 def _build_agent(runner: FamilyRunner, argv: list[str] | None):
     load_runtime_env()
     args = parse_runner_args(runner, argv)
@@ -169,6 +183,7 @@ def run_family(runner: FamilyRunner, argv=None):
                     test_fn, existing_env=agent.eval_env, training_env=agent.env
                 ),
                 strict_compiles=args.strict_compiles,
+                profile=_profile_window(args),
             )
         if not args.skip_test:
             agent.test()
@@ -202,6 +217,7 @@ def run_sebulba_family(runner: FamilyRunner, argv=None):
                 ),
                 progress_factory=make_progress,
                 strict_compiles=args.strict_compiles,
+                profile=_profile_window(args),
             )
     finally:
         # `learn` has joined the actor thread, so nothing steps the environment any more.

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from argparse import ArgumentParser, Namespace
+import re
+from argparse import ArgumentParser, ArgumentTypeError, Namespace
 from collections.abc import Callable
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
@@ -28,6 +29,16 @@ _RUNNER_OPTIONS = frozenset(
 )
 
 
+def _step_window(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(\d+):(\d+)", value, re.ASCII)
+    if match is None:
+        raise ArgumentTypeError(f"expected START:END in nonnegative integers, got {value!r}")
+    start, end = int(match[1]), int(match[2])
+    if start >= end:
+        raise ArgumentTypeError(f"START must be below END, got {value!r}")
+    return start, end
+
+
 def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentParser:
     parser = ArgumentParser(prog=prog, allow_abbrev=False)
     runner.add_args(parser)
@@ -42,6 +53,20 @@ def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentP
         action="store_true",
         help="fail when anything is compiled in the steady state, which starts after the first "
         "whole log interval with updates",
+    )
+    parser.add_argument(
+        "--profile_steps",
+        type=_step_window,
+        metavar="START:END",
+        help="trace this window of the run with the JAX profiler and print its transfers, GPU "
+        "activity, dispatches and stages; START and END count like --steps: environment "
+        "transitions for qnet, dpg and pg, learner iterations for APE-X and IMPALA. Start it after "
+        "the warmup and keep it to a few hundred iterations",
+    )
+    parser.add_argument(
+        "--profile_dir",
+        help="keep the trace of --profile_steps in this directory for XProf (default: the "
+        "run directory; discarded with --logger none)",
     )
     parser.add_argument(
         "--skip_test",
@@ -155,6 +180,11 @@ def parse_runner_args(
     } & values.keys():
         if not 0 <= values[name] <= 1:
             parser.error(f"--{name} must be between 0 and 1")
+    if args.profile_dir is not None:
+        if args.profile_steps is None:
+            parser.error("--profile_dir requires --profile_steps")
+        if not args.profile_dir.strip():
+            parser.error("--profile_dir must be nonempty")
     if not args.env.strip():
         parser.error("--env must be nonempty")
     if "env_backend" in values:
