@@ -32,7 +32,7 @@ Jax-Baseline is a collection of reinforcement learning algorithms written in JAX
 
 ## Installation
 
-The project uses [uv](https://docs.astral.sh/uv/) and Python 3.11 or later. Clone the repository and run every command from its root.
+The project uses [uv](https://docs.astral.sh/uv/) and Python 3.12 or later. Clone the repository and run every command from its root.
 
 ### Core only
 
@@ -66,7 +66,7 @@ uv sync --group atari --group box2d --group mujoco --group other
 | `all-reference` | All of the above except `mjlab`, plus JAX with CUDA 12              |
 
 - **Test video:** `qnet`, `dpg`, and `pg` record the final test. If a package needed for recording is missing, they print a warning with the install command before training and run the test without video.
-- **NVIDIA GPU:** add `--extra cuda12`. It is the only extra; everything else is a dependency group.
+- **NVIDIA GPU:** add either `--extra cuda12` or `--extra cuda13`; they conflict with each other. `all-reference` already installs CUDA 12 and conflicts with `cuda13`. These are the only extras; everything else is a dependency group.
 - **mjlab:** it conflicts with `other` and `all-reference`. Follow the [mjlab guide](experiments/configs/mjlab/README.md).
 - **Atari ROMs:** accept the license through AutoROM before the first Atari run:
 

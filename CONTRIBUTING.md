@@ -4,7 +4,7 @@ Contributions are welcome. [AGENTS.md](AGENTS.md) holds the engineering, review,
 
 ## Development Setup
 
-You need [uv](https://docs.astral.sh/uv/), Python 3.11 or later, and a [Rust toolchain](https://rustup.rs/) 1.93 or later to build `ferrb`. From the repository root:
+You need [uv](https://docs.astral.sh/uv/), Python 3.12 or later, and a [Rust toolchain](https://rustup.rs/) 1.93 or later to build `ferrb`. From the repository root:
 
 ```bash
 uv sync --group atari --group box2d --group mujoco --group other

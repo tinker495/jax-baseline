@@ -35,7 +35,7 @@ In `pg`, `batch` is the rollout length of one environment, and `mini_batch` is t
 
 ### Running
 
-Use Python 3.11–3.13 and an NVIDIA GPU, and run from the repository root. After installing the required dependency group and extra, use `--no-sync` to keep that installation unchanged.
+Use Python 3.12–3.13 and an NVIDIA GPU, and run from the repository root. After installing the required dependency group and extra, use `--no-sync` to keep that installation unchanged.
 
 ```bash
 uv sync --group mjlab --extra cuda12

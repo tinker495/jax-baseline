@@ -471,7 +471,7 @@ def make_mjlab_env(
         from mjlab.tasks.registry import load_env_cfg
     except ImportError as exc:
         raise ImportError(
-            "mjlab is required; install it on Python 3.11–3.13 with: uv sync --group mjlab"
+            "mjlab is required; install it on Python 3.12–3.13 with: uv sync --group mjlab"
         ) from exc
 
     cfg = load_env_cfg(env_id)
