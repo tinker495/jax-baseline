@@ -511,6 +511,7 @@ class Q_Network_Family:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        strict_compiles=False,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -527,6 +528,7 @@ class Q_Network_Family:
             logger_factory=logger_factory,
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
+            strict_compiles=strict_compiles,
         )
 
     def prepare_run(self, total_timesteps):

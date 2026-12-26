@@ -20,7 +20,12 @@ from jaxbl.core.env_protocols import (
     vector_autoreset_mask,
 )
 from jaxbl.core.epoch_buffer import EpochBuffer
-from jaxbl.core.eval import _normalize_action_for_step, evaluate_policy, record_and_test
+from jaxbl.core.eval import (
+    _normalize_action_for_step,
+    eval_due,
+    evaluate_policy,
+    record_and_test,
+)
 from jaxbl.core.normalization import (
     RunningMeanStd,
     normalize_empirical_observation,
@@ -437,6 +442,7 @@ class Actor_Critic_Policy_Gradient_Family:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        strict_compiles=False,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -453,6 +459,7 @@ class Actor_Critic_Policy_Gradient_Family:
             logger_factory=logger_factory,
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
+            strict_compiles=strict_compiles,
         )
 
     def learn_SingleEnv(self, ctx):
@@ -518,10 +525,10 @@ class Actor_Critic_Policy_Gradient_Family:
                 ctx.progress.update_steps += self._optimizer_updates_per_train_step()
                 self.lossque.append(loss)
 
-            if steps % ctx.eval_freq == 0:
+            if eval_due(steps, ctx.eval_freq):
                 eval_result = self.eval(ctx, steps)
 
-            if log_due and eval_result is not None and len(self.lossque) > 0:
+            if log_due and len(self.lossque) > 0:
                 ctx.pbar.set_description(self.description(eval_result))
             if log_due:
                 ctx.progress.log(ctx.logger_run, steps)
@@ -690,10 +697,10 @@ class Actor_Critic_Policy_Gradient_Family:
                 actions = next_actions
                 old_policy = next_old_policy
 
-            if steps % ctx.eval_freq == 0:
+            if eval_due(steps, ctx.eval_freq):
                 eval_result = self.eval(ctx, steps)
 
-            if log_due and eval_result is not None and len(self.lossque) > 0:
+            if log_due and len(self.lossque) > 0:
                 ctx.pbar.set_description(self.description(eval_result))
             if log_due:
                 ctx.progress.log(ctx.logger_run, steps)

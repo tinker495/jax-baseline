@@ -14,7 +14,7 @@ from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_def
 from jaxbl.core.env_info import prepare_actor_env
 from jaxbl.core.env_protocols import ActorEnvAdapter
 from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
-from jaxbl.core.rollout_stats import TrainingProgress
+from jaxbl.core.performance import TrainingProgress
 from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
 from jaxbl.core.sebulba import Actor, Policy
 from jaxbl.core.seeding import key_gen, set_global_seeds
@@ -268,6 +268,7 @@ class IMPALA_Family:
         experiment_name="experiment",
         logger_factory=None,
         progress_factory=None,
+        strict_compiles=False,
     ):
         if log_interval is None:
             log_interval = self._learn_log_interval
@@ -275,14 +276,13 @@ class IMPALA_Family:
         pbar = (progress_factory or make_progress)(total_trainstep, miniters=log_interval)
         logger = (logger_factory or NoOpLogger)(run_name, experiment_name, self.log_dir, self)
         try:
-            with logger as logger_run:
-                self._learn(pbar, log_interval, logger_run)
+            with logger as logger_run, TrainingProgress(strict_compiles) as progress:
+                self._learn(pbar, log_interval, logger_run, progress)
                 self.save_params(logger_run.get_local_path(""))
         finally:
             logger.close()
 
-    def _learn(self, pbar, log_interval, logger_run):
-        progress = TrainingProgress()
+    def _learn(self, pbar, log_interval, logger_run, progress):
         rollouts = RolloutQueue(
             rollout_size=self.batch_size,
             num_workers=self.num_workers,
@@ -326,7 +326,7 @@ class IMPALA_Family:
                     progress.log(logger_run, steps)
                     mean_loss = statistics.fmean(map(float, jax.device_get(tuple(lossque))))
                     pbar.set_description(f"loss : {mean_loss:.3f} |")
-        jax.block_until_ready((self.actor_params, self.critic_params))
+            progress.finish(logger_run, completed_iterations)
         self._log(logger_run, completed_iterations, actor.metrics.drain())
         progress.log(logger_run, completed_iterations)
 

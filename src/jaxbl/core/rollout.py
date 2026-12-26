@@ -33,12 +33,10 @@ from jaxbl.core.env_protocols import (
     log_environment_metrics,
     vector_autoreset_mask,
 )
+from jaxbl.core.eval import eval_due
+from jaxbl.core.performance import TrainingProgress
 from jaxbl.core.replay_protocol import ReplayWriter
-from jaxbl.core.rollout_stats import (
-    DeviceEpisodeReports,
-    TrainingProgress,
-    device_episode_step,
-)
+from jaxbl.core.rollout_stats import DeviceEpisodeReports, device_episode_step
 from jaxbl.core.runtime_adapters import MetricLogger
 
 
@@ -111,7 +109,8 @@ class RolloutSpec:
     learning_starts: int
     train_freq: int
     gradient_steps: int
-    eval_freq: int
+    # None: the run never evaluates.
+    eval_freq: int | None
     worker_size: int
     # policy seam (family-specific)
     single_action: Callable[[object, int], ActionSelection]
@@ -214,10 +213,10 @@ class RolloutEngine:
                 loss = spec.train(steps, spec.gradient_steps)
                 lossque.append(loss)
 
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 eval_result = spec.evaluate(steps)
 
-            if log_due and eval_result is not None and len(lossque) > 0:
+            if log_due and len(lossque) > 0:
                 pbar.set_description(spec.describe(eval_result))
             if log_due:
                 spec.progress.log(spec.logger_run, steps)
@@ -295,10 +294,10 @@ class RolloutEngine:
 
             prev_done = done & autoreset & active
 
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 eval_result = spec.evaluate(steps)
 
-            if log_due and eval_result is not None and len(lossque) > 0:
+            if log_due and len(lossque) > 0:
                 pbar.set_description(spec.describe(eval_result))
             if log_due:
                 spec.progress.log(spec.logger_run, steps)
@@ -359,10 +358,10 @@ class RolloutEngine:
                     obs, _ = spec.env.reset()
                 obs = batch_observation(obs)
 
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 eval_result = spec.evaluate(steps)
 
-            if log_due and eval_result is not None and len(lossque) > 0:
+            if log_due and len(lossque) > 0:
                 pbar.set_description(spec.describe(eval_result))
             if log_due:
                 spec.progress.log(spec.logger_run, steps)
@@ -481,10 +480,10 @@ class RolloutEngine:
 
             prev_done = done & autoreset & active
 
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 schedule_eval(steps)
 
-            if log_due and eval_result is not None and len(lossque) > 0:
+            if log_due and len(lossque) > 0:
                 pbar.set_description(spec.describe(eval_result))
             if log_due:
                 spec.progress.log(spec.logger_run, steps)
@@ -603,7 +602,7 @@ class RolloutEngine:
                     )
             if not checkpointing:
                 reports.add(steps, completed)
-            if steps % spec.eval_freq == 0:
+            if eval_due(steps, spec.eval_freq):
                 reports.flush()
                 if pending_pulses:
                     pending_evals.append(steps)
@@ -612,7 +611,7 @@ class RolloutEngine:
             if log_due:
                 reports.flush()
                 spec.progress.log(spec.logger_run, steps)
-                if eval_result is not None and lossque:
+                if lossque:
                     pbar.set_description(spec.describe(eval_result))
         flush_checkpoint_pulses()
         reports.flush()

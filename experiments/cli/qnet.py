@@ -57,7 +57,7 @@ def add_args(parser):
         "--eval_num",
         type=int,
         default=100,
-        help="number of evaluations over the whole training run (default 100)",
+        help="number of evaluations over the whole training run (default 100); 0 never evaluates",
     )
     parser.add_argument(
         "--log_interval",

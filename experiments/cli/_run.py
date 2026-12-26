@@ -85,6 +85,13 @@ def _transfer_guard(args: Namespace) -> Iterator[None]:
     if not args.strict_transfers:
         yield
         return
+    if jax.default_backend() == "cpu":
+        warnings.warn(
+            "--strict_transfers on the CPU backend catches implicit host-to-device transfers "
+            "only. Implicit device-to-host reads such as float(x) and np.asarray(x) do not "
+            "raise, because CPU arrays already are in host memory; check them on a GPU.",
+            stacklevel=3,
+        )
     # `jax.transfer_guard` only covers the calling thread, and actor threads need the check too.
     previous = {name: jax.config.values[name] for name in _TRANSFER_GUARDS}
     jax.config.update("jax_transfer_guard", "disallow")
@@ -107,7 +114,8 @@ def _build_agent(runner: FamilyRunner, argv: list[str] | None):
         env_builder,
         maker,
         policy_kwargs=policy_kwargs,
-        checkpoint_store=FileCheckpointStore(),
+        # Without a logger there is no run directory to save the parameters in.
+        checkpoint_store=None if args.logger == "none" else FileCheckpointStore(),
         **spec.build(args),
     )
     return args, env_builder, agent
@@ -122,7 +130,12 @@ def _command(runner: FamilyRunner, argv: list[str] | None) -> list[str]:
 
 def run_family(runner: FamilyRunner, argv=None):
     args, env_builder, agent = _build_agent(runner, argv)
-    test_fn = record_and_test if getattr(env_builder, "supports_render", True) else headless_test
+    # A video needs a run directory as well.
+    test_fn = (
+        record_and_test
+        if args.logger != "none" and getattr(env_builder, "supports_render", True)
+        else headless_test
+    )
     try:
         run_metadata = collect_run_metadata(
             args,
@@ -133,7 +146,7 @@ def run_family(runner: FamilyRunner, argv=None):
             shared_evaluation_env=agent.env is agent.eval_env,
             algorithm_parameters=get_hyper_params(agent),
         )
-        if test_fn is record_and_test:
+        if test_fn is record_and_test and not args.skip_test:
             missing = missing_video_groups(get_env_info(agent.eval_env, args.env))
             if missing:
                 warnings.warn(
@@ -155,8 +168,10 @@ def run_family(runner: FamilyRunner, argv=None):
                 record_test_fn=partial(
                     test_fn, existing_env=agent.eval_env, training_env=agent.env
                 ),
+                strict_compiles=args.strict_compiles,
             )
-        agent.test()
+        if not args.skip_test:
+            agent.test()
         # Finish the run before interpreter shutdown: W&B's exit hook tears its service
         # down first, and a later finish() then waits forever.
         agent.logger.close()
@@ -186,6 +201,7 @@ def run_sebulba_family(runner: FamilyRunner, argv=None):
                     args, policy_kwargs=agent.policy_kwargs, run_metadata=run_metadata
                 ),
                 progress_factory=make_progress,
+                strict_compiles=args.strict_compiles,
             )
     finally:
         # `learn` has joined the actor thread, so nothing steps the environment any more.

@@ -21,6 +21,7 @@ from jaxbl.core.bulk_training import (
     prepare_replay_batch,
     uses_bulk_pulse,
 )
+from jaxbl.core.performance import scheduled_compile
 from jaxbl.core.replay_protocol import DeviceReplayBuffer
 from jaxbl.core.rollout_stats import device_episode_step
 
@@ -152,12 +153,18 @@ class DPGTrainingLifecycle:
         # One decision per pulse, before running: diagnostics only when the report is logged.
         interval = self.agent.log_interval if log_interval is None else log_interval
         diagnostics = bool(logger_run) and steps - self.agent._last_log_step >= interval
-        if self._uses_bulk_pulse(gradient_steps):
-            report = self._train_bulk_pulse(gradient_steps, diagnostics)
-        else:
-            report = self.agent._aggregate_train_reports(
-                [self._train_one_batch(diagnostics) for _ in range(gradient_steps)]
-            )
+        # A reset is a static variant of its own, compiled when the schedule first reaches it.
+        updates, period = self.agent.train_steps_count, self.agent.reset_freq
+        reset_due = (
+            self.agent.scaled_by_reset and (updates + gradient_steps) // period > updates // period
+        )
+        with scheduled_compile(reset_due):
+            if self._uses_bulk_pulse(gradient_steps):
+                report = self._train_bulk_pulse(gradient_steps, diagnostics)
+            else:
+                report = self.agent._aggregate_train_reports(
+                    [self._train_one_batch(diagnostics) for _ in range(gradient_steps)]
+                )
         if diagnostics:
             self._log_report(report, steps, logger_run)
         return report.loss

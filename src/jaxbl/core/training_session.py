@@ -19,10 +19,10 @@ read back off ``self``. ``ctx.logger_run`` is valid only inside the session's
 ``with logger`` block; the agent must not retain ``ctx`` past ``run()``.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
+from jaxbl.core.performance import TrainingProgress
 from jaxbl.core.rollout import RolloutEngine
-from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.core.runtime_adapters import LoggerRun, NoOpLogger, make_progress
 
 
@@ -34,10 +34,11 @@ class RunContext:
     """
 
     logger_run: LoggerRun
-    eval_freq: int
+    # None: the run never evaluates.
+    eval_freq: int | None
     pbar: object
     log_interval: int
-    progress: TrainingProgress = field(default_factory=TrainingProgress)
+    progress: TrainingProgress
 
 
 def eval_freq_from_count(eval_num, total_timesteps, worker_size):
@@ -48,9 +49,12 @@ def eval_freq_from_count(eval_num, total_timesteps, worker_size):
     Rounding up keeps the last in-loop evaluation from landing just before the
     final one: a run evaluates at step 0, ``eval_num - 1`` intervals, and the end.
     The default of 100 evals keeps the ``total_timesteps // 100`` cadence when it
-    divides evenly.
+    divides evenly. ``eval_num=0`` returns ``None``: no evaluation, not even the final one.
     """
-    eval_num = max(1, int(eval_num))
+    if eval_num < 0:
+        raise ValueError("eval_num must be nonnegative")
+    if eval_num == 0:
+        return None
     return max(worker_size, -(-total_timesteps // (eval_num * worker_size)) * worker_size)
 
 
@@ -69,6 +73,7 @@ class TrainingSession:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        strict_compiles=False,
     ):
         run_name = agent.run_name_update(run_name)
         agent.prepare_run(total_timesteps)
@@ -91,11 +96,13 @@ class TrainingSession:
         elif hasattr(agent, "record_test_fn"):
             delattr(agent, "record_test_fn")
         try:
-            with logger as logger_run:
-                ctx = RunContext(logger_run, eval_freq, pbar, log_interval)
+            with logger as logger_run, TrainingProgress(strict_compiles) as progress:
+                ctx = RunContext(logger_run, eval_freq, pbar, log_interval, progress)
                 agent.run_training_loop(ctx)
-                agent.eval(ctx, total_timesteps)
-                ctx.progress.log(logger_run, total_timesteps)
+                progress.finish(logger_run, total_timesteps)
+                if eval_freq is not None:
+                    agent.eval(ctx, total_timesteps)
+                progress.log(logger_run, total_timesteps)
                 agent.save_params(logger_run.get_local_path("params"))
         finally:
             if hasattr(agent, "rollout_tracker"):
