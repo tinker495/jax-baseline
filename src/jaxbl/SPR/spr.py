@@ -578,10 +578,10 @@ class SPR(Q_Network_Family):
         actions = jnp.swapaxes(actions, 0, 1)
         filled = jnp.swapaxes(filled, 0, 1)
         target_projection = jnp.swapaxes(target_projection, 0, 1)
+        # Unrolled in full: as a loop, its stacked residuals become copies of several MB inside
+        # XLA's recorded CUDA graphs, and re-addressing those can crash in libcuda (#161).
         _, current_features = jax.lax.scan(
-            body,
-            initial_features,
-            actions,
+            body, initial_features, actions, unroll=self.prediction_depth
         )
         current_projection = jax.vmap(self.projection, in_axes=(None, None, 1), out_axes=1)(
             params, key, current_features
