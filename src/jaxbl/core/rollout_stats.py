@@ -19,6 +19,7 @@ from time import perf_counter
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from jaxbl.core.eval import log_measurement
 from jaxbl.core.runtime_adapters import MetricLogger
@@ -67,6 +68,54 @@ def device_episode_step(state, rewards, terminateds, truncateds, autoreset):
         terminateds | prev_done,
         completed,
     )
+
+
+class DeviceEpisodeReports:
+    """Episode rows of :func:`device_episode_step`, kept on the device between downloads.
+
+    A download stacks them in blocks of one length, padded with rows without a completed episode.
+    The number of steps since the last download varies, and stacking just those rows would
+    compile a new program for every length.
+    """
+
+    def __init__(self, record, worker_size, log_interval, device):
+        """``record`` is :meth:`EpisodeTracker.record`."""
+        self._record = record
+        # One block holds the steps of a log interval, unless that would waste device memory.
+        self._block = min(256, log_interval // worker_size + 2)
+        self._padding = jax.device_put(np.zeros((worker_size, 4), dtype=np.float32), device)
+        self._steps = []
+        self._rows = []
+
+    def add(self, steps, completed):
+        self._steps.append(steps)
+        self._rows.append(completed)
+
+    def flush(self, extra=None):
+        """Record the pending episodes; ``extra`` arrays join the download and are returned."""
+        with jax.profiler.TraceAnnotation("rollout.metrics"):
+            padded = self._rows + [self._padding] * (-len(self._rows) % self._block)
+            blocks, extra = jax.device_get(
+                (
+                    [
+                        jnp.stack(padded[start : start + self._block])
+                        for start in range(0, len(padded), self._block)
+                    ],
+                    extra,
+                )
+            )
+        for start, block in zip(range(0, len(padded), self._block), blocks, strict=True):
+            for time_idx, worker_idx in np.argwhere(block[..., 0]):
+                _, reward, length, timeout = block[time_idx, worker_idx]
+                self._record(
+                    self._steps[start + time_idx],
+                    episode_reward=float(reward),
+                    episode_length=int(length),
+                    timeout=float(timeout),
+                )
+        self._steps.clear()
+        self._rows.clear()
+        return extra
 
 
 class EpisodeTracker:

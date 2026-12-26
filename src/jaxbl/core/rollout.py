@@ -24,7 +24,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 from jaxbl.core.bulk_training import update_group_iters
@@ -35,7 +34,11 @@ from jaxbl.core.env_protocols import (
     vector_autoreset_mask,
 )
 from jaxbl.core.replay_protocol import ReplayWriter
-from jaxbl.core.rollout_stats import TrainingProgress, device_episode_step
+from jaxbl.core.rollout_stats import (
+    DeviceEpisodeReports,
+    TrainingProgress,
+    device_episode_step,
+)
 from jaxbl.core.runtime_adapters import MetricLogger
 
 
@@ -516,8 +519,9 @@ class RolloutEngine:
             ),
             spec.memory_device,
         )
-        completed_steps = []
-        completed_rows = []
+        reports = DeviceEpisodeReports(
+            spec.record_rollout_episode, spec.worker_size, log_interval, spec.memory_device
+        )
         pending_pulses = deque()
         pending_evals = deque()
         steps = 0
@@ -526,22 +530,6 @@ class RolloutEngine:
         def flush_checkpoint_pulses():
             while pending_pulses:
                 spec.checkpoint_pulse(*pending_pulses.popleft())
-
-        def flush_reports():
-            if not completed_rows:
-                return
-            with jax.profiler.TraceAnnotation("rollout.metrics"):
-                rows = np.asarray(jax.device_get(jnp.stack(completed_rows)))
-            for time_idx, worker_idx in np.argwhere(rows[..., 0]):
-                row = rows[time_idx, worker_idx]
-                spec.record_rollout_episode(
-                    completed_steps[time_idx],
-                    episode_reward=float(row[1]),
-                    episode_length=int(row[2]),
-                    timeout=float(row[3]),
-                )
-            completed_steps.clear()
-            completed_rows.clear()
 
         for steps in pbar:
             obs = env.current_obs()
@@ -614,21 +602,20 @@ class RolloutEngine:
                         timeout=float(rows[worker, 3]),
                     )
             if not checkpointing:
-                completed_steps.append(steps)
-                completed_rows.append(completed)
+                reports.add(steps, completed)
             if steps % spec.eval_freq == 0:
-                flush_reports()
+                reports.flush()
                 if pending_pulses:
                     pending_evals.append(steps)
                 else:
                     eval_result = spec.evaluate(steps)
             if log_due:
-                flush_reports()
+                reports.flush()
                 spec.progress.log(spec.logger_run, steps)
                 if eval_result is not None and lossque:
                     pbar.set_description(spec.describe(eval_result))
         flush_checkpoint_pulses()
-        flush_reports()
+        reports.flush()
         log_environment_metrics(env, spec.logger_run, steps)
         while pending_evals:
             eval_result = spec.evaluate(pending_evals.popleft())

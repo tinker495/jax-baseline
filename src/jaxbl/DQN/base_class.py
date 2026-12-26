@@ -204,6 +204,9 @@ class Q_Network_Family:
             # Calls overridden setup_model in children
             with jax.default_device(self.memory_device):
                 self.setup_model()
+            # Updates return arrays committed to the replay's device. Starting committed keeps
+            # the first update from changing the signature of every compiled call.
+            self._train_state = jax.device_put(self._train_state, self.memory_device)
 
     def save_params(self, path):
         if self.reward_normalizer is None:

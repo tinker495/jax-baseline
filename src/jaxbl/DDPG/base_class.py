@@ -203,6 +203,18 @@ class Deterministic_Policy_Gradient_Family:
             self._action_key = next(self.key_seq)
             self._train_key = next(self.key_seq)
             self._update_count = jnp.zeros((), dtype=jnp.int32)
+        if self._init_setup_model:
+            # Updates return arrays committed to the replay's device. Starting committed keeps
+            # the first update from changing the signature of every compiled call.
+            (
+                self._train_state,
+                self._action_key,
+                self._train_key,
+                self._update_count,
+            ) = jax.device_put(
+                (self._train_state, self._action_key, self._train_key, self._update_count),
+                self.memory_device,
+            )
         self._compiled_actions = jax.jit(self._get_actions)
         self._compiled_eval_actions = jax.jit(self._get_eval_actions)
         self._compiled_update = jax.jit(self._counted_update, static_argnums=2)
@@ -433,7 +445,11 @@ class Deterministic_Policy_Gradient_Family:
 
     @property
     def _train_state(self):
-        """Tuple of learner state threaded through `_train_step`; subclasses add a setter."""
+        """Tuple of learner state threaded through `_train_step`; subclasses define both parts."""
+        raise NotImplementedError
+
+    @_train_state.setter
+    def _train_state(self, value):
         raise NotImplementedError
 
     def _update_flags(self, step, diagnostics):
