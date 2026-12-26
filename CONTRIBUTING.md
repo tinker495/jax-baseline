@@ -45,6 +45,7 @@ The [README](README.md#installation) explains the dependency groups and GPU supp
 
 - `src/jaxbl/` imports only the standard library, `jax`, `numpy`, and `optax`. Environments, networks, replay storage, and loggers stay outside and reach the core through its protocols.
 - The training hot path stays compiled, and transfers between host and device stay at the boundaries. Support performance claims with the measurements that AGENTS.md describes.
+- Training code carries no performance instrumentation. Measure it from outside with [`.agents/skills/perf-audit/`](.agents/skills/perf-audit/SKILL.md).
 
 ## Tests
 
