@@ -1,6 +1,7 @@
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from functools import partial
+from itertools import groupby
 from typing import Any
 
 import jax
@@ -13,7 +14,7 @@ from jaxbl.core.replay_protocol import (
     SelfPredictionReplayNeed,
     require_replay_factory,
 )
-from jaxbl.DQN.base_class import Q_Network_Family
+from jaxbl.DQN.base_class import Q_Network_Family, device_update_count
 from jaxbl.DQN.training import QNetTrainResult
 from jaxbl.math.distributional import (
     MunchausenSpec,
@@ -267,11 +268,47 @@ class SPR(Q_Network_Family):
         )
         if last.collect_diagnostics:
             result.report.metrics.update(
-                self._compiled_action_churn(
-                    online_before, target_before, self.params, self.target_params, data["obses"]
+                self._action_churn_metrics(
+                    online_before, target_before, data["obses"], len(contexts)
                 )
             )
         return result
+
+    def _train_from_replay(self, contexts, run):
+        if not contexts[-1].collect_diagnostics:
+            return run(contexts)
+        # Probe on the first minibatch of the chunk, as with a host replay.
+        batch = self.replay_buffer.peek(self.batch_size, self.prioritized_replay_beta0)
+        online_before, target_before = self.params, self.target_params
+        result = run(contexts)
+        result.report.metrics.update(
+            self._action_churn_metrics(online_before, target_before, batch["obses"], len(contexts))
+        )
+        return result
+
+    def _update_plan(self, contexts):
+        # Every update is its own `_train_step` call here, so a reset is always on index 0. The
+        # longest return of the chunk bounds all of them and keeps its updates in one program.
+        horizon = max(self._return_horizon(context.train_steps_count) for context in contexts)
+        return tuple(
+            (
+                (
+                    ("diagnostics", contexts[0].diagnostics),
+                    ("resets", (0,) if reset else ()),
+                    ("horizon", horizon),
+                ),
+                len(tuple(updates)),
+            )
+            for reset, updates in groupby(contexts, key=lambda context: context.reset)
+        )
+
+    def _action_churn_metrics(self, online_before, target_before, obses, updates):
+        return {
+            **self._compiled_action_churn(
+                online_before, target_before, self.params, self.target_params, obses
+            ),
+            "loss/action_churn_updates_spanned": device_update_count(updates),
+        }
 
     def _action_churn(self, online_before, target_before, online_after, target_after, obses):
         """Greedy-action drift across one train call, on the first 32 sampled observations."""
@@ -285,9 +322,6 @@ class SPR(Q_Network_Family):
             "loss/online_action_churn": jnp.mean(online_before != online_after),
             "loss/target_action_churn": jnp.mean(target_before != target_after),
             "loss/online_target_action_agreement": jnp.mean(online_after == target_after),
-            "loss/action_churn_updates_spanned": jnp.asarray(
-                next(iter(obses.values())).shape[0] // self.batch_size
-            ),
         }
 
     def _image_augmentation(self, obs, key):

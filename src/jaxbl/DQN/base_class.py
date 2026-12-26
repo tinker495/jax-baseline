@@ -35,7 +35,7 @@ from jaxbl.optim import OptimizerFactory, require_optimizer_factory
 
 
 @lru_cache(maxsize=64)
-def _device_update_count(count):
+def device_update_count(count):
     """Chunk sizes repeat, so each distinct update count crosses to the device once."""
     return jax.device_put(np.asarray(count))
 
@@ -331,6 +331,14 @@ class Q_Network_Family:
         )
         return outputs
 
+    def _train_from_replay(self, contexts, run):
+        """Train a chunk on a device replay; ``run(contexts)`` is the lifecycle's compiled call."""
+        return run(contexts)
+
+    def _update_plan(self, contexts):
+        """Static flags of a device-replay chunk, as ``(flags, repeats)`` runs of equal updates."""
+        return (((("diagnostics", contexts[0].diagnostics),), len(contexts)),)
+
     def _update(self, state, key, count, data, **static):
         """One `_train_step` with its PRNG key and update counter carried on device.
 
@@ -385,7 +393,7 @@ class Q_Network_Family:
         metric_totals, histogram_totals = MetricTotals(), MetricTotals()
         shared_histograms = set(reports[-1].histograms)
         for report in reports:
-            weight = _device_update_count(report.update_count)
+            weight = device_update_count(report.update_count)
             metric_totals.add(report.metrics, dict.fromkeys(report.metrics, weight))
             histogram_totals.add(report.histograms, dict.fromkeys(report.histograms, weight))
             shared_histograms &= report.histograms.keys()

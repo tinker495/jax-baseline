@@ -500,17 +500,22 @@ class Deterministic_Policy_Gradient_Family:
         state, outputs = self._train_step(state, update_key, count, flags, **batch)
         return (state, key, count), outputs
 
-    def _update_group(self, carry, batches, pattern):
+    def _update_group(self, carry, batches, pattern, update):
         outputs = []
         for index, flags in enumerate(pattern):
-            carry, output = self._counted_update(
+            carry, output = update(
                 carry, jax.tree.map(lambda value, index=index: value[index], batches), flags
             )
             outputs.append(output)
         return carry, jax.tree.map(lambda *values: jnp.stack(values), *outputs)
 
-    def _planned_updates(self, carry, batches, plan):
-        """Run a chunk in update order: each segment scans `repeats` groups of its pattern."""
+    def _planned_updates(self, carry, batches, plan, update=None):
+        """Run a chunk in update order: each segment scans `repeats` groups of its pattern.
+
+        `update` defaults to `_counted_update`. One that draws its own minibatch takes no
+        `batches`.
+        """
+        update = self._counted_update if update is None else update
         outputs = []
         start = 0
         for pattern, repeats in plan:
@@ -522,9 +527,10 @@ class Deterministic_Policy_Gradient_Family:
                 batches,
             )
             carry, output = jax.lax.scan(
-                partial(self._update_group, pattern=pattern),
+                partial(self._update_group, pattern=pattern, update=update),
                 carry,
                 segment,
+                length=repeats,
                 unroll=min(repeats, max(1, SCAN_UNROLL // len(pattern))),
             )
             outputs.append(

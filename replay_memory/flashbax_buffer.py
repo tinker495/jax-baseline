@@ -339,15 +339,9 @@ class FlashbaxReplayBuffer:
             raise ValueError("Cannot sample from empty replay")
         self._sample_ready = True
 
-    def compile_batch_sizes(self, batch_sizes, beta=0.4):
-        """Compile ``sample`` and ``update_priorities`` for these batch sizes, without a draw."""
-        for size in batch_sizes:
-            self._sample_compiled.lower(self.state, self._key, size, beta).compile()
-            if self.priority is not None:
-                indexes, priorities = jax.device_put(
-                    (np.zeros(size, dtype=np.int32), np.zeros(size, dtype=np.float32)), self.device
-                )
-                self._update_compiled.lower(self.state, indexes, priorities).compile()
+    def peek(self, batch_size: int, beta=0.4):
+        """The batch that the next ``sample`` of this size draws, without drawing it."""
+        return self._sample_compiled(self.state, self._key, batch_size, beta)[1]
 
     def _sample(self, state, key, batch_size, beta):
         key, sample_key = jax.random.split(key)

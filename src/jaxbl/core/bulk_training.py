@@ -124,13 +124,8 @@ def rehearsal(agent):
 
 
 def resize_batch(data, rows):
-    """Repeat a replay sample up to ``rows`` rows, in the memory that holds the sample."""
-
-    def resize(value):
-        resized = np.resize(jax.device_get(value), (rows, *value.shape[1:]))
-        return jax.device_put(resized, value.sharding) if isinstance(value, jax.Array) else resized
-
-    return jax.tree.map(resize, data)
+    """Repeat a host replay sample up to ``rows`` rows."""
+    return jax.tree.map(lambda value: np.resize(value, (rows, *value.shape[1:])), data)
 
 
 def reshape_bulk_value(value, chunk_size, batch_size):
@@ -170,16 +165,51 @@ def _prepare_batch(
     return batch
 
 
+def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
+    """One update on a device replay: draw a minibatch, train, write its priorities back.
+
+    ``carry`` is ``(learner, replay_state, replay_key)``. A scan over this step draws every
+    minibatch from the whole replay, with the priorities that the previous update wrote.
+    ``update(learner, batch)`` returns ``(learner, priorities, outputs)``.
+    """
+    learner, replay_state, replay_key = carry
+    replay = agent.replay_buffer
+    replay_key, data = replay._sample(
+        replay_state, replay_key, agent.batch_size, agent.prioritized_replay_beta0
+    )
+    batch = _prepare_batch(
+        {name: value for name, value in data.items() if name != "indexes"},
+        obs_stats,
+        reward_stats,
+        chunk_size=None,
+        batch_size=agent.batch_size,
+        flat=False,
+        obs_apply=None if obs_stats is None else agent.obs_rms.apply,
+        reward_apply=None if reward_stats is None else agent.reward_normalizer.apply,
+    )
+    learner, priorities, outputs = update(learner, batch)
+    if agent.prioritized_replay:
+        replay_state = replay._update_priorities(replay_state, data["indexes"], priorities)
+    return (learner, replay_state, replay_key), outputs
+
+
+def zeros_like_outputs(outputs, sharding):
+    """Device zeros with the shapes of a lowered call's outputs, to rehearse what reads them."""
+    return jax.device_put(
+        jax.tree.map(lambda leaf: np.zeros(leaf.shape, leaf.dtype), outputs), sharding
+    )
+
+
 def prepare_replay_batch(
     data, *, chunk_size=None, batch_size=None, flat=False, obs_rms=None, rewards=None
 ):
-    """Replay sample -> learner batch with one explicit transfer and one compiled call.
+    """Host replay sample -> learner batch with one explicit transfer and one compiled call.
 
     PER weights are divided by the largest weight of their update's minibatch. Bulk samples
     (``chunk_size`` updates of ``batch_size``) become ``(chunk, batch, ...)``, or stay flat for
     learners that slice the chunk themselves (``flat``). Observations and rewards are
-    normalized with the current device statistics whatever the replay storage. ``indexes``
-    stays where the replay produced it for the priority write-back.
+    normalized with the current device statistics. ``indexes`` stays on the host for the
+    priority write-back.
     """
     batch = jax.device_put({name: value for name, value in data.items() if name != "indexes"})
     batch = _prepare_batch(

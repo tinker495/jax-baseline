@@ -5,7 +5,6 @@ Algorithm-family code depends on these minimal callable seams instead of naming
 a storage backend.
 """
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -81,7 +80,7 @@ class DeviceReplayBuffer(ReplayBuffer, Protocol):
     def require_sampleable(self, beta: float) -> None:
         ...
 
-    def compile_batch_sizes(self, batch_sizes: Iterable[int], beta: float = 0.4) -> None:
+    def peek(self, batch_size: int, beta: float = 0.4) -> dict[str, Any]:
         ...
 
     def prepare_add(
