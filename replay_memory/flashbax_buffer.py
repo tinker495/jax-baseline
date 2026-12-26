@@ -192,7 +192,11 @@ class FlashbaxReplayBuffer:
             if self.prediction_depth is not None:
                 example["sequence_index"] = jnp.zeros((), dtype=jnp.int32)
                 example["episode_ends"] = jnp.zeros((), dtype=bool)
-            self._state = jax.jit(self.buffer.init)(example)
+            # Flashbax starts some scalars weakly typed, but every compiled call returns strong
+            # types: without the cast, the programs compiled for the first state compile again.
+            self._state = jax.tree.map(
+                lambda value: value.astype(value.dtype), jax.jit(self.buffer.init)(example)
+            )
             self._pending = (
                 jax.tree.map(
                     lambda value: jnp.zeros(
