@@ -364,10 +364,12 @@ class FlashbaxReplayBuffer:
         )
         distances = positions[None, :] - positions[:, None]
         discounts = jnp.where(distances >= 0, self.gamma ** jnp.maximum(distances, 0), 0)
-        rewards = jnp.einsum(
-            "st,wtk->wsk",
-            discounts,
-            staged["rewards"] * (positions < lengths[:, None])[..., None],
+        # Not a matrix product: GPUs compute those at reduced precision by default, which costs
+        # returns three digits.
+        rewards = jnp.sum(
+            discounts[..., None]
+            * (staged["rewards"] * (positions < lengths[:, None])[..., None])[:, None],
+            axis=2,
         )
         items = {
             **staged,
