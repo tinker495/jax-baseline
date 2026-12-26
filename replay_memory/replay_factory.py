@@ -7,7 +7,6 @@ GPU-resident replay stays with Flashbax.
 from typing import Any
 
 import ferrb
-import jax
 
 from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
@@ -15,16 +14,6 @@ from jaxbl.core.replay_protocol import (
     ReplayBuffer,
     SelfPredictionReplayNeed,
 )
-
-
-class _TransitionReplay(ferrb.ReplayBuffer):
-    """Simulators may step on the device. One explicit transfer then copies the step to the host."""
-
-    def add(self, obs_t, action, reward, nxtobs_t, terminated, truncated=False, store_mask=None):
-        step: tuple[Any, ...] = (obs_t, action, reward, nxtobs_t, terminated, truncated)
-        if isinstance(reward, jax.Array):
-            step = jax.device_get(step)
-        super().add(*step, store_mask)
 
 
 class _SequenceReplay(ferrb.ReplayBuffer):
@@ -80,7 +69,7 @@ def make_replay_buffer(need: LocalReplayNeed) -> ReplayBuffer:
 
     options = _host_storage(need)
     if not sequences:
-        return _TransitionReplay(**options, n_step=need.n_step, gamma=need.gamma)
+        return ferrb.ReplayBuffer(**options, n_step=need.n_step, gamma=need.gamma)
     if need.priority is not None:
         # SPR and BBF divide importance weights by the largest one of the batch.
         options["is_weight_mode"] = "batch_max"

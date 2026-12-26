@@ -406,7 +406,8 @@ class MjlabSingleEnv(SingleEnv):
         return self._current(), info
 
     def step(self, action: Any) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
-        action = (jnp if self._vector.jax_arrays else np).asarray(action)
+        # Host actions reach the simulator through torch, without a detour over a JAX array.
+        action = action if isinstance(action, jax.Array) else np.asarray(action)
         self._vector.step(action[None])
         observation, reward, terminated, truncated, info = self._vector.get_result()
         reward, terminated, truncated = jax.device_get((reward[0], terminated[0], truncated[0]))

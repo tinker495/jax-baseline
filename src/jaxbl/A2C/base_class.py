@@ -622,8 +622,13 @@ class Actor_Critic_Policy_Gradient_Family:
                     completed_steps.clear()
                     completed_rows.clear()
             else:
-                done = np.logical_or(terminateds, truncateds)
                 autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
+                if isinstance(rewards, jax.Array):
+                    # A device simulator's step leaves the device here, in one explicit download.
+                    obs, next_obses, rewards, terminateds, truncateds, autoreset = jax.device_get(
+                        (obs, next_obses, rewards, terminateds, truncateds, autoreset)
+                    )
+                done = np.logical_or(terminateds, truncateds)
                 active = ~prev_done
                 ctx.progress.env_steps += int(active.sum())
                 scores[active] += rewards[active]
