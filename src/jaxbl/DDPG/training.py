@@ -12,6 +12,7 @@ rollout and the checkpoint training pulse live in `jaxbl.core.rollout`.
 from dataclasses import dataclass, replace
 
 import jax
+import jax.numpy as jnp
 
 from jaxbl.core.bulk_training import (
     _prepare_batch,
@@ -95,12 +96,14 @@ class DPGTrainingLifecycle:
             reward_state = self.agent.reward_normalizer.record_state(
                 reward_state, (rewards, terminated, truncated, active)
             )
+        # Built inside the trace: a closed-over device array is downloaded at compilation.
+        no_flags = jnp.zeros(terminated.shape, dtype=bool)
         episode_state, _, _, completed = device_episode_step(
             episode_state,
             rewards,
-            terminated if track_terminations else self.agent.replay_buffer._not_truncated,
-            truncated if track_terminations else self.agent.replay_buffer._not_truncated,
-            self.agent.replay_buffer._not_truncated,
+            terminated if track_terminations else no_flags,
+            truncated if track_terminations else no_flags,
+            no_flags,
         )
         replay_state, pending = self.agent.replay_buffer._add(
             replay_state, pending, batch, truncated, active

@@ -99,7 +99,7 @@ def preserve_physics_state(env: ManagerBasedRlEnv) -> Iterator[None]:
     model, data = sim.wp_model, sim.wp_data
     default_fields = sim.default_model_fields.copy()
     with wp.ScopedDevice(sim.wp_device):
-        # MuJoCo 3.8 INTEGRATION layout, including warmstart and history.
+        # MuJoCo 3.11 INTEGRATION layout, including warmstart and history.
         state = wp.array2d(
             shape=(
                 env.num_envs,
