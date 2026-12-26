@@ -3,8 +3,7 @@ from __future__ import annotations
 import sys
 import warnings
 from argparse import ArgumentParser, Namespace
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
@@ -70,38 +69,6 @@ def actor_critic_policy_kwargs(args: Namespace) -> dict[str, object]:
     return options
 
 
-# Updating the aggregate also overwrites every direction, so it has to be restored first.
-_TRANSFER_GUARDS = (
-    "jax_transfer_guard",
-    "jax_transfer_guard_host_to_device",
-    "jax_transfer_guard_device_to_device",
-    "jax_transfer_guard_device_to_host",
-)
-
-
-@contextmanager
-def _transfer_guard(args: Namespace) -> Iterator[None]:
-    """Training-loop scope where implicit host<->device transfers raise (AGENTS.md hot path)."""
-    if not args.strict_transfers:
-        yield
-        return
-    if jax.default_backend() == "cpu":
-        warnings.warn(
-            "--strict_transfers on the CPU backend catches implicit host-to-device transfers "
-            "only. Implicit device-to-host reads such as float(x) and np.asarray(x) do not "
-            "raise, because CPU arrays already are in host memory; check them on a GPU.",
-            stacklevel=3,
-        )
-    # `jax.transfer_guard` only covers the calling thread, and actor threads need the check too.
-    previous = {name: jax.config.values[name] for name in _TRANSFER_GUARDS}
-    jax.config.update("jax_transfer_guard", "disallow")
-    try:
-        yield
-    finally:
-        for name, level in previous.items():
-            jax.config.update(name, level)
-
-
 def _build_agent(runner: FamilyRunner, argv: list[str] | None):
     load_runtime_env()
     args = parse_runner_args(runner, argv)
@@ -155,20 +122,17 @@ def run_family(runner: FamilyRunner, argv=None):
                     stacklevel=2,
                 )
                 test_fn = headless_test
-        with _transfer_guard(args):
-            agent.learn(
-                int(args.steps),
-                experiment_name=args.experiment_name,
-                eval_num=args.eval_num,
-                log_interval=args.log_interval,
-                logger_factory=resolve_logger_factory(
-                    args, policy_kwargs=agent.policy_kwargs, run_metadata=run_metadata
-                ),
-                progress_factory=make_progress,
-                record_test_fn=partial(
-                    test_fn, existing_env=agent.eval_env, training_env=agent.env
-                ),
-            )
+        agent.learn(
+            int(args.steps),
+            experiment_name=args.experiment_name,
+            eval_num=args.eval_num,
+            log_interval=args.log_interval,
+            logger_factory=resolve_logger_factory(
+                args, policy_kwargs=agent.policy_kwargs, run_metadata=run_metadata
+            ),
+            progress_factory=make_progress,
+            record_test_fn=partial(test_fn, existing_env=agent.eval_env, training_env=agent.env),
+        )
         if not args.skip_test:
             agent.test()
         # Finish the run before interpreter shutdown: W&B's exit hook tears its service
@@ -192,15 +156,14 @@ def run_sebulba_family(runner: FamilyRunner, argv=None):
             shared_evaluation_env=False,
             algorithm_parameters=get_hyper_params(agent),
         )
-        with _transfer_guard(args):
-            agent.learn(
-                int(args.steps),
-                experiment_name=args.experiment_name,
-                logger_factory=resolve_logger_factory(
-                    args, policy_kwargs=agent.policy_kwargs, run_metadata=run_metadata
-                ),
-                progress_factory=make_progress,
-            )
+        agent.learn(
+            int(args.steps),
+            experiment_name=args.experiment_name,
+            logger_factory=resolve_logger_factory(
+                args, policy_kwargs=agent.policy_kwargs, run_metadata=run_metadata
+            ),
+            progress_factory=make_progress,
+        )
     finally:
         # `learn` has joined the actor thread, so nothing steps the environment any more.
         agent.env.close()

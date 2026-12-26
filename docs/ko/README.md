@@ -12,7 +12,7 @@ Jax-Baseline은 JAX로 작성한 강화학습 알고리즘 모음입니다. 두 
 ## 특징
 
 - 가치 기반, actor-critic, 결정적·확률적 policy gradient 알고리즘을 같은 형식의 명령행 runner로 실행합니다.
-- 학습 스텝을 JAX의 Just-In-Time(JIT) 컴파일로 실행하고, 호스트와 장치 사이의 전송은 명시적으로 처리합니다. `--strict_transfers`를 켜면 학습 중 암묵적 전송이 하나라도 생길 때 실행이 실패합니다.
+- 학습 스텝을 JAX의 Just-In-Time(JIT) 컴파일로 실행하고, 호스트와 장치 사이의 전송은 명시적으로 처리합니다. CI가 [성능 감사 도구](../../.agents/skills/perf-audit/SKILL.md)(영문)로 이를 확인합니다.
 - APE-X와 IMPALA를 Ray 없이 프로세스 하나에서 실행합니다.
 - CPU replay는 Rust로, GPU replay는 JAX로 동작합니다.
 
@@ -136,19 +136,25 @@ logger와 로그 경로 설정은 [`.env.example`](../../.env.example)에 있습
 
 다음 옵션은 학습 루프 바깥의 작업을 모두 꺼서 학습만 측정할 수 있게 합니다.
 
-| 옵션                 | 효과                                                                                                              |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `--logger none`      | 지표, 모델 파일, 테스트 영상을 쓰지 않습니다.                                                                     |
-| `--eval_num 0`       | `qnet`·`dpg`·`pg`의 주기적 평가와 최종 평가를 건너뜁니다. APE-X와 IMPALA는 평가하지 않으므로 이 옵션이 없습니다.  |
-| `--skip_test`        | 학습 뒤의 테스트 에피소드를 건너뜁니다. APE-X와 IMPALA도 받지만 원래 테스트를 하지 않습니다.                      |
-| `--strict_transfers` | 암묵적 전송이 생기면 실패합니다. CPU에서는 호스트에서 장치로 가는 전송만 잡으므로 반대 방향은 GPU에서 확인합니다. |
+| 옵션            | 효과                                                                                                             |
+| --------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `--logger none` | 지표, 모델 파일, 테스트 영상을 쓰지 않습니다.                                                                    |
+| `--eval_num 0`  | `qnet`·`dpg`·`pg`의 주기적 평가와 최종 평가를 건너뜁니다. APE-X와 IMPALA는 평가하지 않으므로 이 옵션이 없습니다. |
+| `--skip_test`   | 학습 뒤의 테스트 에피소드를 건너뜁니다. APE-X와 IMPALA도 받지만 원래 테스트를 하지 않습니다.                     |
 
 ```bash
 uv run python -m experiments.cli.dpg --algo SAC --env Pendulum-v1 --steps 5000 --learning_starts 1000 \
-  --logger none --eval_num 0 --skip_test --strict_transfers
+  --logger none --eval_num 0 --skip_test
 ```
 
-runner는 스스로 성능을 측정하지 않습니다. 정상 상태 처리량, 최대 메모리, 워밍업 뒤의 컴파일, 프로파일은 같은 옵션으로 [성능 감사 도구](../../.agents/skills/perf-audit/SKILL.md)(영문)를 실행해 확인합니다. 이 도구는 학습 코드를 바꾸지 않고 바깥에서 측정합니다.
+runner는 스스로 성능을 측정하거나 검사하지 않습니다. [성능 감사 도구](../../.agents/skills/perf-audit/SKILL.md)(영문)가 runner를 그대로 실행하면서 바깥에서 측정합니다. runner 옵션은 그대로 쓰고, 감사 옵션을 덧붙입니다.
+
+```bash
+uv run python .agents/skills/perf-audit/scripts/perf_audit.py dpg --algo SAC --env Pendulum-v1 --steps 5000 --learning_starts 1000 \
+  --logger none --eval_num 0 --skip_test --strict_transfers --strict_compiles
+```
+
+정상 상태 처리량과 최대 메모리를 출력합니다. 암묵적 전송(`--strict_transfers`)이나 워밍업 뒤의 컴파일(`--strict_compiles`)이 생기면 실패하게 할 수 있고, 명시적 전송이 일어나는 코드 위치(`--trace_transfers`), 프로파일 요약(`--profile_steps`), JSON 보고서(`--json`)도 얻을 수 있습니다.
 
 ## 구현 현황
 

@@ -1,12 +1,12 @@
 """Audit the performance of one training run without touching the training code.
 
 Runs a runner of ``experiments/cli`` unchanged and reports its steady-state throughput, peak
-device memory and compiles, and optionally a profiled window of its training loop. From the
-repository root:
+device memory and compiles. Options add a check for implicit transfers, the call sites of the
+explicit ones and a profiled window of the training loop. From the repository root:
 
     uv run python .agents/skills/perf-audit/scripts/perf_audit.py qnet --algo DQN \
         --env CartPole-v1 --steps 5000 --learning_starts 1000 --log_interval 500 \
-        --logger none --eval_num 0 --skip_test --strict_compiles --profile_steps 3000:3100
+        --logger none --eval_num 0 --skip_test --strict_transfers --strict_compiles
 
 Options that are not listed under ``--help`` go to the runner.
 
@@ -19,33 +19,50 @@ window.
 
 from __future__ import annotations
 
+import json
 import os
+import platform
 import sys
+import threading
 import time
 import warnings
 from argparse import ArgumentParser, ArgumentTypeError
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
+from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+_THIS_FILE = Path(__file__).resolve()
+ROOT = _THIS_FILE.parents[4]
+sys.path.insert(0, str(ROOT))
 
 # isort: off
-# Sets the XLA flags and the compilation cache of the runners, which JAX reads on import.
+# First: it sets the XLA flags and the persistent compilation cache of the runners as environment
+# variables, which JAX reads when it is imported. ``_run`` already imports JAX.
+from experiments.cli import _common  # noqa: E402, F401
 from experiments.cli import _run  # noqa: E402
 import jax  # noqa: E402
+import jaxlib  # noqa: E402
 from jax.profiler import ProfileData, TraceAnnotation  # noqa: E402
-from jaxbl.core.rollout_stats import TrainingProgress  # noqa: E402
+from jaxbl.core.rollout_stats import DeviceEpisodeReports, TrainingProgress  # noqa: E402
 from jaxbl.core.sebulba import Actor  # noqa: E402
 
 # isort: on
 
-# Runners whose ``--steps`` counts env steps, and those where it counts learner iterations while
-# an actor thread steps the environments.
-LOCAL_RUNNERS = ("qnet", "dpg", "pg")
-SEBULBA_RUNNERS = ("impala", "apex_qnet", "apex_dpg")
+RUNNERS = ("qnet", "dpg", "pg", "impala", "apex_qnet", "apex_dpg")
+# Raised whenever a key of the report of ``--json`` changes its meaning or disappears.
+JSON_SCHEMA_VERSION = 1
+
+# Updating the aggregate also overwrites every direction, so it has to be restored first.
+_TRANSFER_GUARDS = (
+    "jax_transfer_guard",
+    "jax_transfer_guard_host_to_device",
+    "jax_transfer_guard_device_to_device",
+    "jax_transfer_guard_device_to_host",
+)
 
 # Emitted once per missed jit cache. A hit in the persistent compilation cache emits it too.
 _BACKEND_COMPILE_EVENT = "/jax/core/compile/backend_compile_duration"
@@ -54,6 +71,7 @@ _COMPILE_EVENTS = {
     "/jax/core/compile/jaxpr_to_mlir_module_duration",
     _BACKEND_COMPILE_EVENT,
 }
+_CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
 
 # Spans the profiled window on the thread that trains.
 _WINDOW = "perf_audit.window"
@@ -109,6 +127,47 @@ class TraceSummary:
     modules: dict[str, Spans]
     # Other events of the threads that call JAX. They nest, so their times overlap.
     host_operations: dict[str, Spans]
+
+    def report(self) -> dict[str, Any]:
+        """The totals under the keys of the JSON report."""
+        gpu = None
+        if self.kernels.count or any(copy.count for copy in self.copies.values()):
+            gpu = {
+                "copies": {
+                    kind: {"count": copy.count, "bytes": copy.bytes, "seconds": copy.seconds}
+                    for kind, copy in self.copies.items()
+                },
+                "active_fraction": self.kernels.covered_seconds / self.seconds,
+                "kernels": self.kernels.count,
+            }
+        functions = [
+            {
+                "function": name,
+                "device_seconds": self.modules.get(name, Spans()).covered_seconds,
+                "calls": self.jit_calls.get(name, Spans()).count,
+                "host_seconds": self.jit_calls.get(name, Spans()).seconds,
+            }
+            for name in self.modules.keys() | self.jit_calls.keys()
+        ]
+        operations = [
+            {"operation": name, "count": spans.count, "seconds": spans.covered_seconds}
+            for name, spans in self.host_operations.items()
+        ]
+        return {
+            "seconds": self.seconds,
+            "gpu": gpu,
+            "dispatches": self.dispatches.count,
+            "host_reads": {
+                "count": self.host_reads.count,
+                "blocked_seconds": self.host_reads.seconds,
+            },
+            "top_functions": sorted(
+                functions, key=lambda item: (-item["device_seconds"], item["function"])
+            )[:_TOP],
+            "top_host_operations": sorted(
+                operations, key=lambda item: (-item["seconds"], item["operation"])
+            )[:_TOP],
+        }
 
 
 def summarize(data: ProfileData) -> TraceSummary:
@@ -208,52 +267,113 @@ def _function(module: str) -> str:
     return module.removeprefix("jit_")
 
 
-def print_summary(trace: TraceSummary, env_steps: int, update_steps: int) -> None:
-    def density(count: int) -> str:
-        ratios = [
-            f"{count / steps:.2f}/{unit}"
-            for steps, unit in ((env_steps, "env step"), (update_steps, "update"))
-            if steps
-        ]
-        return f"{count} ({', '.join(ratios)})" if ratios else str(count)
+# --- Call sites of explicit transfers -----------------------------------------------------------
 
-    print(f"  window       : {trace.seconds:.3f} s, {env_steps} env steps, {update_steps} updates")
-    if trace.kernels.count or any(copy.count for copy in trace.copies.values()):
-        for kind, copy in trace.copies.items():
-            print(
-                f"  {f'{kind} copies':<13}: {density(copy.count)}, "
-                f"{copy.bytes / 2**20:.2f} MiB, {copy.seconds * 1e3:.2f} ms"
+
+@dataclass(frozen=True)
+class Transfers:
+    calls: int = 0
+    # Arrays that moved. A call that transfers a pytree makes one copy for each of them.
+    arrays: int = 0
+    bytes: int = 0
+
+
+# By call site and direction.
+TransferSites = dict[tuple[str, str], Transfers]
+
+
+class TransferTracer:
+    """Counts the arrays that ``jax.device_put`` and ``jax.device_get`` move, by call site.
+
+    The device is JAX's default backend: H2D and D2H cross its border, D2D stays on it, and
+    ``host`` moves between NumPy and the CPU backend beside an accelerator. On the CPU backend,
+    H2D and D2H are the transfers that the run would make on an accelerator. Arrays that already
+    are where they should go do not count.
+    """
+
+    def __init__(self) -> None:
+        # The actor thread transfers as well.
+        self._lock = threading.Lock()
+        self._sites: TransferSites = {}
+
+    def snapshot(self) -> TransferSites:
+        with self._lock:
+            return dict(self._sites)
+
+    @contextmanager
+    def installed(self) -> Iterator[None]:
+        device_put, device_get = jax.device_put, jax.device_get
+
+        def traced_device_put(x, *args, **kwargs):
+            # Before the call, which may donate the buffers.
+            sources = [_devices(leaf) for leaf in jax.tree.leaves(x)]
+            result = device_put(x, *args, **kwargs)
+            leaves = jax.tree.leaves(result)
+            if not any(isinstance(leaf, jax.core.Tracer) for leaf in leaves):
+                self._record(
+                    (source, _devices(leaf), leaf.nbytes)
+                    for source, leaf in zip(sources, leaves, strict=True)
+                )
+            return result
+
+        def traced_device_get(x):
+            self._record(
+                (_devices(leaf), None, leaf.nbytes)
+                for leaf in jax.tree.leaves(x)
+                if isinstance(leaf, jax.Array)
             )
-        busy = trace.kernels.covered_seconds / trace.seconds
-        print(f"  GPU active   : {busy:.1%} of the window, idle {1 - busy:.1%}")
-        print(f"  GPU kernels  : {density(trace.kernels.count)}")
-    elif jax.default_backend() == "cpu":
-        print("  GPU          : the CPU backend has no copies, kernels or duty cycle to report")
-    else:
-        print("  GPU          : no events in the trace; check that CUPTI can access the GPU")
-    print(f"  dispatches   : {density(trace.dispatches.count)}")
-    print(
-        f"  host reads   : {density(trace.host_reads.count)}, "
-        f"blocked {trace.host_reads.seconds * 1e3:.2f} ms"
-    )
+            return device_get(x)
 
-    print("  top compiled functions (device time, calls from Python, host time in the calls)")
-    device_seconds = {name: ops.covered_seconds for name, ops in trace.modules.items()}
-    functions = sorted(
-        device_seconds.keys() | trace.jit_calls.keys(),
-        key=lambda name: (-device_seconds.get(name, 0.0), name),
+        jax.device_put, jax.device_get = traced_device_put, traced_device_get
+        try:
+            yield
+        finally:
+            jax.device_put, jax.device_get = device_put, device_get
+
+    def _record(self, moves: Iterable[tuple[set | None, set | None, int]]) -> None:
+        """Add one call; ``moves`` has the source, the target and the size of every array."""
+        found: dict[str, list[int]] = defaultdict(list)
+        for source, target, size in moves:
+            if source != target:
+                found[_direction(source, target)].append(size)
+        if not found:
+            return
+        site = _call_site()
+        with self._lock:
+            for direction, sizes in found.items():
+                total = self._sites.get((site, direction), Transfers())
+                self._sites[site, direction] = Transfers(
+                    total.calls + 1, total.arrays + len(sizes), total.bytes + sum(sizes)
+                )
+
+
+def _devices(leaf) -> set | None:
+    """Devices of a JAX array; None for a value in host memory."""
+    if isinstance(leaf, jax.Array) and not isinstance(leaf, jax.core.Tracer):
+        return leaf.devices()
+    return None
+
+
+def _direction(source: set | None, target: set | None) -> str:
+    backend = jax.default_backend()
+    from_device, to_device = (
+        devices is not None and any(device.platform == backend for device in devices)
+        for devices in (source, target)
     )
-    for name in functions[:_TOP]:
-        calls = trace.jit_calls.get(name, Spans())
-        print(
-            f"    {device_seconds.get(name, 0.0) * 1e3:9.2f} ms {calls.count:7d} "
-            f"{calls.seconds * 1e3:9.2f} ms  {name}"
-        )
-    print("  top host operations of the threads that call JAX (time, count; they nest)")
-    for name, spans in sorted(
-        trace.host_operations.items(), key=lambda item: -item[1].covered_seconds
-    )[:_TOP]:
-        print(f"    {spans.covered_seconds * 1e3:9.2f} ms {spans.count:7d}  {name}")
+    if from_device:
+        return "D2D" if to_device else "D2H"
+    return "H2D" if to_device else "host"
+
+
+def _call_site() -> str:
+    """The innermost line of this repository that led to the transfer."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        path = Path(frame.f_code.co_filename)
+        if path.is_relative_to(ROOT) and "site-packages" not in path.parts and path != _THIS_FILE:
+            return f"{path.relative_to(ROOT)}:{frame.f_lineno}"
+        frame = frame.f_back
+    return "outside the repository"
 
 
 # --- Audit of the running training loop ---------------------------------------------------------
@@ -276,11 +396,19 @@ class Mark:
     time: float
     env_steps: int
     update_steps: int
-    # Env steps by the count of loop iterations. Unlike ``env_steps``, which a loop that keeps its
-    # statistics on the device updates only when it logs, it is right between two log boundaries;
-    # it includes the rows that only reset an environment.
-    loop_env_steps: int
+    # Iterations of the loop so far, in steps of its progress bar.
+    loop_steps: int
     compile_events: int
+    transfers: TransferSites
+
+
+@dataclass(frozen=True)
+class Options:
+    strict_transfers: bool
+    strict_compiles: bool
+    trace_transfers: bool
+    window: tuple[int, int] | None
+    profile_dir: Path
 
 
 class Audit:
@@ -291,13 +419,12 @@ class Audit:
     the logging itself have been compiled. The profiled window does not count towards it.
     """
 
-    def __init__(self, strict_compiles: bool, window: tuple[int, int] | None, local: bool):
-        self._strict_compiles = strict_compiles
-        self._window = window
-        self._local = local
+    def __init__(self, options: Options):
+        self._options = options
         self._explain_cache_misses = jax.config.values["jax_explain_cache_misses"]
         # The actor thread compiles as well; appending to a list is atomic.
         self._compile_events: list[CompileEvent] = []
+        self._tracer = TransferTracer() if options.trace_transfers else None
 
         self._progress: TrainingProgress | None = None
         self._stride = 0
@@ -305,6 +432,9 @@ class Audit:
         self._loop_ended = False
         # False while the policy of an actor thread has yet to act with published parameters.
         self._actor_warm = True
+        # The on-policy loop of a device simulator counts its env steps on the device and adds
+        # them to TrainingProgress only when it logs.
+        self._counts_on_device = False
 
         self._logged_updates = 0
         self._begin: Mark | None = None
@@ -317,18 +447,31 @@ class Audit:
         # Totals before the profiler starts, at both ends of the window and after it stops. An
         # actor thread keeps stepping while the profiler starts and stops.
         self._window_marks: list[Mark] = []
-        self._excluded_marks: tuple[Mark, Mark] | None = None
         self._trace: ProfileData | None = None
         self._window_cut_short = False
 
     def install(self) -> None:
         """Attach to the seams of the runners, for the rest of the process."""
         jax.monitoring.register_event_duration_secs_listener(self._on_compile)
+        jax.monitoring.register_event_listener(self._on_event)
 
+        build_agent = _run._build_agent
         make_progress = _run.make_progress
         create_progress = TrainingProgress.__init__
         log = TrainingProgress.log
+        flush_reports = DeviceEpisodeReports.flush
         create_actor = Actor.__init__
+
+        def audited_build_agent(*args, **kwargs):
+            parsed_args, env_builder, agent = build_agent(*args, **kwargs)
+            learn = type(agent).learn
+
+            def audited_learn(agent, *args, **kwargs):
+                with self._guarded_transfers(), self._traced_transfers():
+                    return learn(agent, *args, **kwargs)
+
+            type(agent).learn = audited_learn
+            return parsed_args, env_builder, agent
 
         def audited_make_progress(*args, **kwargs):
             self._stride = range(*args).step
@@ -347,6 +490,11 @@ class Audit:
             log(progress, logger, steps)
             self._on_log_boundary()
 
+        def audited_flush_reports(reports, extra=None):
+            # ``extra`` is the count of env steps on the device.
+            self._counts_on_device |= extra is not None
+            return flush_reports(reports, extra)
+
         def audited_create_actor(actor, env, policy, *args, **kwargs):
             self._actor_warm = False
 
@@ -358,10 +506,42 @@ class Audit:
 
             create_actor(actor, env, audited_policy, *args, **kwargs)
 
+        _run._build_agent = audited_build_agent
         _run.make_progress = audited_make_progress
         TrainingProgress.__init__ = audited_create_progress
         TrainingProgress.log = audited_log
+        DeviceEpisodeReports.flush = audited_flush_reports
         Actor.__init__ = audited_create_actor
+
+    @contextmanager
+    def _guarded_transfers(self) -> Iterator[None]:
+        """Make implicit transfers between host and device raise."""
+        if not self._options.strict_transfers:
+            yield
+            return
+        if jax.default_backend() == "cpu":
+            warnings.warn(
+                "--strict_transfers on the CPU backend catches implicit host-to-device transfers "
+                "only. Implicit device-to-host reads such as float(x) and np.asarray(x) do not "
+                "raise, because CPU arrays already are in host memory; check them on a GPU.",
+                stacklevel=4,
+            )
+        # `jax.transfer_guard` only covers the calling thread, and actor threads need the check too.
+        previous = {name: jax.config.values[name] for name in _TRANSFER_GUARDS}
+        jax.config.update("jax_transfer_guard", "disallow")
+        try:
+            yield
+        finally:
+            for name, level in previous.items():
+                jax.config.update(name, level)
+
+    @contextmanager
+    def _traced_transfers(self) -> Iterator[None]:
+        if self._tracer is None:
+            yield
+            return
+        with self._tracer.installed():
+            yield
 
     # Events of the run, in the order in which they occur.
 
@@ -371,8 +551,8 @@ class Audit:
         The vectorized on-policy loop asks for each iteration one ahead of time, so its window
         holds as many iterations as requested but begins and ends one earlier.
         """
-        if self._window is not None:
-            start, end = self._window
+        if self._options.window is not None:
+            start, end = self._options.window
             if self._recording is not None:
                 if step >= end:
                     self._close_window()
@@ -397,7 +577,7 @@ class Audit:
         ):
             jax.block_until_ready(jax.live_arrays())
             self._steady_start = self._mark()
-            if self._strict_compiles:
+            if self._options.strict_compiles:
                 jax.config.update("jax_explain_cache_misses", True)
         self._logged_updates = updates
 
@@ -436,21 +616,22 @@ class Audit:
         self._window_marks.append(self._mark())
         self._trace = session.stop()
         self._recording = None
-        if self._steady_start is not None:
-            self._excluded_marks = self._window_marks[0], self._mark()
+        self._window_marks.append(self._mark())
 
     def _on_compile(self, event: str, duration_secs: float, **metadata: str | int) -> None:
         if event in _COMPILE_EVENTS:
-            progress = self._progress
-            self._compile_events.append(
-                CompileEvent(
-                    event,
-                    str(metadata["fun_name"]),
-                    duration_secs,
-                    0 if progress is None else progress.env_steps,
-                    0 if progress is None else progress.update_steps,
-                )
-            )
+            self._add_compile_event(event, str(metadata["fun_name"]), duration_secs)
+
+    def _on_event(self, event: str, **metadata: str | int) -> None:
+        if event == _CACHE_HIT_EVENT:
+            self._add_compile_event(event, "", 0.0)
+
+    def _add_compile_event(self, event: str, function: str, seconds: float) -> None:
+        progress = self._progress
+        env_steps, updates = (
+            (0, 0) if progress is None else (progress.env_steps, progress.update_steps)
+        )
+        self._compile_events.append(CompileEvent(event, function, seconds, env_steps, updates))
 
     @property
     def _run_progress(self) -> TrainingProgress:
@@ -464,93 +645,152 @@ class Audit:
             time.perf_counter(),
             progress.env_steps,
             progress.update_steps,
-            self._iterations * self._stride if self._local else progress.env_steps,
+            self._iterations * self._stride,
             len(self._compile_events),
+            {} if self._tracer is None else self._tracer.snapshot(),
         )
 
     # Report
 
-    def report(self, profile_dir: Path) -> list[str]:
-        """Print the results and return why the audit fails, if it does."""
-        failures = self._report_steady_state()
-        if self._window is not None:
-            failures += self._report_window(profile_dir)
-        return failures
+    def _env_steps(self, start: Mark, end: Mark) -> int:
+        """Real transitions between two marks around the profiled window, without autoreset rows.
 
-    def _report_steady_state(self) -> list[str]:
+        A loop that counts on the device is behind there, so its iterations count instead. Its
+        simulators reset within the step, so each iteration is a transition of every worker.
+        """
+        if self._counts_on_device:
+            return end.loop_steps - start.loop_steps
+        return end.env_steps - start.env_steps
+
+    def report(self) -> tuple[dict[str, Any], list[str]]:
+        """The results under the keys of the JSON report, and why the audit fails, if it does."""
         begin, start, end = self._begin, self._steady_start, self._end
         if begin is None or end is None:
             raise RuntimeError("The run ended without a training loop")
-        print("\nPerformance")
         failures = []
-        if start is None or end.update_steps == start.update_steps:
-            print(
-                f"  steady state : not reached in {end.time - begin.time:.2f} s; it starts after "
-                "the first whole log interval with updates, outside the profiled window"
-            )
-            if self._strict_compiles:
+        steady = self._steady_state(begin, start, end)
+        if self._options.strict_compiles:
+            if steady is None:
                 failures.append("--strict_compiles checked nothing: no steady state")
-        else:
-            seconds = end.time - start.time
-            env_steps = end.env_steps - start.env_steps
-            updates = end.update_steps - start.update_steps
-            if self._excluded_marks is not None:
-                before, after = self._excluded_marks
-                seconds -= after.time - before.time
-                env_steps -= after.loop_env_steps - before.loop_env_steps
-                updates -= after.update_steps - before.update_steps
-            warmup = self._compile_events[begin.compile_events : start.compile_events]
-            steady = self._compile_events[start.compile_events : end.compile_events]
-            print(f"  warmup       : {start.time - begin.time:.2f} s, {_describe_compiles(warmup)}")
-            if updates:
-                print(
-                    f"  steady state : {seconds:.2f} s, {env_steps / seconds:.1f} env steps/s, "
-                    f"{updates / seconds:.1f} updates/s, {_describe_compiles(steady)}"
-                )
-            else:
-                print("  steady state : only the profiled window, which is slower; train longer")
-            compiled = [event for event in steady if event.name == _BACKEND_COMPILE_EVENT]
-            for function, count in Counter(event.function for event in compiled).most_common():
-                first = next(event for event in compiled if event.function == function)
-                print(
-                    f"    compiled after warmup: {function} x{count}, first at "
-                    f"{first.env_steps} env steps and {first.update_steps} updates"
-                )
-            if compiled and self._strict_compiles:
-                names = ", ".join(dict.fromkeys(event.function for event in compiled))
+            elif steady["compiles"]["count"]:
+                names = ", ".join(item["function"] for item in steady["compiles"]["functions"])
                 failures.append(f"--strict_compiles: compiled after warmup: {names}")
-        if self._memory is None:
-            print("  peak memory  : not reported by this backend")
-        else:
-            print(
-                f"  peak memory  : {self._memory['peak_bytes_in_use'] / 2**20:.1f} MiB "
-                f"of {self._memory['bytes_limit'] / 2**20:.1f} MiB "
-                f"on {jax.local_devices()[0].device_kind}"
-            )
-        return failures
+        if self._options.window is not None and self._trace is None:
+            failures.append("--profile_steps: training ended before the window")
+        memory = None
+        if self._memory is not None:
+            memory = {
+                "peak_bytes": self._memory["peak_bytes_in_use"],
+                "limit_bytes": self._memory["bytes_limit"],
+            }
+        results = {
+            "loop_seconds": end.time - begin.time,
+            "steady_state": steady,
+            "memory": memory,
+            "profile": self._profile(),
+            "explicit_transfers": self._explicit_transfers(begin, start, end),
+        }
+        return results, failures
 
-    def _report_window(self, profile_dir: Path) -> list[str]:
-        if self._window is None or self._trace is None:
-            return ["--profile_steps: training ended before the window"]
-        start, end = self._window
-        print(f"\nProfile of steps {start}:{end}")
-        _, opened, closed = self._window_marks
-        print_summary(
-            summarize(self._trace),
-            closed.loop_env_steps - opened.loop_env_steps,
-            closed.update_steps - opened.update_steps,
-        )
-        compiles = self._compile_events[opened.compile_events : closed.compile_events]
-        if compiles:
-            print(f"  not warm     : {_describe_compiles(compiles)} inside; start it later")
-        if self._window_cut_short:
-            print(f"  cut short    : training ended before step {end}")
+    def _steady_state(self, begin: Mark, start: Mark | None, end: Mark) -> dict[str, Any] | None:
+        if start is None or end.update_steps == start.update_steps:
+            return None
+        seconds = end.time - start.time
+        env_steps = end.env_steps - start.env_steps
+        updates = end.update_steps - start.update_steps
+        if self._trace is not None and self._window_marks[0].time >= start.time:
+            before, _, _, after = self._window_marks
+            seconds -= after.time - before.time
+            env_steps -= self._env_steps(before, after)
+            updates -= after.update_steps - before.update_steps
+        # Without an update, the profiled window took up the whole steady state.
+        measured = updates > 0
+        return {
+            "warmup_seconds": start.time - begin.time,
+            "warmup_compiles": self._compiles(begin, start),
+            "seconds": seconds,
+            "env_steps": env_steps,
+            "update_steps": updates,
+            "env_steps_per_second": env_steps / seconds if measured else None,
+            "updates_per_second": updates / seconds if measured else None,
+            "compiles": self._compiles(start, end),
+        }
+
+    def _compiles(self, start: Mark, end: Mark) -> dict[str, Any]:
+        """Compiles between two marks. Their time includes tracing and loading from the cache."""
+        events = self._compile_events[start.compile_events : end.compile_events]
+        compiled = [event for event in events if event.name == _BACKEND_COMPILE_EVENT]
+        first = {event.function: event for event in reversed(compiled)}
+        return {
+            "count": len(compiled),
+            "cache_hits": sum(event.name == _CACHE_HIT_EVENT for event in events),
+            "seconds": sum(event.seconds for event in events),
+            "functions": [
+                {
+                    "function": function,
+                    "count": count,
+                    "first_env_steps": first[function].env_steps,
+                    "first_update_steps": first[function].update_steps,
+                }
+                for function, count in Counter(event.function for event in compiled).most_common()
+            ],
+        }
+
+    def _profile(self) -> dict[str, Any] | None:
+        """Summarize the profiled window and export its trace."""
+        if self._options.window is None or self._trace is None:
+            return None
+        _, opened, closed, _ = self._window_marks
         # Unique, since several audits may share the directory.
         session_id = f"{time.strftime('%Y_%m_%d_%H_%M_%S')}_{os.getpid()}"
-        jax.profiler.export_profile_data(self._trace, profile_dir, session_id=session_id)
-        [path] = Path(profile_dir, "plugins", "profile", session_id).glob("*.xplane.pb")
-        print(f"  trace        : {path}")
-        return []
+        directory = self._options.profile_dir
+        jax.profiler.export_profile_data(self._trace, directory, session_id=session_id)
+        [path] = Path(directory, "plugins", "profile", session_id).glob("*.xplane.pb")
+        return {
+            "requested_steps": list(self._options.window),
+            "cut_short": self._window_cut_short,
+            "env_steps": self._env_steps(opened, closed),
+            "update_steps": closed.update_steps - opened.update_steps,
+            "compiles": self._compiles(opened, closed),
+            **summarize(self._trace).report(),
+            "trace": str(path),
+        }
+
+    def _explicit_transfers(
+        self, begin: Mark, start: Mark | None, end: Mark
+    ) -> dict[str, Any] | None:
+        """Call sites in the profiled window, else in the steady state, else in the whole loop."""
+        if self._tracer is None:
+            return None
+        if self._trace is not None:
+            scope, (_, first, last, _) = "profiled window", self._window_marks
+            env_steps = self._env_steps(first, last)
+        else:
+            scope, first, last = (
+                ("whole training loop", begin, end)
+                if start is None or end.update_steps == start.update_steps
+                else ("steady state", start, end)
+            )
+            env_steps = last.env_steps - first.env_steps
+        sites = []
+        for (site, direction), total in last.transfers.items():
+            earlier = first.transfers.get((site, direction), Transfers())
+            if total.calls > earlier.calls:
+                sites.append(
+                    {
+                        "site": site,
+                        "direction": direction,
+                        "calls": total.calls - earlier.calls,
+                        "arrays": total.arrays - earlier.arrays,
+                        "bytes": total.bytes - earlier.bytes,
+                    }
+                )
+        return {
+            "scope": scope,
+            "env_steps": env_steps,
+            "update_steps": last.update_steps - first.update_steps,
+            "sites": sorted(sites, key=lambda item: (-item["bytes"], item["site"])),
+        }
 
 
 class AuditedBar:
@@ -570,12 +810,118 @@ class AuditedBar:
         self._bar.set_description(description)
 
 
-def _describe_compiles(events: Iterable[CompileEvent]) -> str:
-    """Number of compiles and their time, which includes tracing and loading from the cache."""
-    events = list(events)
-    count = sum(event.name == _BACKEND_COMPILE_EVENT for event in events)
-    seconds = sum(event.seconds for event in events)
-    return f"{count} compile{'' if count == 1 else 's'} ({seconds:.2f} s)"
+# --- Printed report -----------------------------------------------------------------------------
+
+
+def print_report(results: dict[str, Any]) -> None:
+    print("\nPerformance")
+    steady = results["steady_state"]
+    if steady is None:
+        print(
+            f"  steady state : not reached in {results['loop_seconds']:.2f} s; it starts after "
+            "the first whole log interval with updates, outside the profiled window"
+        )
+    else:
+        print(
+            f"  warmup       : {steady['warmup_seconds']:.2f} s, "
+            f"{_describe_compiles(steady['warmup_compiles'])}"
+        )
+        if steady["updates_per_second"] is None:
+            print("  steady state : only the profiled window, which is slower; train longer")
+        else:
+            print(
+                f"  steady state : {steady['seconds']:.2f} s, "
+                f"{steady['env_steps_per_second']:.1f} env steps/s, "
+                f"{steady['updates_per_second']:.1f} updates/s, "
+                f"{_describe_compiles(steady['compiles'])}"
+            )
+        for item in steady["compiles"]["functions"]:
+            print(
+                f"    compiled after warmup: {item['function']} x{item['count']}, first at "
+                f"{item['first_env_steps']} env steps and {item['first_update_steps']} updates"
+            )
+    memory = results["memory"]
+    if memory is None:
+        print("  peak memory  : not reported by this backend")
+    else:
+        print(
+            f"  peak memory  : {memory['peak_bytes'] / 2**20:.1f} MiB "
+            f"of {memory['limit_bytes'] / 2**20:.1f} MiB on {jax.local_devices()[0].device_kind}"
+        )
+    if results["profile"] is not None:
+        _print_profile(results["profile"])
+    if results["explicit_transfers"] is not None:
+        _print_transfers(results["explicit_transfers"])
+
+
+def _print_profile(profile: dict[str, Any]) -> None:
+    start, end = profile["requested_steps"]
+    gpu, reads = profile["gpu"], profile["host_reads"]
+    print(f"\nProfile of steps {start}:{end}")
+    print(
+        f"  window       : {profile['seconds']:.3f} s, {profile['env_steps']} env steps, "
+        f"{profile['update_steps']} updates"
+    )
+    if gpu is not None:
+        for kind, copy in gpu["copies"].items():
+            print(
+                f"  {f'{kind} copies':<13}: {_density(copy['count'], profile)}, "
+                f"{copy['bytes'] / 2**20:.2f} MiB, {copy['seconds'] * 1e3:.2f} ms"
+            )
+        busy = gpu["active_fraction"]
+        print(f"  GPU active   : {busy:.1%} of the window, idle {1 - busy:.1%}")
+        print(f"  GPU kernels  : {_density(gpu['kernels'], profile)}")
+    elif jax.default_backend() == "cpu":
+        print("  GPU          : the CPU backend has no copies, kernels or duty cycle to report")
+    else:
+        print("  GPU          : no events in the trace; check that CUPTI can access the GPU")
+    print(f"  dispatches   : {_density(profile['dispatches'], profile)}")
+    print(
+        f"  host reads   : {_density(reads['count'], profile)}, "
+        f"blocked {reads['blocked_seconds'] * 1e3:.2f} ms"
+    )
+    print("  top compiled functions (device time, calls from Python, host time in the calls)")
+    for item in profile["top_functions"]:
+        print(
+            f"    {item['device_seconds'] * 1e3:9.2f} ms {item['calls']:7d} "
+            f"{item['host_seconds'] * 1e3:9.2f} ms  {item['function']}"
+        )
+    print("  top host operations of the threads that call JAX (time, count; they nest)")
+    for item in profile["top_host_operations"]:
+        print(f"    {item['seconds'] * 1e3:9.2f} ms {item['count']:7d}  {item['operation']}")
+    if profile["compiles"]["count"]:
+        print(f"  not warm     : {_describe_compiles(profile['compiles'])} inside; start it later")
+    if profile["cut_short"]:
+        print(f"  cut short    : training ended before step {end}")
+    print(f"  trace        : {profile['trace']}")
+
+
+def _print_transfers(transfers: dict[str, Any]) -> None:
+    print(
+        f"\nExplicit transfers in the {transfers['scope']}: "
+        f"{transfers['env_steps']} env steps, {transfers['update_steps']} updates"
+    )
+    print(f"  {'':4} {'calls':>8} {'arrays':>9} {'KiB':>12}  call site")
+    for item in transfers["sites"]:
+        print(
+            f"  {item['direction']:4} {item['calls']:8d} {item['arrays']:9d} "
+            f"{item['bytes'] / 2**10:12.1f}  {item['site']}"
+        )
+
+
+def _density(count: int, totals: dict[str, Any]) -> str:
+    ratios = [
+        f"{count / totals[key]:.2f}/{unit}"
+        for key, unit in (("env_steps", "env step"), ("update_steps", "update"))
+        if totals[key]
+    ]
+    return f"{count} ({', '.join(ratios)})" if ratios else str(count)
+
+
+def _describe_compiles(compiles: dict[str, Any]) -> str:
+    count, hits = compiles["count"], compiles["cache_hits"]
+    cached = f", {hits} from the cache" if hits else ""
+    return f"{count} compile{'' if count == 1 else 's'} ({compiles['seconds']:.2f} s{cached})"
 
 
 # --- Command line -------------------------------------------------------------------------------
@@ -594,11 +940,22 @@ def main(argv: list[str] | None = None) -> int:
         allow_abbrev=False,
         description="Audit the performance of a training run. All other options go to the runner.",
     )
-    parser.add_argument("runner", choices=(*LOCAL_RUNNERS, *SEBULBA_RUNNERS))
+    parser.add_argument("runner", choices=RUNNERS)
+    parser.add_argument(
+        "--strict_transfers",
+        action="store_true",
+        help="fail on any implicit transfer between host and device during training",
+    )
     parser.add_argument(
         "--strict_compiles",
         action="store_true",
         help="exit with 1 if anything is compiled after warmup, and log why JAX missed its cache",
+    )
+    parser.add_argument(
+        "--trace_transfers",
+        action="store_true",
+        help="list the call sites of jax.device_put and jax.device_get with their direction, "
+        "calls and bytes, in the profiled window or else the steady state; slows every call down",
     )
     parser.add_argument(
         "--profile_steps",
@@ -613,15 +970,47 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("runs", "perf_audit"),
         help="where to write the .xplane.pb trace (default %(default)s)",
     )
+    parser.add_argument(
+        "--json", type=Path, metavar="PATH", help="also write the report to this JSON file"
+    )
     args, runner_argv = parser.parse_known_args(argv)
 
     run: Callable[[list[str]], int] = import_module(f"experiments.cli.{args.runner}").main
-    audit = Audit(args.strict_compiles, args.profile_steps, args.runner in LOCAL_RUNNERS)
+    audit = Audit(
+        Options(
+            strict_transfers=args.strict_transfers,
+            strict_compiles=args.strict_compiles,
+            trace_transfers=args.trace_transfers,
+            window=args.profile_steps,
+            profile_dir=args.profile_dir,
+        )
+    )
     audit.install()
     run(runner_argv)
-    failures = audit.report(args.profile_dir)
+    results, failures = audit.report()
+    print_report(results)
     for failure in failures:
         print(f"FAILED {failure}", file=sys.stderr)
+    if args.json is not None:
+        report = {
+            "schema_version": JSON_SCHEMA_VERSION,
+            "runner": args.runner,
+            "runner_args": runner_argv,
+            "strict_transfers": args.strict_transfers,
+            "strict_compiles": args.strict_compiles,
+            "environment": {
+                "backend": jax.default_backend(),
+                "device": jax.local_devices()[0].device_kind,
+                "jax": jax.__version__,
+                "jaxlib": jaxlib.__version__,
+                "python": platform.python_version(),
+            },
+            "failures": failures,
+            **results,
+        }
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        print(f"\nJSON report    : {args.json}")
     return 1 if failures else 0
 
 

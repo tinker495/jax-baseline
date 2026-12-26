@@ -10,7 +10,7 @@ Jax-Baseline is a collection of reinforcement learning algorithms written in JAX
 ## Features
 
 - Value-based, actor-critic, and deterministic/stochastic policy gradient algorithms behind one set of command-line runners.
-- Training steps compiled with JAX's Just-In-Time (JIT) compilation, with transfers between host and device kept explicit. `--strict_transfers` fails a run on any implicit transfer during training.
+- Training steps compiled with JAX's Just-In-Time (JIT) compilation, with transfers between host and device kept explicit. The [performance audit](.agents/skills/perf-audit/SKILL.md) checks this in CI.
 - APE-X and IMPALA in a single process, without Ray.
 - CPU replay in Rust and GPU replay in JAX.
 
@@ -134,19 +134,25 @@ uv run --group dashboard python -m experiments.cli.dashboard
 
 These options turn off everything around the training loop, so that a run measures training alone:
 
-| Option               | Effect                                                                                                                               |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `--logger none`      | Writes no metrics, model files, or test video.                                                                                       |
-| `--eval_num 0`       | Skips the periodic and the final evaluation of `qnet`, `dpg`, and `pg`. APE-X and IMPALA never evaluate and do not have this option. |
-| `--skip_test`        | Skips the test episodes after training. APE-X and IMPALA accept it, but never run a test.                                            |
-| `--strict_transfers` | Fails on an implicit transfer. On a CPU it only catches transfers from host to device, so check the other direction on a GPU.        |
+| Option          | Effect                                                                                                                               |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `--logger none` | Writes no metrics, model files, or test video.                                                                                       |
+| `--eval_num 0`  | Skips the periodic and the final evaluation of `qnet`, `dpg`, and `pg`. APE-X and IMPALA never evaluate and do not have this option. |
+| `--skip_test`   | Skips the test episodes after training. APE-X and IMPALA accept it, but never run a test.                                            |
 
 ```bash
 uv run python -m experiments.cli.dpg --algo SAC --env Pendulum-v1 --steps 5000 --learning_starts 1000 \
-  --logger none --eval_num 0 --skip_test --strict_transfers
+  --logger none --eval_num 0 --skip_test
 ```
 
-The runners do not measure themselves. To get the steady-state throughput, peak memory, late compiles, and a profile of an unmodified run, use the [performance audit](.agents/skills/perf-audit/SKILL.md) with the same options.
+The runners do not measure or check themselves. The [performance audit](.agents/skills/perf-audit/SKILL.md) runs them unmodified, with the same options and its own:
+
+```bash
+uv run python .agents/skills/perf-audit/scripts/perf_audit.py dpg --algo SAC --env Pendulum-v1 --steps 5000 --learning_starts 1000 \
+  --logger none --eval_num 0 --skip_test --strict_transfers --strict_compiles
+```
+
+It reports the steady-state throughput and peak memory, fails on implicit transfers (`--strict_transfers`) and late compiles (`--strict_compiles`), lists where explicit transfers happen (`--trace_transfers`), summarizes a profile (`--profile_steps`), and writes everything to a file (`--json`).
 
 ## Implementation Status
 

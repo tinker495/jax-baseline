@@ -33,11 +33,6 @@ def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentP
     runner.add_args(parser)
     add_logger_args(parser)
     parser.add_argument(
-        "--strict_transfers",
-        action="store_true",
-        help="fail on any implicit host<->device transfer during training (AGENTS.md hot-path rule)",
-    )
-    parser.add_argument(
         "--skip_test",
         action="store_true",
         help="skip the test episodes after training (APE-X and IMPALA never run them)",
