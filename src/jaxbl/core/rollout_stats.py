@@ -14,12 +14,35 @@ average their episodes in :class:`jaxbl.core.sebulba.RolloutMetrics` instead.
 
 import statistics
 from collections import deque
+from dataclasses import dataclass, field
+from time import perf_counter
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from jaxbl.core.eval import log_measurement
+from jaxbl.core.runtime_adapters import MetricLogger
+
+
+@dataclass
+class TrainingProgress:
+    """Performed training transitions and minibatch update rounds for one run.
+
+    Update rounds count a joint actor/critic minibatch once. Time includes
+    evaluation within the training session; evaluation transitions are excluded.
+    """
+
+    env_steps: int = 0
+    update_steps: int = 0
+    started_at: float = field(default_factory=perf_counter)
+
+    def log(self, logger: MetricLogger | None, steps: int) -> None:
+        if logger is None:
+            return
+        logger.log_metric("progress/env_steps", self.env_steps, steps)
+        logger.log_metric("progress/update_steps", self.update_steps, steps)
+        logger.log_metric("time/elapsed_seconds", perf_counter() - self.started_at, steps)
 
 
 @jax.jit
@@ -75,17 +98,16 @@ class DeviceEpisodeReports:
 
     def flush(self, extra=None):
         """Record the pending episodes; ``extra`` arrays join the download and are returned."""
-        with jax.profiler.TraceAnnotation("rollout.metrics"):
-            padded = self._rows + [self._padding] * (-len(self._rows) % self._block)
-            blocks, extra = jax.device_get(
-                (
-                    [
-                        _stack_report_block(padded[start : start + self._block])
-                        for start in range(0, len(padded), self._block)
-                    ],
-                    extra,
-                )
+        padded = self._rows + [self._padding] * (-len(self._rows) % self._block)
+        blocks, extra = jax.device_get(
+            (
+                [
+                    _stack_report_block(padded[start : start + self._block])
+                    for start in range(0, len(padded), self._block)
+                ],
+                extra,
             )
+        )
         for start, block in zip(range(0, len(padded), self._block), blocks, strict=True):
             for time_idx, worker_idx in np.argwhere(block[..., 0]):
                 _, reward, length, timeout = block[time_idx, worker_idx]

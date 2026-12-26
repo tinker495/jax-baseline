@@ -37,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 from experiments.cli import _run  # noqa: E402
 import jax  # noqa: E402
 from jax.profiler import ProfileData, TraceAnnotation  # noqa: E402
-from jaxbl.core.performance import TrainingProgress  # noqa: E402
+from jaxbl.core.rollout_stats import TrainingProgress  # noqa: E402
 from jaxbl.core.sebulba import Actor  # noqa: E402
 
 # isort: on
@@ -341,10 +341,10 @@ class Audit:
             self._progress = progress
             self._begin = self._mark()
 
-        def audited_log(progress, logger, steps, **kwargs):
+        def audited_log(progress, logger, steps):
             if self._loop_ended:
                 self._finish()
-            log(progress, logger, steps, **kwargs)
+            log(progress, logger, steps)
             self._on_log_boundary()
 
         def audited_create_actor(actor, env, policy, *args, **kwargs):

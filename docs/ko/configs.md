@@ -114,7 +114,6 @@ uv run python -m experiments.cli.exp experiments/configs/atari/dqn_breakout.yaml
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `progress/env_steps`    | 평가와 자동 reset용 dummy 행을 제외한 실제 학습 transition 수                                                             |
 | `progress/update_steps` | 수행된 minibatch 업데이트 횟수. 같은 minibatch의 actor·critic 갱신은 한 번으로 센다.                                      |
-| `performance/*`         | 종료 시 한 번 기록하는 속도, 컴파일 횟수, 최대 메모리. [성능 측정](README.md#%EC%84%B1%EB%8A%A5-%EC%B8%A1%EC%A0%95) 참고  |
 | `time/elapsed_seconds`  | 학습 시작 이후 경과 시간. 학습 중 평가와 액터 스레드 종료는 포함하고, 환경 생성·모델 초기화·체크포인트 직렬화는 제외한다. |
 
 기존 그래프의 step 축은 유지한다. 일반 계열의 `steps` 예산은 vector worker의 slot 수로
