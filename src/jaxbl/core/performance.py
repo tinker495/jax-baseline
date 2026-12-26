@@ -2,7 +2,7 @@
 
 A run starts slowly: it fills the replay, trains for the first time and compiles every stage on
 its first call. Throughput is therefore measured from the end of that warmup to the end of
-training. The device is waited for only at those two moments, never per step or update.
+training. The measurement waits for the device only at those two moments, never per step or update.
 """
 
 import warnings

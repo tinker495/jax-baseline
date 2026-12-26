@@ -47,6 +47,11 @@ def device_episode_step(state, rewards, terminateds, truncateds, autoreset):
     )
 
 
+@jax.jit
+def _stack_report_block(rows):
+    return jnp.stack(rows)
+
+
 class DeviceEpisodeReports:
     """Episode rows of :func:`device_episode_step`, kept on the device between downloads.
 
@@ -75,7 +80,7 @@ class DeviceEpisodeReports:
             blocks, extra = jax.device_get(
                 (
                     [
-                        jnp.stack(padded[start : start + self._block])
+                        _stack_report_block(padded[start : start + self._block])
                         for start in range(0, len(padded), self._block)
                     ],
                     extra,

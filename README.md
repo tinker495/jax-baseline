@@ -146,7 +146,7 @@ Performance
   peak memory  : 242.8 MiB of 16374.0 MiB on NVIDIA GeForce RTX 4080 SUPER
 ```
 
-- **Steady state:** it starts after the first whole log interval with updates, when every stage has been compiled, and ends with training. `qnet`, `dpg`, and `pg` set the interval with `--log_interval`; it is 200 learner iterations for APE-X and 10 for IMPALA. A shorter run reports that it did not reach the steady state. The device is synchronized only at the start and the end of the steady state. Periodic evaluations inside it count as training time, so turn them off with `--eval_num 0`.
+- **Steady state:** it starts after the first whole log interval with updates, when every stage has been compiled, and ends with training. `qnet`, `dpg`, and `pg` set the interval with `--log_interval`; it is 200 learner iterations for APE-X and 10 for IMPALA. A shorter run reports that it did not reach the steady state. The performance monitor itself adds only two device synchronizations, at the start and the end of the steady state. The training loop keeps its own, such as periodic logging or IMPALA's wait for the accelerator. Periodic evaluations inside it count as training time, so turn them off with `--eval_num 0`.
 - **Compiles:** the time includes tracing and loading from the persistent compilation cache.
 - **Peak memory:** the highest use of accelerator memory by JAX since the process started. CPU runs omit it. It includes scratch buffers that XLA allocates while it compiles on a GPU, which can exceed what training needs (243 MiB instead of 7 MiB in the run above). The runners cache compiled programs, so to compare two setups, run each twice and use the second run.
 
