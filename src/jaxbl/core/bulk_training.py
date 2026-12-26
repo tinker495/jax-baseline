@@ -133,13 +133,6 @@ def resize_batch(data, rows):
     return jax.tree.map(resize, data)
 
 
-def normalize_bulk_weight_value(value):
-    shape = getattr(value, "shape", None)
-    if shape is None or len(shape) < 2:
-        return value
-    return value / value.max(axis=1, keepdims=True)
-
-
 def reshape_bulk_value(value, chunk_size, batch_size):
     shape = getattr(value, "shape", None)
     if shape is None or len(shape) == 0:
@@ -161,12 +154,12 @@ def host_priority_values(values):
 def _prepare_batch(
     batch, obs_stats, reward_stats, chunk_size, batch_size, flat, obs_apply, reward_apply
 ):
-    if chunk_size is not None and "weights" in batch:
-        # PER weights are max-normalized per update, as a single-update sample would be.
-        weights = normalize_bulk_weight_value(
-            reshape_bulk_value(batch["weights"], chunk_size, batch_size)
-        )
-        batch["weights"] = weights.reshape(batch["weights"].shape) if flat else weights
+    if "weights" in batch:
+        # The scale that a replay gives its weights depends on the backend and on the sample size.
+        # Every update divides them by the largest weight of its own minibatch instead.
+        weights = batch["weights"].reshape((chunk_size or 1, -1))
+        weights = weights / weights.max(axis=1, keepdims=True)
+        batch["weights"] = weights.reshape(batch["weights"].shape)
     if chunk_size is not None and not flat:
         batch = jax.tree.map(lambda value: reshape_bulk_value(value, chunk_size, batch_size), batch)
     if obs_apply is not None:
@@ -182,11 +175,11 @@ def prepare_replay_batch(
 ):
     """Replay sample -> learner batch with one explicit transfer and one compiled call.
 
-    Bulk samples (``chunk_size`` updates of ``batch_size``) get PER weights normalized per
-    update and become ``(chunk, batch, ...)``, or stay flat for learners that slice the
-    chunk themselves (``flat``). Observations and rewards are normalized with the current
-    device statistics whatever the replay storage. ``indexes`` stays where the replay
-    produced it for the priority write-back.
+    PER weights are divided by the largest weight of their update's minibatch. Bulk samples
+    (``chunk_size`` updates of ``batch_size``) become ``(chunk, batch, ...)``, or stay flat for
+    learners that slice the chunk themselves (``flat``). Observations and rewards are
+    normalized with the current device statistics whatever the replay storage. ``indexes``
+    stays where the replay produced it for the priority write-back.
     """
     batch = jax.device_put({name: value for name, value in data.items() if name != "indexes"})
     batch = _prepare_batch(

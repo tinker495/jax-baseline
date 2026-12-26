@@ -358,17 +358,9 @@ class FlashbaxReplayBuffer:
         sampled_priorities = sum_tree.get_batch(state.sum_tree_state, indexes)
         if self.prediction_depth is not None:
             batch = self._sample_sequence(state, batch)
-            minimum = jnp.min(sampled_priorities)
-        else:
-            # ponytail: O(capacity) minimum normalizes IS weights over the whole buffer;
-            # use a min tree if prioritized replay profiling makes this significant.
-            leaves = state.sum_tree_state.nodes[2**state.sum_tree_state.tree_depth - 1 :][
-                : self.max_size
-            ]
-            minimum = jnp.min(jnp.where(leaves > 0, leaves, jnp.inf))
         return key, {
             **batch,
-            "weights": (minimum / sampled_priorities) ** beta,
+            "weights": (jnp.min(sampled_priorities) / sampled_priorities) ** beta,
             "indexes": indexes,
         }
 

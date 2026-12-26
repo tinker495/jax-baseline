@@ -70,9 +70,6 @@ def make_replay_buffer(need: LocalReplayNeed) -> ReplayBuffer:
     options = _host_storage(need)
     if not sequences:
         return ferrb.ReplayBuffer(**options, n_step=need.n_step, gamma=need.gamma)
-    if need.priority is not None:
-        # SPR and BBF divide importance weights by the largest one of the batch.
-        options["is_weight_mode"] = "batch_max"
     return _SequenceReplay(**options, sequence_length=need.prediction_depth)
 
 
