@@ -53,10 +53,15 @@ class UpdateFlags(NamedTuple):
 
 
 def merge_actor_metrics(metrics, actor_metrics, actor_updated):
-    """Per-update metrics and counts; actor metrics count only on actor-update steps."""
-    counts = {name: jnp.asarray(1) for name in metrics}
+    """Per-update metrics and counts; actor metrics count only on actor-update steps.
+
+    Explicit dtypes: the placeholders of a skipped actor update are weakly typed otherwise, and
+    folding both kinds of reports would compile the fold for every combination.
+    """
+    counts = {name: jnp.asarray(1, dtype=jnp.int32) for name in metrics}
     counts.update(dict.fromkeys(actor_metrics, jnp.asarray(actor_updated, dtype=jnp.int32)))
-    return {**metrics, **actor_metrics}, counts
+    metrics = {**metrics, **actor_metrics}
+    return {name: jnp.asarray(value, dtype=jnp.float32) for name, value in metrics.items()}, counts
 
 
 @jax.jit(static_argnums=1)
@@ -391,14 +396,16 @@ class Deterministic_Policy_Gradient_Family:
                 initial_alpha = float(self._ent_coef.split("_")[1])
                 assert initial_alpha > 0.0, "The initial value of ent_coef must be greater than 0"
                 init_value = math.log(initial_alpha)
-            self.log_ent_coef = jax.device_put(init_value)
             self.auto_entropy = True
         else:
             try:
-                self.log_ent_coef = jnp.log(float(self._ent_coef))
+                init_value = jnp.log(float(self._ent_coef))
             except ValueError as err:
                 raise ValueError(f"Invalid value for ent_coef: {self._ent_coef}") from err
             self.auto_entropy = False
+        # Updates return a strongly typed scalar. A weakly typed start (a Python float) would
+        # compile every update program a second time.
+        self.log_ent_coef = jnp.asarray(init_value, dtype=jnp.float32)
 
         self.ent_coef_optimizer = track_optimizer(
             optax.adam(self.ent_coef_learning_rate), self.ent_coef_learning_rate
@@ -452,24 +459,33 @@ class Deterministic_Policy_Gradient_Family:
     def _train_state(self, value):
         raise NotImplementedError
 
+    @property
+    def _schedule_period(self):
+        """Updates after which the static flags repeat, apart from resets."""
+        return self._actor_schedule[0]
+
+    @property
+    def _reset_period(self):
+        """Shrink-and-perturb period, or ``None`` without resets."""
+        return self.reset_freq if self.scaled_by_reset else None
+
     def _update_flags(self, step, diagnostics):
         period, offset = self._actor_schedule
         return UpdateFlags(
             actor=(step - offset) % period == 0,
-            reset=self.scaled_by_reset and step % self.reset_freq == 0,
+            reset=self._reset_period is not None and step % self._reset_period == 0,
             diagnostics=diagnostics,
         )
 
-    def _update_plan(self, first_step, count, diagnostics):
+    def _update_plan(self, flags):
         """Run-length encode a chunk's per-update flags into `(pattern, repeats)` segments.
 
         Patterns are one actor period long, so a chunk becomes a scan over the phase-rotated
-        pattern plus a tail of `count % period` updates; a reset is its own segment.
+        pattern plus a tail of `len(flags) % period` updates; a reset is its own segment.
         """
         period, _ = self._actor_schedule
-        flags = [self._update_flags(first_step + index, diagnostics) for index in range(count)]
         plan = []
-        for start in range(0, count, period):
+        for start in range(0, len(flags), period):
             pattern = tuple(flags[start : start + period])
             if plan and plan[-1][0] == pattern:
                 plan[-1] = (pattern, plan[-1][1] + 1)

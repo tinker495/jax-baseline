@@ -1,6 +1,7 @@
 """Small helpers for chunked replay training pulses."""
 
-from functools import lru_cache
+import math
+from contextlib import contextmanager
 
 import jax
 import numpy as np
@@ -10,12 +11,6 @@ import numpy as np
 # a worker-32 group (640 updates) stalled for 12+ minutes at 14 GB RSS, likely compiling.
 # ponytail: one cap for every algorithm; tune per model if compile time or speed demands it.
 SCAN_UNROLL = 8
-
-
-def bulk_train_hook(agent):
-    if not getattr(agent, "supports_bulk_training", False):
-        return None
-    return getattr(agent, "_train_on_bulk", None)
 
 
 def update_group_iters(worker_size, train_freq):
@@ -32,98 +27,110 @@ def bulk_group_size(agent):
     return agent.gradient_steps * update_group_iters(agent.worker_size, agent.train_freq)
 
 
-def bulk_chunk_size(agent):
-    """Largest chunk: max_bulk_updates_per_pulse rounded down to whole groups.
+def uses_bulk_pulse(agent):
+    """Whether this run's pulses train in compiled chunks instead of update by update.
 
-    A group is never split: when it exceeds the cap, the chunk is one whole group.
+    It depends on the run, not on the length of one pulse: a short pulse of a checkpointed run
+    must not bring in the programs of the update-by-update path.
+    """
+    return (
+        agent.supports_bulk_training
+        and bulk_chunk_size(agent) > 1
+        and (agent.use_checkpointing or bulk_group_size(agent) > 1)
+    )
+
+
+def bulk_chunk_size(agent):
+    """Updates in one full chunk: whole groups and whole actor periods, at most the pulse cap.
+
+    A group is never split: when no such chunk fits the cap, the chunk is one group.
     """
     max_chunk = int(agent.max_bulk_updates_per_pulse)
     if max_chunk <= 0:
         raise ValueError("max_bulk_updates_per_pulse must be greater than 0")
-    group = bulk_group_size(agent)
-    return group * max(1, max_chunk // group)
+    unit = _chunk_unit(agent)
+    return max_chunk // unit * unit or bulk_group_size(agent)
 
 
-def uses_bulk_pulse(agent, gradient_steps):
-    if bulk_train_hook(agent) is None or gradient_steps <= 1:
-        return False
-    return bulk_chunk_size(agent) > 1
+def _chunk_unit(agent):
+    """Fewest updates that make whole groups and whole actor periods."""
+    return math.lcm(bulk_group_size(agent), agent._schedule_period)
+
+
+def bulk_chunk_sizes(agent):
+    """The chunk sizes of this run, largest first: a full chunk, a short chunk and one group.
+
+    Every size costs compile time before the first update. The short chunk, an eighth of a full
+    one, keeps short pulses and the ends of long ones from running group by group: on a GPU,
+    a call costs far more than the updates of a small network.
+    """
+    group, chunk, unit = bulk_group_size(agent), bulk_chunk_size(agent), _chunk_unit(agent)
+    sizes = {group, chunk, chunk // 8 // unit * unit or group}
+    if not agent.use_checkpointing:
+        # A regular pulse is one group, or up to two when the workers' steps leave a remainder.
+        ragged = agent.worker_size > agent.train_freq and agent.worker_size % agent.train_freq
+        sizes = {size for size in sizes if size <= (2 * group if ragged else group)}
+    return tuple(sorted(sizes, reverse=True))
 
 
 def bulk_chunk_schedule(agent, gradient_steps):
-    """Split a pulse into chunks made of whole update groups (e.g. 20 -> (20,), not 16 + 4)."""
+    """Split a pulse into the largest chunks that fit, down to single update groups.
+
+    Pulses of any length thus run programs of a few sizes only. A chunk of more than one group
+    starts on a multiple of the actor period, so its delayed updates always have the same
+    positions. It never holds a scheduled reset, whose position would make every such chunk a
+    new program.
+    """
     group = bulk_group_size(agent)
-    groups, ragged = divmod(int(gradient_steps), group)
-    if ragged:
+    if gradient_steps % group:
         raise ValueError(
             f"Pulse of {gradient_steps} updates is not a multiple of the update group ({group})"
         )
-    chunks = bulk_chunk_plan(groups, bulk_chunk_buckets(bulk_chunk_size(agent) // group))
-    # Leftover groups stay bulk chunks; single-update leftovers go to the scalar path.
-    leftover = (1,) * (groups - sum(chunks)) if group > 1 else ()
-    return tuple(group * chunk for chunk in chunks + leftover)
+    period, reset_period = agent._schedule_period, agent._reset_period
+    sizes = bulk_chunk_sizes(agent)
+    step = agent.train_steps_count
+    end = step + gradient_steps
 
-
-@lru_cache(maxsize=128)
-def bulk_chunk_plan(gradient_steps, buckets):
-    calls = [0] + [gradient_steps + 1] * gradient_steps
-    scalar_counts = [0] + [gradient_steps + 1] * gradient_steps
-    first_chunks = [0] * (gradient_steps + 1)
-
-    for steps in range(1, gradient_steps + 1):
-        calls[steps] = calls[steps - 1] + 1
-        scalar_counts[steps] = scalar_counts[steps - 1] + 1
-
-        for bucket in buckets:
-            if bucket > steps:
-                continue
-            candidate_calls = calls[steps - bucket] + 1
-            candidate_scalars = scalar_counts[steps - bucket]
-            if (candidate_calls, candidate_scalars, -bucket) >= (
-                calls[steps],
-                scalar_counts[steps],
-                -first_chunks[steps],
-            ):
-                continue
-            calls[steps] = candidate_calls
-            scalar_counts[steps] = candidate_scalars
-            first_chunks[steps] = bucket
+    def fits(size):
+        return (
+            step % period == 0
+            and step + size <= end
+            and (reset_period is None or step // reset_period == (step + size) // reset_period)
+        )
 
     chunks = []
-    remaining = gradient_steps
-    while remaining > 0:
-        chunk_size = first_chunks[remaining]
-        if chunk_size <= 0:
-            remaining -= 1
-            continue
-        chunks.append(chunk_size)
-        remaining -= chunk_size
+    while step < end:
+        chunks.append(next(size for size in sizes if size == group or fits(size)))
+        step += chunks[-1]
     return tuple(chunks)
 
 
-def bulk_chunk_buckets(max_chunk):
-    chunk_size = int(max_chunk)
-    buckets = []
-    while chunk_size >= 2:
-        buckets.append(chunk_size)
-        chunk_size //= 2
-    if buckets and buckets[-1] != 2:
-        buckets.append(2)
-    return tuple(buckets)
+def chunk_phases(agent, chunk_size):
+    """Positions in the actor period at which chunks of this size start."""
+    period = agent._schedule_period
+    if chunk_size % period == 0 and chunk_size != bulk_group_size(agent):
+        return (0,)
+    return tuple({(agent.train_steps_count + i * chunk_size) % period for i in range(period)})
 
 
-def make_train_contexts(agent, context_type, steps, chunk_size, **kwargs):
-    contexts = []
-    for _ in range(chunk_size):
-        agent.train_steps_count += 1
-        contexts.append(
-            context_type(
-                steps=steps,
-                train_steps_count=agent.train_steps_count,
-                **kwargs,
-            )
-        )
-    return tuple(contexts)
+@contextmanager
+def rehearsal(agent):
+    """Call updates only to compile them: the learner state they return is discarded."""
+    carry = agent._train_state, agent._train_key, agent._update_count
+    try:
+        yield
+    finally:
+        agent._train_state, agent._train_key, agent._update_count = carry
+
+
+def resize_batch(data, rows):
+    """Repeat a replay sample up to ``rows`` rows, in the memory that holds the sample."""
+
+    def resize(value):
+        resized = np.resize(jax.device_get(value), (rows, *value.shape[1:]))
+        return jax.device_put(resized, value.sharding) if isinstance(value, jax.Array) else resized
+
+    return jax.tree.map(resize, data)
 
 
 def normalize_bulk_weight_value(value):

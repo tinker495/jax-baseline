@@ -11,7 +11,10 @@ import optax
 
 from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.host_acting import copy_to_host_device
-from jaxbl.DDPG.base_class import Deterministic_Policy_Gradient_Family
+from jaxbl.DDPG.base_class import (
+    Deterministic_Policy_Gradient_Family,
+    merge_actor_metrics,
+)
 from jaxbl.DDPG.metrics import critic_metrics
 from jaxbl.DDPG.ou_noise import ou_step
 from jaxbl.math.jax_utils import convert_normalized_obs
@@ -230,7 +233,7 @@ class DDPG(Deterministic_Policy_Gradient_Family):
                     "loss/targets": jnp.mean(targets),
                 }
             )
-        metric_counts = {name: jnp.asarray(1) for name in metrics}
+        metrics, metric_counts = merge_actor_metrics(metrics, {}, flags.actor)
 
         target_critic_params = soft_update(
             critic_params, target_critic_params, self.target_network_update_tau

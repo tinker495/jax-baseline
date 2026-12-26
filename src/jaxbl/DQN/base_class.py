@@ -52,6 +52,8 @@ class Q_Network_Family:
     flat_bulk_batches = False
     # IQN/FQF/SPR consume a PRNG key in every forward pass; the others only with param noise.
     _uses_rng = False
+    # Every update runs the same program, whatever its position in the schedule.
+    _schedule_period = 1
 
     def __init__(
         self,
@@ -206,7 +208,22 @@ class Q_Network_Family:
                 self.setup_model()
             # Updates return arrays committed to the replay's device. Starting committed keeps
             # the first update from changing the signature of every compiled call.
-            self._train_state = jax.device_put(self._train_state, self.memory_device)
+            (
+                self._train_state,
+                self._action_key,
+                self._eval_key,
+                self._train_key,
+                self._update_count,
+            ) = jax.device_put(
+                (
+                    self._train_state,
+                    self._action_key,
+                    self._eval_key,
+                    self._train_key,
+                    self._update_count,
+                ),
+                self.memory_device,
+            )
 
     def save_params(self, path):
         if self.reward_normalizer is None:
@@ -330,6 +347,15 @@ class Q_Network_Family:
         """Gradient updates one `_train_step` call performs on `data`."""
         return 1
 
+    @property
+    def _reset_period(self) -> int | None:
+        """Shrink-and-perturb period, or ``None`` without resets."""
+        return None
+
+    def _return_horizon(self, first_update):
+        """Static bound on the n-step length of a chunk that starts at ``first_update``."""
+        return self.n_step
+
     def _forward_key(self, key):
         return key if self.param_noise or self._uses_rng else None
 
@@ -394,10 +420,8 @@ class Q_Network_Family:
         self._action_key, self._eval_key, self._train_key = (next(self.key_seq) for _ in range(3))
         self._update_count = jnp.asarray(self.train_steps_count, dtype=jnp.int32)
 
-    def _sample_batch(self, batch_size=None):
+    def _sample_batch(self, batch_size):
         """Common batch sampling logic for Q-Network family algorithms."""
-        if batch_size is None:
-            batch_size = self.batch_size
         if self.prioritized_replay:
             return self.replay_buffer.sample(batch_size, self.prioritized_replay_beta0)
         else:
