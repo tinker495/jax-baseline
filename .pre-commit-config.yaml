@@ -35,3 +35,4 @@ repos:
           - mdformat-gfm==0.3.7
           - mdformat-black
           - mdformat-footnote
+          - mdformat-frontmatter==2.0.8

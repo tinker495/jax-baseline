@@ -77,7 +77,6 @@ In regular `qnet`, `dpg`, and `pg` runs, `eval_eps` sets the number of episodes 
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `progress/env_steps`    | Actual training transitions, excluding evaluation and the dummy rows of automatic resets                                                                                                     |
 | `progress/update_steps` | Minibatch updates performed. Actor and critic updates on the same minibatch count once.                                                                                                      |
-| `performance/*`         | Speed, compile counts, and peak memory, logged once at the end; see [Measure performance](../../README.md#measure-performance)                                                               |
 | `time/elapsed_seconds`  | Time since training started. It includes evaluation during training and shutdown of the actor thread, and excludes environment creation, model initialization, and checkpoint serialization. |
 
 The step axis of existing plots is unchanged. The `steps` budget of the regular families counts vector worker slots and can include dummy rows. The budget of the Sebulba families counts learner iterations. To compare families, use whichever metric above fits the purpose.

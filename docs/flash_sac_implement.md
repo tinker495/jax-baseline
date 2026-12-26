@@ -139,7 +139,7 @@ The speed comes from how each step is executed:
 
 - **Compiled hot paths:**
   - Action selection, updates, reward normalization and replay batch preparation are each one compiled call.
-  - Transfers between host and device are explicit; `--strict_transfers` fails on any implicit one.
+  - Transfers between host and device are explicit; `--strict_transfers` of the [performance audit](../.agents/skills/perf-audit/SKILL.md) fails on any implicit one.
 - **Bulk updates** (`train_freq` and `gradient_steps` both 32): 32 updates run as one compiled scan every 32 env steps, keeping one update per env step.
   - The acting policy can be up to 32 updates behind, where upstream updates after every step.
 - **Host-simulated envs:**

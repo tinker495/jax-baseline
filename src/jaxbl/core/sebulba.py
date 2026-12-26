@@ -21,7 +21,7 @@ from jaxbl.core.env_protocols import (
     log_environment_metrics,
     vector_autoreset_mask,
 )
-from jaxbl.core.performance import TrainingProgress
+from jaxbl.core.rollout_stats import TrainingProgress
 
 
 @dataclass(frozen=True)
@@ -113,8 +113,6 @@ class Actor:
         self._params: Any = None
         self._rollout: Future[None]
         self.stopping = threading.Event()
-        # Set once an action was chosen with published parameters, so the policy is compiled.
-        self.acting = threading.Event()
         self.metrics = RolloutMetrics()
 
     def publish(self, params: Any) -> None:
@@ -149,10 +147,7 @@ class Actor:
 
         while not self.stopping.is_set():
             obs = self._env.current_obs()
-            params = self._params
-            actions, log_probs = self._policy(params, obs, episode_starts)
-            if params is not None:
-                self.acting.set()
+            actions, log_probs = self._policy(self._params, obs, episode_starts)
             self._env.step(actions)
             # Recorded only now, while the workers take the next step instead of waiting for this.
             if finished is not None:

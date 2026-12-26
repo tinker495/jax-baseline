@@ -65,30 +65,30 @@ jobs:
           done
       - name: Smoke DQN on CartPole-v1
         run: >-
-          uv run --no-sync python -m experiments.cli.qnet --algo DQN --env CartPole-v1
+          uv run --no-sync python .agents/skills/perf-audit/scripts/perf_audit.py qnet --algo DQN --env CartPole-v1
           --steps 300 --learning_starts 100 --batch 32 --eval_num 1 --eval_eps 1
           --log_interval 100 $SMOKE_ARGS
       - name: Smoke DDPG on Pendulum-v1
         run: >-
-          uv run --no-sync python -m experiments.cli.dpg --algo DDPG --env Pendulum-v1
+          uv run --no-sync python .agents/skills/perf-audit/scripts/perf_audit.py dpg --algo DDPG --env Pendulum-v1
           --steps 300 --learning_starts 100 --batch 32 --eval_num 1 --eval_eps 1
           --log_interval 100 $SMOKE_ARGS
       - name: Smoke SAC on Pendulum-v1
         run: >-
-          uv run --no-sync python -m experiments.cli.dpg --algo SAC --env Pendulum-v1
+          uv run --no-sync python .agents/skills/perf-audit/scripts/perf_audit.py dpg --algo SAC --env Pendulum-v1
           --steps 300 --learning_starts 100 --batch 32 --eval_num 1 --eval_eps 1
           --log_interval 100 $SMOKE_ARGS
       - name: Smoke PPO on CartPole-v1
         run: >-
-          uv run --no-sync python -m experiments.cli.pg --algo PPO --env CartPole-v1
+          uv run --no-sync python .agents/skills/perf-audit/scripts/perf_audit.py pg --algo PPO --env CartPole-v1
           --steps 512 --batch 64 --mini_batch 32 --eval_num 1 --eval_eps 1
           --log_interval 128 $SMOKE_ARGS
       - name: Smoke APE-X TD3 on Pendulum-v1
         run: >-
-          uv run --no-sync python -m experiments.cli.apex_dpg --algo TD3 --env Pendulum-v1
+          uv run --no-sync python .agents/skills/perf-audit/scripts/perf_audit.py apex_dpg --algo TD3 --env Pendulum-v1
           --worker 2 --steps 100 --learning_starts 200 --batch_num 2 --batch_size 32
           --buffer_size 1000 $SMOKE_ARGS
       - name: Smoke IMPALA PPO on CartPole-v1
         run: >-
-          uv run --no-sync python -m experiments.cli.impala --algo PPO --env CartPole-v1
+          uv run --no-sync python .agents/skills/perf-audit/scripts/perf_audit.py impala --algo PPO --env CartPole-v1
           --worker 2 --batch 32 --sample_size 8 --steps 100 $SMOKE_ARGS

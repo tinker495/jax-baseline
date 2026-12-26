@@ -141,6 +141,7 @@ log.zip
 !.python-version
 !.vscode/
 !.vscode/settings.json
+!.agents/
 
 MUJOCO_LOG.TXT
 

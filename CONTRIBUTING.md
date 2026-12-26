@@ -27,10 +27,10 @@ The [README](README.md#installation) explains the dependency groups and GPU supp
    uv run python examples/minimal_pure_jax_sac.py
    ```
 
-1. Run the runner your change affects. Add `--strict_transfers` to fail on implicit transfers between host and device:
+1. Run the runner your change affects through the [performance audit](.agents/skills/perf-audit/SKILL.md). `--strict_transfers` fails on implicit transfers between host and device:
 
    ```bash
-   uv run python -m experiments.cli.dpg --algo SAC --env Pendulum-v1 --steps 300 --learning_starts 100 --batch 32 --strict_transfers
+   uv run python .agents/skills/perf-audit/scripts/perf_audit.py dpg --algo SAC --env Pendulum-v1 --steps 300 --learning_starts 100 --batch 32 --strict_transfers
    ```
 
 1. If you changed a sweep or its options, check it with `--dry-run`:
@@ -39,12 +39,13 @@ The [README](README.md#installation) explains the dependency groups and GPU supp
    uv run python -m experiments.cli.exp experiments/configs/<category>/<name>.yaml --dry-run
    ```
 
-[CI](.github/workflows/ci.yml) runs on every pull request and on pushes to `main`. It covers the lint hooks, the imports of `src/jaxbl/`, relative Markdown links, `uv.lock`, a dry run of every sweep, and short CPU training runs with `--strict_transfers`. It does not check learning performance, GPU runs, or the optional dependency groups, and the repository has no checked-in test suite. Describe in the pull request what you ran beyond CI and what you saw.
+[CI](.github/workflows/ci.yml) runs on every pull request and on pushes to `main`. It covers the lint hooks, the imports of `src/jaxbl/`, relative Markdown links, `uv.lock`, a dry run of every sweep, and short CPU training runs through the performance audit with `--strict_transfers`. It does not check learning performance, GPU runs, or the optional dependency groups, and the repository has no checked-in test suite. Describe in the pull request what you ran beyond CI and what you saw.
 
 ## Design Constraints
 
 - `src/jaxbl/` imports only the standard library, `jax`, `numpy`, and `optax`. Environments, networks, replay storage, and loggers stay outside and reach the core through its protocols.
 - The training hot path stays compiled, and transfers between host and device stay at the boundaries. Support performance claims with the measurements that AGENTS.md describes.
+- Training code and the runners carry no performance instrumentation or audit options. Audit them from outside with [`.agents/skills/perf-audit/`](.agents/skills/perf-audit/SKILL.md).
 
 ## Tests
 
