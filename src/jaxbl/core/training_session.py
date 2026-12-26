@@ -22,6 +22,7 @@ read back off ``self``. ``ctx.logger_run`` is valid only inside the session's
 from dataclasses import dataclass
 
 from jaxbl.core.performance import TrainingProgress
+from jaxbl.core.profiling import ProfileWindow
 from jaxbl.core.rollout import RolloutEngine
 from jaxbl.core.runtime_adapters import LoggerRun, NoOpLogger, make_progress
 
@@ -74,6 +75,7 @@ class TrainingSession:
         progress_factory=None,
         record_test_fn=None,
         strict_compiles=False,
+        profile: ProfileWindow | None = None,
     ):
         run_name = agent.run_name_update(run_name)
         agent.prepare_run(total_timesteps)
@@ -96,7 +98,7 @@ class TrainingSession:
         elif hasattr(agent, "record_test_fn"):
             delattr(agent, "record_test_fn")
         try:
-            with logger as logger_run, TrainingProgress(strict_compiles) as progress:
+            with logger as logger_run, TrainingProgress(strict_compiles, profile) as progress:
                 ctx = RunContext(logger_run, eval_freq, pbar, log_interval, progress)
                 agent.run_training_loop(ctx)
                 progress.finish(logger_run, total_timesteps)

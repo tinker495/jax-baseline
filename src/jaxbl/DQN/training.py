@@ -10,6 +10,7 @@ tuple returns and translate them into a lifecycle result on the Python side via
 from dataclasses import dataclass, field, replace
 
 import jax
+from jax.profiler import TraceAnnotation
 
 from jaxbl.core.bulk_training import (
     bulk_chunk_schedule,
@@ -19,6 +20,7 @@ from jaxbl.core.bulk_training import (
     prepare_replay_batch,
     uses_bulk_pulse,
 )
+from jaxbl.core.profiling import Stage
 
 
 @dataclass(frozen=True)
@@ -122,7 +124,8 @@ class QNetTrainingLifecycle:
 
     def _train_one_batch(self, steps, gradient_steps, diagnostics, collect_diagnostics):
         self.agent.train_steps_count += 1
-        data = self._prepare_batch(self.agent._sample_batch())
+        with TraceAnnotation(Stage.SAMPLE):
+            data = self._prepare_batch(self.agent._sample_batch())
         context = QNetTrainContext(
             steps=steps,
             train_steps_count=self.agent.train_steps_count,
@@ -130,8 +133,9 @@ class QNetTrainingLifecycle:
             diagnostics=diagnostics,
             collect_diagnostics=collect_diagnostics,
         )
-        result = self._normalise_train_result(self.agent._train_on_batch(data, context))
-        self._update_priorities(data, result)
+        with TraceAnnotation(Stage.UPDATE):
+            result = self._normalise_train_result(self.agent._train_on_batch(data, context))
+            self._update_priorities(data, result)
         return result.report
 
     def _train_one_pulse(self, steps, gradient_steps, log_due):
@@ -157,11 +161,13 @@ class QNetTrainingLifecycle:
                 *contexts[:-1],
                 replace(contexts[-1], collect_diagnostics=log_due and remaining == chunk_size),
             )
-            data = self._prepare_batch(
-                self.agent._sample_batch(chunk_size * self.agent.batch_size), chunk_size
-            )
-            result = self._normalise_train_result(train_on_bulk(data, contexts))
-            self._update_priorities(data, result)
+            with TraceAnnotation(Stage.SAMPLE):
+                data = self._prepare_batch(
+                    self.agent._sample_batch(chunk_size * self.agent.batch_size), chunk_size
+                )
+            with TraceAnnotation(Stage.UPDATE):
+                result = self._normalise_train_result(train_on_bulk(data, contexts))
+                self._update_priorities(data, result)
             reports.append(result.report)
             remaining -= chunk_size
 

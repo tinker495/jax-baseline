@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from jax.profiler import TraceAnnotation
 
 from jaxbl.core.checkpoint_state import ACCheckpointState
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
@@ -31,6 +32,7 @@ from jaxbl.core.normalization import (
     normalize_empirical_observation,
     observe_empirical_observations,
 )
+from jaxbl.core.profiling import ProfileWindow, Stage
 from jaxbl.core.replay_protocol import select_replay_device
 from jaxbl.core.rollout_stats import (
     DeviceEpisodeReports,
@@ -276,6 +278,11 @@ class Actor_Critic_Policy_Gradient_Family:
     def train_step(self, steps, logger_run=None, log_interval=None):
         raise NotImplementedError
 
+    def _rollout_batch(self):
+        """The finished rollout on the device that trains on it."""
+        with TraceAnnotation(Stage.SAMPLE):
+            return jax.device_put(self.buffer.get_buffer(), self.memory_device)
+
     def _metrics_due(self, steps, logger_run, log_interval):
         """Host-side schedule for the static ``diagnostics`` flag of the next update.
 
@@ -307,12 +314,15 @@ class Actor_Critic_Policy_Gradient_Family:
         observation enters with one ``device_put``; results leave with one
         ``device_get`` unless both buffer and env keep device arrays.
         """
-        actions, step_actions, old_policy, self._action_key = self._sample_actions(
-            self.actor_params, jax.device_put(obs, self.memory_device), self._action_key
-        )
-        if self.memory_backend == "cpu":
-            return jax.device_get((actions, step_actions, old_policy))
-        return actions, step_actions if device_env else jax.device_get(step_actions), old_policy
+        with TraceAnnotation(Stage.ACTION):
+            actions, step_actions, old_policy, self._action_key = self._sample_actions(
+                self.actor_params, jax.device_put(obs, self.memory_device), self._action_key
+            )
+            if self.memory_backend == "cpu":
+                return jax.device_get((actions, step_actions, old_policy))
+            if not device_env:
+                step_actions = jax.device_get(step_actions)
+            return actions, step_actions, old_policy
 
     @jax.jit(static_argnums=0)
     def _sample_actions(self, actor_params, obs, key):
@@ -443,6 +453,7 @@ class Actor_Critic_Policy_Gradient_Family:
         progress_factory=None,
         record_test_fn=None,
         strict_compiles=False,
+        profile: ProfileWindow | None = None,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -460,6 +471,7 @@ class Actor_Critic_Policy_Gradient_Family:
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
             strict_compiles=strict_compiles,
+            profile=profile,
         )
 
     def learn_SingleEnv(self, ctx):
@@ -475,10 +487,12 @@ class Actor_Critic_Policy_Gradient_Family:
         steps = 0
         last_log_step = 0
         for steps in ctx.pbar:
+            ctx.progress.begin_step(steps)
             actions, step_actions, old_policy = self.sample_actions(obs, device_env)
-            next_obs, reward, terminated, truncated, _ = self.env.step(
-                _normalize_action_for_step(step_actions)
-            )
+            with TraceAnnotation(Stage.ENV):
+                next_obs, reward, terminated, truncated, _ = self.env.step(
+                    _normalize_action_for_step(step_actions)
+                )
             ctx.progress.env_steps += 1
             log_due = steps - last_log_step >= ctx.log_interval
             log_environment_metrics(self.env, ctx.logger_run, steps, flush=log_due)
@@ -487,23 +501,25 @@ class Actor_Critic_Policy_Gradient_Family:
             next_obs = batch_observation(next_obs)
             if terminated or truncated:
                 next_obs = {key: value.copy() for key, value in next_obs.items()}
-                action_observation, _ = self.env.reset()
+                with TraceAnnotation(Stage.ENV):
+                    action_observation, _ = self.env.reset()
                 action_observation = batch_observation(action_observation)
             else:
                 action_observation = next_obs
-            # Timeout bootstraps must not incorporate the next episode's reset sample.
-            next_obs, action_observation = observe_empirical_observations(
-                self.obs_rms, next_obs, action_observation
-            )
-            self.buffer.add(
-                obs,
-                actions,
-                [reward],
-                next_obs,
-                [terminated],
-                [truncated],
-                old_policy=old_policy,
-            )
+            with TraceAnnotation(Stage.RECORD):
+                # Timeout bootstraps must not incorporate the next episode's reset sample.
+                next_obs, action_observation = observe_empirical_observations(
+                    self.obs_rms, next_obs, action_observation
+                )
+                self.buffer.add(
+                    obs,
+                    actions,
+                    [reward],
+                    next_obs,
+                    [terminated],
+                    [truncated],
+                    old_policy=old_policy,
+                )
             score += float(reward)
             eplen += 1
             obs = action_observation
@@ -558,6 +574,13 @@ class Actor_Critic_Policy_Gradient_Family:
             reports = DeviceEpisodeReports(
                 self.rollout_tracker.record, self.worker_size, ctx.log_interval, self.memory_device
             )
+
+        def flush_reports():
+            # Episode stats and the transition count come back in one download.
+            nonlocal transitions
+            ctx.progress.env_steps += int(reports.flush(transitions))
+            transitions = no_transitions
+
         self.lossque = deque(maxlen=10)
         eval_result = None
         scores = np.zeros([self.worker_size], dtype=np.float64)
@@ -581,16 +604,18 @@ class Actor_Critic_Policy_Gradient_Family:
         steps = 0
         last_log_step = 0
         for steps, next_step in pairwise(chain(ctx.pbar, (end,))):
-            if first:
-                self.env.step(step_actions)
-                first = False
-            (
-                next_obses,
-                rewards,
-                terminateds,
-                truncateds,
-                infos,
-            ) = self.env.get_result()
+            ctx.progress.begin_step(steps, flush_reports if device_rollout else None)
+            with TraceAnnotation(Stage.ENV):
+                if first:
+                    self.env.step(step_actions)
+                    first = False
+                (
+                    next_obses,
+                    rewards,
+                    terminateds,
+                    truncateds,
+                    infos,
+                ) = self.env.get_result()
             log_due = steps - last_log_step >= ctx.log_interval
             log_environment_metrics(
                 self.env,
@@ -602,9 +627,10 @@ class Actor_Critic_Policy_Gradient_Family:
                 last_log_step = steps
             action_observation = self.env.current_obs()
             # Autoreset observations belong to the next action, not this successor.
-            next_obses, action_observation = observe_empirical_observations(
-                self.obs_rms, next_obses, action_observation
-            )
+            with TraceAnnotation(Stage.RECORD):
+                next_obses, action_observation = observe_empirical_observations(
+                    self.obs_rms, next_obses, action_observation
+                )
 
             train_due = (steps + self.worker_size) % (self.batch_size * self.worker_size) == 0
             if not train_due and next_step is not end:
@@ -612,38 +638,52 @@ class Actor_Critic_Policy_Gradient_Family:
                 next_actions, next_step_actions, next_old_policy = self.sample_actions(
                     action_observation, device_rollout
                 )
-                self.env.step(next_step_actions)
+                with TraceAnnotation(Stage.ENV):
+                    self.env.step(next_step_actions)
 
             if device_rollout:
-                device_state, transitions, rewards, terminateds, completed = _device_rollout_step(
-                    device_state,
-                    transitions,
-                    rewards,
-                    terminateds,
-                    truncateds,
-                    vector_autoreset_mask(self.env, terminateds, truncateds, infos),
-                )
-                self.buffer.add(
-                    obs,
-                    actions,
-                    rewards,
-                    next_obses,
-                    terminateds,
-                    truncateds,
-                    old_policy=old_policy,
-                )
-                reports.add(steps, completed)
+                with TraceAnnotation(Stage.RECORD):
+                    (
+                        device_state,
+                        transitions,
+                        rewards,
+                        terminateds,
+                        completed,
+                    ) = _device_rollout_step(
+                        device_state,
+                        transitions,
+                        rewards,
+                        terminateds,
+                        truncateds,
+                        vector_autoreset_mask(self.env, terminateds, truncateds, infos),
+                    )
+                    self.buffer.add(
+                        obs,
+                        actions,
+                        rewards,
+                        next_obses,
+                        terminateds,
+                        truncateds,
+                        old_policy=old_policy,
+                    )
+                    reports.add(steps, completed)
                 if log_due or next_step is end:
-                    # Episode stats are only read when logging: one download.
-                    ctx.progress.env_steps += int(reports.flush(transitions))
-                    transitions = no_transitions
+                    flush_reports()
             else:
                 autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
                 if isinstance(rewards, jax.Array):
                     # A device simulator's step leaves the device here, in one explicit download.
-                    obs, next_obses, rewards, terminateds, truncateds, autoreset = jax.device_get(
-                        (obs, next_obses, rewards, terminateds, truncateds, autoreset)
-                    )
+                    with TraceAnnotation(Stage.ENV):
+                        (
+                            obs,
+                            next_obses,
+                            rewards,
+                            terminateds,
+                            truncateds,
+                            autoreset,
+                        ) = jax.device_get(
+                            (obs, next_obses, rewards, terminateds, truncateds, autoreset)
+                        )
                 done = np.logical_or(terminateds, truncateds)
                 active = ~prev_done
                 ctx.progress.env_steps += int(active.sum())
@@ -656,15 +696,16 @@ class Actor_Critic_Policy_Gradient_Family:
                     # whatever the env reports on the discarded autoreset step.
                     terminateds = np.where(prev_done, True, terminateds)
                     rewards = np.where(prev_done, np.float32(0.0), rewards)
-                self.buffer.add(
-                    obs,
-                    actions,
-                    rewards,
-                    next_obses,
-                    terminateds,
-                    truncateds,
-                    old_policy=old_policy,
-                )
+                with TraceAnnotation(Stage.RECORD):
+                    self.buffer.add(
+                        obs,
+                        actions,
+                        rewards,
+                        next_obses,
+                        terminateds,
+                        truncateds,
+                        old_policy=old_policy,
+                    )
 
                 for idx in np.where(done & active)[0]:
                     self.rollout_tracker.record(
@@ -688,7 +729,8 @@ class Actor_Critic_Policy_Gradient_Family:
                     next_actions, next_step_actions, next_old_policy = self.sample_actions(
                         action_observation, device_rollout
                     )
-                    self.env.step(next_step_actions)
+                    with TraceAnnotation(Stage.ENV):
+                        self.env.step(next_step_actions)
 
             if next_step is not end:
                 # The successor stored in replay may be a terminal observation;

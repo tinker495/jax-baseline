@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
+from jax.profiler import TraceAnnotation
 
 from jaxbl.core.bulk_training import (
     _prepare_batch,
@@ -22,6 +23,7 @@ from jaxbl.core.bulk_training import (
     uses_bulk_pulse,
 )
 from jaxbl.core.performance import scheduled_compile
+from jaxbl.core.profiling import Stage
 from jaxbl.core.replay_protocol import DeviceReplayBuffer
 from jaxbl.core.rollout_stats import device_episode_step
 
@@ -197,7 +199,7 @@ class DPGTrainingLifecycle:
         # The first sample retains the replay boundary's empty-buffer/argument validation.
         if isinstance(replay, DeviceReplayBuffer) and replay._sample_ready:
             obs_rms = self.agent._policy_update_obs_rms() if self.agent.obs_rms_norm else None
-            with scheduled_compile(resets):
+            with TraceAnnotation(Stage.UPDATE), scheduled_compile(resets):
                 (
                     (
                         self.agent._train_state,
@@ -223,21 +225,25 @@ class DPGTrainingLifecycle:
                     chunk_size,
                 )
             return DPGTrainReport(metrics, counts, priorities)
-        data = self._prepare_batch(
-            self._sample_batch(chunk_size * self.agent.batch_size), chunk_size
-        )
-        with scheduled_compile(resets):
-            report = self.agent._train_on_bulk(data, plan)
-        self._update_priorities(data, report)
+        with TraceAnnotation(Stage.SAMPLE):
+            data = self._prepare_batch(
+                self._sample_batch(chunk_size * self.agent.batch_size), chunk_size
+            )
+        with TraceAnnotation(Stage.UPDATE):
+            with scheduled_compile(resets):
+                report = self.agent._train_on_bulk(data, plan)
+            self._update_priorities(data, report)
         return report
 
     def _train_one_batch(self, diagnostics):
         self.agent.train_steps_count += 1
         flags = self.agent._update_flags(self.agent.train_steps_count, diagnostics)
-        data = self._prepare_batch(self._sample_batch())
-        with scheduled_compile(flags.reset):
-            report = self.agent._train_on_batch(data, flags)
-        self._update_priorities(data, report)
+        with TraceAnnotation(Stage.SAMPLE):
+            data = self._prepare_batch(self._sample_batch())
+        with TraceAnnotation(Stage.UPDATE):
+            with scheduled_compile(flags.reset):
+                report = self.agent._train_on_batch(data, flags)
+            self._update_priorities(data, report)
         return report
 
     def _sample_batch(self, batch_size=None):

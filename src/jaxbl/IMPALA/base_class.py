@@ -8,6 +8,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.profiler import TraceAnnotation
 
 from jaxbl.core.checkpoint_state import ACCheckpointState
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
@@ -15,6 +16,7 @@ from jaxbl.core.env_info import prepare_actor_env
 from jaxbl.core.env_protocols import ActorEnvAdapter
 from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
 from jaxbl.core.performance import TrainingProgress
+from jaxbl.core.profiling import ProfileWindow, Stage
 from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
 from jaxbl.core.sebulba import Actor, Policy
 from jaxbl.core.seeding import key_gen, set_global_seeds
@@ -269,6 +271,7 @@ class IMPALA_Family:
         logger_factory=None,
         progress_factory=None,
         strict_compiles=False,
+        profile: ProfileWindow | None = None,
     ):
         if log_interval is None:
             log_interval = self._learn_log_interval
@@ -276,7 +279,7 @@ class IMPALA_Family:
         pbar = (progress_factory or make_progress)(total_trainstep, miniters=log_interval)
         logger = (logger_factory or NoOpLogger)(run_name, experiment_name, self.log_dir, self)
         try:
-            with logger as logger_run, TrainingProgress(strict_compiles) as progress:
+            with logger as logger_run, TrainingProgress(strict_compiles, profile) as progress:
                 self._learn(pbar, log_interval, logger_run, progress)
                 self.save_params(logger_run.get_local_path(""))
         finally:
@@ -309,16 +312,20 @@ class IMPALA_Family:
         wait_for_update = self._acting_device is None and jax.default_backend() != "cpu"
         with actor.running():
             for steps in pbar:
+                progress.begin_step(steps)
                 actor.raise_if_failed()
-                batch = rollouts.sample(actor.raise_if_failed)
-                if wait_for_update and lossque:
-                    jax.block_until_ready(lossque[-1])
-                losses = self.train_step(batch)
+                with TraceAnnotation(Stage.SAMPLE):
+                    batch = rollouts.sample(actor.raise_if_failed)
+                with TraceAnnotation(Stage.UPDATE):
+                    if wait_for_update and lossque:
+                        jax.block_until_ready(lossque[-1])
+                    losses = self.train_step(batch)
                 completed_iterations = steps + 1
                 progress.update_steps += self._optimizer_updates_per_train_step()
                 lossque.append(losses["loss/critic_loss"])
                 if steps % self.update_freq == 0:
-                    actor.publish(self._acting_params())
+                    with TraceAnnotation(Stage.UPDATE):
+                        actor.publish(self._acting_params())
                 if steps % self.log_interval == 0:
                     self._log(logger_run, steps, jax.device_get(losses))
                 if steps % log_interval == 0:

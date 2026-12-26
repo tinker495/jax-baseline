@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from jaxbl.core.eval import log_measurement
+from jaxbl.core.profiling import Stage
 
 
 @jax.jit
@@ -75,7 +76,7 @@ class DeviceEpisodeReports:
 
     def flush(self, extra=None):
         """Record the pending episodes; ``extra`` arrays join the download and are returned."""
-        with jax.profiler.TraceAnnotation("rollout.metrics"):
+        with jax.profiler.TraceAnnotation(Stage.METRICS):
             padded = self._rows + [self._padding] * (-len(self._rows) % self._block)
             blocks, extra = jax.device_get(
                 (

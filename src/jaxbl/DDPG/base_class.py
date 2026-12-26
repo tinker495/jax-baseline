@@ -18,6 +18,7 @@ from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.eval import evaluate_policy, record_and_test
 from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
 from jaxbl.core.normalization import RewardNormalizer, RunningMeanStd
+from jaxbl.core.profiling import ProfileWindow
 from jaxbl.core.replay_protocol import (
     DeviceReplayBuffer,
     LocalReplayNeed,
@@ -689,6 +690,7 @@ class Deterministic_Policy_Gradient_Family:
         progress_factory=None,
         record_test_fn=None,
         strict_compiles=False,
+        profile: ProfileWindow | None = None,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -706,6 +708,7 @@ class Deterministic_Policy_Gradient_Family:
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
             strict_compiles=strict_compiles,
+            profile=profile,
         )
 
     # -------------------------------

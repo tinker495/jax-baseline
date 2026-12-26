@@ -12,6 +12,7 @@ from jaxbl.core.env_protocols import (
     reset_for_evaluation,
     vector_autoreset_mask,
 )
+from jaxbl.core.profiling import Stage
 
 
 def eval_due(steps, eval_freq):
@@ -150,9 +151,10 @@ def evaluate_policy(eval_env, eval_eps, act_eval_fn, logger_run=None, steps=0, c
         else _evaluate_single_episodes
     )
     with (
+        jax.profiler.TraceAnnotation(Stage.EVAL),
         eval_env.evaluation_context()
         if isinstance(eval_env, EvaluationContextEnv)
-        else nullcontext()
+        else nullcontext(),
     ):
         total_reward, total_ep_len, total_truncated = collect(
             eval_env, eval_eps, act_eval_fn, conv_action, logger_run, steps

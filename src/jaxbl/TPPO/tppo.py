@@ -3,9 +3,11 @@ import math
 import jax
 import jax.numpy as jnp
 import optax
+from jax.profiler import TraceAnnotation
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
 from jaxbl.core.bulk_training import SCAN_UNROLL
+from jaxbl.core.profiling import Stage
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
 from jaxbl.math.param_updates import add_shared_critic_grad
@@ -78,22 +80,24 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
 
     def train_step(self, steps, logger_run=None, log_interval=None):
         diagnostics = self._metrics_due(steps, logger_run, log_interval)
-        (
-            self.actor_params,
-            self.critic_params,
-            self.actor_opt_state,
-            self.critic_opt_state,
-            self._train_key,
-            metrics,
-        ) = self._train_step(
-            self.actor_params,
-            self.critic_params,
-            self.actor_opt_state,
-            self.critic_opt_state,
-            self._train_key,
-            diagnostics=diagnostics,
-            **jax.device_put(self.buffer.get_buffer(), self.memory_device),
-        )
+        batch = self._rollout_batch()
+        with TraceAnnotation(Stage.UPDATE):
+            (
+                self.actor_params,
+                self.critic_params,
+                self.actor_opt_state,
+                self.critic_opt_state,
+                self._train_key,
+                metrics,
+            ) = self._train_step(
+                self.actor_params,
+                self.critic_params,
+                self.actor_opt_state,
+                self.critic_opt_state,
+                self._train_key,
+                diagnostics=diagnostics,
+                **batch,
+            )
         if diagnostics:
             self._log_train_metrics(metrics, steps, logger_run)
         return metrics["loss/critic_loss"]

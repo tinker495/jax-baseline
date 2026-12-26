@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 
 import jax
 import numpy as np
+from jax.profiler import TraceAnnotation
 
 from jaxbl.core.bulk_training import update_group_iters
 from jaxbl.core.env_protocols import (
@@ -35,6 +36,7 @@ from jaxbl.core.env_protocols import (
 )
 from jaxbl.core.eval import eval_due
 from jaxbl.core.performance import TrainingProgress
+from jaxbl.core.profiling import Stage
 from jaxbl.core.replay_protocol import ReplayWriter
 from jaxbl.core.rollout_stats import DeviceEpisodeReports, device_episode_step
 from jaxbl.core.runtime_adapters import MetricLogger
@@ -182,17 +184,23 @@ class RolloutEngine:
         last_log_step = 0
 
         for steps in pbar:
-            sel = spec.single_action(obs, steps)
-            next_obs, reward, terminated, truncated, _ = spec.env.step(sel.env_action)
+            spec.progress.begin_step(steps)
+            with TraceAnnotation(Stage.ACTION):
+                sel = spec.single_action(obs, steps)
+            with TraceAnnotation(Stage.ENV):
+                next_obs, reward, terminated, truncated, _ = spec.env.step(sel.env_action)
             spec.progress.env_steps += 1
             log_due = steps - last_log_step >= log_interval
             log_environment_metrics(spec.env, spec.logger_run, steps, flush=log_due)
             if log_due:
                 last_log_step = steps
-            next_obs = batch_observation(next_obs)
-            if spec.reward_normalization and spec.record_transition is not None:
-                spec.record_transition(reward, terminated, truncated)
-            self._store_single_step(obs, sel.store_action, reward, next_obs, terminated, truncated)
+            with TraceAnnotation(Stage.RECORD):
+                next_obs = batch_observation(next_obs)
+                if spec.reward_normalization and spec.record_transition is not None:
+                    spec.record_transition(reward, terminated, truncated)
+                self._store_single_step(
+                    obs, sel.store_action, reward, next_obs, terminated, truncated
+                )
             score += float(reward)
             eplen += 1
             obs = next_obs
@@ -206,7 +214,8 @@ class RolloutEngine:
                 )
                 score = 0.0
                 eplen = 0
-                obs, _ = spec.env.reset()
+                with TraceAnnotation(Stage.ENV):
+                    obs, _ = spec.env.reset()
                 obs = batch_observation(obs)
 
             if steps > spec.learning_starts and steps % spec.train_freq == 0:
@@ -239,19 +248,23 @@ class RolloutEngine:
         last_log_step = 0
 
         for steps in pbar:
-            obs = spec.env.current_obs()
-            sel = spec.vector_action(obs, steps)
-            spec.env.step(sel.env_action)
+            spec.progress.begin_step(steps)
+            with TraceAnnotation(Stage.ACTION):
+                obs = spec.env.current_obs()
+                sel = spec.vector_action(obs, steps)
+            with TraceAnnotation(Stage.ENV):
+                spec.env.step(sel.env_action)
 
-            (
-                obs,
-                action,
-                rewards,
-                next_obses,
-                terminateds,
-                truncateds,
-                autoreset,
-            ) = self._collect_vector_step(obs, sel.store_action)
+            with TraceAnnotation(Stage.ENV):
+                (
+                    obs,
+                    action,
+                    rewards,
+                    next_obses,
+                    terminateds,
+                    truncateds,
+                    autoreset,
+                ) = self._collect_vector_step(obs, sel.store_action)
             done = np.logical_or(terminateds, truncateds)
             active = np.ones(spec.worker_size, dtype=bool) if prev_done is None else ~prev_done
             spec.progress.env_steps += int(active.sum())
@@ -260,7 +273,8 @@ class RolloutEngine:
             if log_due:
                 last_log_step = steps
             if spec.reward_normalization and spec.record_transition is not None:
-                spec.record_transition(rewards, terminateds, truncateds, active)
+                with TraceAnnotation(Stage.RECORD):
+                    spec.record_transition(rewards, terminateds, truncateds, active)
             scores[active] += rewards[active]
             eplens[active] += 1
 
@@ -272,15 +286,16 @@ class RolloutEngine:
                     lossque.append(loss)
 
             store_mask = None if prev_done is None or not prev_done.any() else ~prev_done
-            spec.replay_buffer.add(
-                obs,
-                action,
-                rewards,
-                next_obses,
-                terminateds,
-                truncateds,
-                store_mask=store_mask,
-            )
+            with TraceAnnotation(Stage.RECORD):
+                spec.replay_buffer.add(
+                    obs,
+                    action,
+                    rewards,
+                    next_obses,
+                    terminateds,
+                    truncateds,
+                    store_mask=store_mask,
+                )
 
             for idx in np.where(done & active)[0]:
                 spec.record_rollout_episode(
@@ -318,18 +333,24 @@ class RolloutEngine:
         last_log_step = 0
 
         for steps in pbar:
+            spec.progress.begin_step(steps)
             eplen += 1
-            sel = spec.single_action(obs, steps)
-            next_obs, reward, terminated, truncated, _ = spec.env.step(sel.env_action)
+            with TraceAnnotation(Stage.ACTION):
+                sel = spec.single_action(obs, steps)
+            with TraceAnnotation(Stage.ENV):
+                next_obs, reward, terminated, truncated, _ = spec.env.step(sel.env_action)
             spec.progress.env_steps += 1
             log_due = steps - last_log_step >= log_interval
             log_environment_metrics(spec.env, spec.logger_run, steps, flush=log_due)
             if log_due:
                 last_log_step = steps
-            next_obs = batch_observation(next_obs)
-            if spec.reward_normalization and spec.record_transition is not None:
-                spec.record_transition(reward, terminated, truncated)
-            self._store_single_step(obs, sel.store_action, reward, next_obs, terminated, truncated)
+            with TraceAnnotation(Stage.RECORD):
+                next_obs = batch_observation(next_obs)
+                if spec.reward_normalization and spec.record_transition is not None:
+                    spec.record_transition(reward, terminated, truncated)
+                self._store_single_step(
+                    obs, sel.store_action, reward, next_obs, terminated, truncated
+                )
             score += float(reward)
             obs = next_obs
 
@@ -352,10 +373,11 @@ class RolloutEngine:
                 score = 0.0
                 eplen = 0
 
-                if not ckpt_success and spec.force_reset is not None:
-                    obs, _ = spec.force_reset()
-                else:
-                    obs, _ = spec.env.reset()
+                with TraceAnnotation(Stage.ENV):
+                    if not ckpt_success and spec.force_reset is not None:
+                        obs, _ = spec.force_reset()
+                    else:
+                        obs, _ = spec.env.reset()
                 obs = batch_observation(obs)
 
             if eval_due(steps, spec.eval_freq):
@@ -407,20 +429,24 @@ class RolloutEngine:
                 spec.checkpoint_pulse(pulse_steps, accumulated_timesteps)
 
         for steps in pbar:
-            obs = spec.env.current_obs()
-            sel = spec.vector_action(obs, steps)
-            spec.env.step(sel.env_action)
+            spec.progress.begin_step(steps)
+            with TraceAnnotation(Stage.ACTION):
+                obs = spec.env.current_obs()
+                sel = spec.vector_action(obs, steps)
+            with TraceAnnotation(Stage.ENV):
+                spec.env.step(sel.env_action)
             flush_checkpoint_pulses()
 
-            (
-                obs,
-                action,
-                rewards,
-                next_obses,
-                terminateds,
-                truncateds,
-                autoreset,
-            ) = self._collect_vector_step(obs, sel.store_action)
+            with TraceAnnotation(Stage.ENV):
+                (
+                    obs,
+                    action,
+                    rewards,
+                    next_obses,
+                    terminateds,
+                    truncateds,
+                    autoreset,
+                ) = self._collect_vector_step(obs, sel.store_action)
             done = np.logical_or(terminateds, truncateds)
             active = np.ones(spec.worker_size, dtype=bool) if prev_done is None else ~prev_done
             spec.progress.env_steps += int(active.sum())
@@ -431,20 +457,22 @@ class RolloutEngine:
             while pending_eval_steps:
                 run_eval(pending_eval_steps.popleft())
             if spec.reward_normalization and spec.record_transition is not None:
-                spec.record_transition(rewards, terminateds, truncateds, active)
+                with TraceAnnotation(Stage.RECORD):
+                    spec.record_transition(rewards, terminateds, truncateds, active)
             scores[active] += rewards[active]
             eplens[active] += 1
 
             store_mask = None if prev_done is None or not prev_done.any() else ~prev_done
-            spec.replay_buffer.add(
-                obs,
-                action,
-                rewards,
-                next_obses,
-                terminateds,
-                truncateds,
-                store_mask=store_mask,
-            )
+            with TraceAnnotation(Stage.RECORD):
+                spec.replay_buffer.add(
+                    obs,
+                    action,
+                    rewards,
+                    next_obses,
+                    terminateds,
+                    truncateds,
+                    store_mask=store_mask,
+                )
             if steps > spec.learning_starts:
                 done_idx = np.where(done & active)[0]
                 monitor_worker = spec.checkpoint_monitor_worker
@@ -476,7 +504,8 @@ class RolloutEngine:
                     eplens[idx] = 0
 
                 if spec.force_reset is not None and monitor_failed:
-                    spec.force_reset()
+                    with TraceAnnotation(Stage.ENV):
+                        spec.force_reset()
 
             prev_done = done & autoreset & active
 
@@ -531,8 +560,10 @@ class RolloutEngine:
                 spec.checkpoint_pulse(*pending_pulses.popleft())
 
         for steps in pbar:
-            obs = env.current_obs()
-            sel = spec.vector_action(obs, steps)
+            spec.progress.begin_step(steps)
+            with TraceAnnotation(Stage.ACTION):
+                obs = env.current_obs()
+                sel = spec.vector_action(obs, steps)
             # The pulse reads only replay rows already added, so dispatching it between the
             # action and the simulator step lets the GPU run both at once; the reward
             # normalizer it reads therefore lags this step's rewards by one vector step.
@@ -544,8 +575,9 @@ class RolloutEngine:
             # Checkpoint pulses queued at the last episode ends go out here for the same
             # overlap; this step's action was chosen before them, as when they ran after it.
             flush_checkpoint_pulses()
-            env.step(sel.env_action)
-            next_obs, rewards, terminated, truncated, _ = env.get_result()
+            with TraceAnnotation(Stage.ENV):
+                env.step(sel.env_action)
+                next_obs, rewards, terminated, truncated, _ = env.get_result()
             spec.progress.env_steps += spec.worker_size
             log_due = steps - last_log_step >= log_interval
             log_environment_metrics(env, spec.logger_run, steps, flush=log_due)
@@ -553,35 +585,37 @@ class RolloutEngine:
                 last_log_step = steps
             while pending_evals:
                 eval_result = spec.evaluate(pending_evals.popleft())
-            if spec.record_device_step is not None:
-                state, completed = spec.record_device_step(
-                    state,
-                    obs,
-                    sel.store_action,
-                    rewards,
-                    next_obs,
-                    terminated,
-                    truncated,
-                    not checkpointing or steps > spec.learning_starts,
-                )
-            else:
-                if spec.reward_normalization and spec.record_transition is not None:
-                    spec.record_transition(rewards, terminated, truncated)
-                state, _, _, completed = device_episode_step(
-                    state,
-                    rewards,
-                    terminated if not checkpointing or steps > spec.learning_starts else false,
-                    truncated if not checkpointing or steps > spec.learning_starts else false,
-                    false,
-                )
-                spec.replay_buffer.add(
-                    obs, sel.store_action, rewards, next_obs, terminated, truncated
-                )
+            with TraceAnnotation(Stage.RECORD):
+                if spec.record_device_step is not None:
+                    state, completed = spec.record_device_step(
+                        state,
+                        obs,
+                        sel.store_action,
+                        rewards,
+                        next_obs,
+                        terminated,
+                        truncated,
+                        not checkpointing or steps > spec.learning_starts,
+                    )
+                else:
+                    if spec.reward_normalization and spec.record_transition is not None:
+                        spec.record_transition(rewards, terminated, truncated)
+                    state, _, _, completed = device_episode_step(
+                        state,
+                        rewards,
+                        terminated if not checkpointing or steps > spec.learning_starts else false,
+                        truncated if not checkpointing or steps > spec.learning_starts else false,
+                        false,
+                    )
+                    spec.replay_buffer.add(
+                        obs, sel.store_action, rewards, next_obs, terminated, truncated
+                    )
 
             if checkpointing and steps > spec.learning_starts:
                 # The checkpoint controller changes the policy at episode boundaries.
                 # Only this compact payload must synchronize on every step.
-                rows = np.asarray(jax.device_get(completed))
+                with TraceAnnotation(Stage.METRICS):
+                    rows = np.asarray(jax.device_get(completed))
                 ended = np.flatnonzero(rows[:, 0]).tolist()
                 monitor = spec.checkpoint_monitor_worker
                 for worker in [idx for idx in ended if idx != monitor] + (

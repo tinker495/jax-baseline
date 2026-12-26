@@ -18,6 +18,7 @@ from jaxbl.core.env_info import get_local_env_info
 from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.eval import evaluate_policy, record_and_test
 from jaxbl.core.normalization import RewardNormalizer
+from jaxbl.core.profiling import ProfileWindow
 from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
     PriorityNeed,
@@ -512,6 +513,7 @@ class Q_Network_Family:
         progress_factory=None,
         record_test_fn=None,
         strict_compiles=False,
+        profile: ProfileWindow | None = None,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -529,6 +531,7 @@ class Q_Network_Family:
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
             strict_compiles=strict_compiles,
+            profile=profile,
         )
 
     def prepare_run(self, total_timesteps):

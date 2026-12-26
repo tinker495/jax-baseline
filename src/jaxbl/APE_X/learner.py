@@ -10,12 +10,14 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import optax
+from jax.profiler import TraceAnnotation
 
 from jaxbl.APE_X.exploration import worker_epsilons
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
 from jaxbl.core.env_info import prepare_actor_env
 from jaxbl.core.env_protocols import ActorEnvAdapter
 from jaxbl.core.performance import TrainingProgress
+from jaxbl.core.profiling import ProfileWindow, Stage
 from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
     PriorityNeed,
@@ -179,18 +181,21 @@ class ApexLearner(ABC):
 
     def train_step(self, gradient_steps):
         for _ in range(gradient_steps):
-            data = self.replay_buffer.sample(self.batch_size, self.prioritized_replay_beta0)
-            indexes = data.pop("indexes")
             # Replay boundary: one explicit upload of the batch, one download of priorities.
-            (
-                self._train_state,
-                self._train_key,
-                self._update_count,
-                (loss, target, priorities),
-            ) = self._compiled_update(
-                self._train_state, self._train_key, self._update_count, jax.device_put(data)
-            )
-            self.replay_buffer.update_priorities(indexes, jax.device_get(priorities))
+            with TraceAnnotation(Stage.SAMPLE):
+                data = self.replay_buffer.sample(self.batch_size, self.prioritized_replay_beta0)
+                indexes = data.pop("indexes")
+                data = jax.device_put(data)
+            with TraceAnnotation(Stage.UPDATE):
+                (
+                    self._train_state,
+                    self._train_key,
+                    self._update_count,
+                    (loss, target, priorities),
+                ) = self._compiled_update(
+                    self._train_state, self._train_key, self._update_count, data
+                )
+                self.replay_buffer.update_priorities(indexes, jax.device_get(priorities))
         return loss, target
 
     def run_name_update(self, run_name):
@@ -205,12 +210,13 @@ class ApexLearner(ABC):
         logger_factory=None,
         progress_factory=None,
         strict_compiles=False,
+        profile: ProfileWindow | None = None,
     ):
         run_name = self.run_name_update(self._run_name if run_name is None else run_name)
         pbar = (progress_factory or make_progress)(total_trainstep, miniters=log_interval)
         logger = (logger_factory or NoOpLogger)(run_name, experiment_name, self.log_dir, self)
         try:
-            with logger as logger_run, TrainingProgress(strict_compiles) as progress:
+            with logger as logger_run, TrainingProgress(strict_compiles, profile) as progress:
                 logger_run.declare_multiline_layout(self.epsilons)
                 self._learn(pbar, log_interval, logger_run, progress)
                 self.save_params(logger_run.get_local_path(""))
@@ -242,13 +248,15 @@ class ApexLearner(ABC):
 
             print("Start Training")
             for steps in pbar:
+                progress.begin_step(steps)
                 actor.raise_if_failed()
                 loss, target = self.train_step(self.gradient_steps)
                 completed_iterations = steps + 1
                 progress.update_steps += self.gradient_steps * self.batch_num
                 lossque.append(loss)
                 if steps % self._publish_freq == 0:
-                    actor.publish(self._acting_params())
+                    with TraceAnnotation(Stage.UPDATE):
+                        actor.publish(self._acting_params())
                 if steps % self.log_interval == 0:
                     losses = jax.device_get({"loss/qloss": loss, "loss/targets": target})
                     self._log(logger_run, steps, {**losses, **actor.metrics.drain()})

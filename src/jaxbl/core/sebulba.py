@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any, TypeAlias
 
 import numpy as np
+from jax.profiler import TraceAnnotation
 
 from jaxbl.core.env_protocols import (
     Observation,
@@ -22,6 +23,7 @@ from jaxbl.core.env_protocols import (
     vector_autoreset_mask,
 )
 from jaxbl.core.performance import TrainingProgress
+from jaxbl.core.profiling import Stage
 
 
 @dataclass(frozen=True)
@@ -148,16 +150,20 @@ class Actor:
         finished: VectorStep | None = None
 
         while not self.stopping.is_set():
-            obs = self._env.current_obs()
-            params = self._params
-            actions, log_probs = self._policy(params, obs, episode_starts)
+            with TraceAnnotation(Stage.ACTION):
+                obs = self._env.current_obs()
+                params = self._params
+                actions, log_probs = self._policy(params, obs, episode_starts)
             if params is not None:
                 self.acting.set()
-            self._env.step(actions)
+            with TraceAnnotation(Stage.ENV):
+                self._env.step(actions)
             # Recorded only now, while the workers take the next step instead of waiting for this.
             if finished is not None:
-                self._record(finished)
-            next_obs, rewards, terminateds, truncateds, infos = self._env.get_result()
+                with TraceAnnotation(Stage.RECORD):
+                    self._record(finished)
+            with TraceAnnotation(Stage.ENV):
+                next_obs, rewards, terminateds, truncateds, infos = self._env.get_result()
             finished = VectorStep(
                 obs, actions, log_probs, rewards, next_obs, terminateds, truncateds, ~resetting
             )
