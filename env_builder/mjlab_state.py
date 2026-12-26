@@ -60,7 +60,7 @@ def validate_state_preservation(env: ManagerBasedRlEnv) -> None:
     """Validate component contracts once, independently of task or term names."""
     for package, audited in (
         ("mjlab", "1.6.0"),
-        ("mujoco", "3.8.1"),
+        ("mujoco", "3.11.0"),
         ("mujoco-warp", "3.11.0"),
         ("warp-lang", "1.15.0"),
     ):
