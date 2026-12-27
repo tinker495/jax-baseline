@@ -128,15 +128,16 @@ The second simulator starts at the first evaluation and then stays until the run
 
 ## Differences from FlashSAC's Wrapper
 
-| Item                      | FlashSAC                                             | This repository                                |
-| ------------------------- | ---------------------------------------------------- | ---------------------------------------------- |
-| Successor at episode ends | The next episode's first observation                 | The finished episode's last observation        |
-| Evaluation                | Resets the training environment                      | Separate process; training continues untouched |
-| Data path                 | NumPy: GPU → CPU → GPU at every step                 | DLPack, on the GPU                             |
-| Mixed precision           | float16 autocast with a GradScaler                   | float32                                        |
-| Actions                   | Clipped to \[-1, 1\], times a bound (1; Franka 3)    | Same                                           |
-| Initial episode steps     | Random at every full reset, except before evaluation | Same                                           |
-| Episode, decimation       | 1,000 steps of 20 ms, 4 physics steps each           | Same, from the task                            |
+| Item                                          | FlashSAC                                             | This repository                                |
+| --------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------- |
+| Successor at episode ends                     | The next episode's first observation                 | The finished episode's last observation        |
+| Base motion in an episode's first observation | Left over from before the reset                      | The new episode's own                          |
+| Evaluation                                    | Resets the training environment                      | Separate process; training continues untouched |
+| Data path                                     | NumPy: GPU → CPU → GPU at every step                 | DLPack, on the GPU                             |
+| Mixed precision                               | float16 autocast with a GradScaler                   | float32                                        |
+| Actions                                       | Clipped to \[-1, 1\], times a bound (1; Franka 3)    | Same                                           |
+| Initial episode steps                         | Random at every full reset, except before evaluation | Same                                           |
+| Episode, decimation                           | 1,000 steps of 20 ms, 4 physics steps each           | Same, from the task                            |
 
 FlashSAC pins Isaac Lab 2.1.0 or 2.3.0. The G1 task changed since: in `v3.0.0-beta2.patch1`, unlike 2.3.0, robots are pushed at intervals and start episodes with a random base velocity. Results are comparable only if both implementations run on the same Isaac Lab version.
 
