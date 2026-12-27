@@ -8,6 +8,7 @@ from collections.abc import Callable
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
+from experiments.cli._env import TORCH_BACKENDS
 from experiments.cli._loggers import add_logger_args
 from experiments.optimizers import select_optimizer
 from model_builder.model_config import (
@@ -147,15 +148,20 @@ def parse_runner_args(
     if not args.env.strip():
         parser.error("--env must be nonempty")
     if "env_backend" in values:
-        if args.env_jax_arrays and args.env_backend != "mjlab":
-            parser.error("--env_jax_arrays requires --env_backend mjlab")
+        if args.env_jax_arrays and args.env_backend not in TORCH_BACKENDS:
+            parser.error("--env_jax_arrays requires --env_backend mjlab or isaaclab")
         if args.env_reuse_for_eval and args.env_backend == "envpool":
             parser.error("--env_reuse_for_eval does not support EnvPool")
+        if args.env_reuse_for_eval and args.env_backend == "isaaclab":
+            parser.error("--env_reuse_for_eval does not support Isaac Lab, which evaluates apart")
+        if args.env_backend == "isaaclab" and args.worker < 2:
+            parser.error("--env_backend isaaclab requires --worker 2 or more")
         if args.env_share_actor_obs and (
-            args.env_backend != "mjlab" or args.env_observation_key is not None
+            args.env_backend not in TORCH_BACKENDS or args.env_observation_key is not None
         ):
             parser.error(
-                "--env_share_actor_obs requires --env_backend mjlab and no observation key"
+                "--env_share_actor_obs requires --env_backend mjlab or isaaclab and no "
+                "observation key"
             )
 
     try:

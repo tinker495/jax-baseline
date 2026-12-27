@@ -1,4 +1,6 @@
-ENV_BACKENDS = ("gymnasium", "envpool", "mjlab")
+ENV_BACKENDS = ("gymnasium", "envpool", "mjlab", "isaaclab")
+# These step all their environments in one batch of torch tensors on the GPU.
+TORCH_BACKENDS = ("mjlab", "isaaclab")
 
 
 def add_env_args(parser):
@@ -12,7 +14,9 @@ def add_env_args(parser):
     parser.add_argument("--env_episode_length", type=int, help="episode length in steps")
     parser.add_argument("--env_device", default="cuda:0", help="simulator device")
     parser.add_argument(
-        "--env_jax_arrays", action="store_true", help="exchange mjlab tensors with JAX via DLPack"
+        "--env_jax_arrays",
+        action="store_true",
+        help="exchange mjlab or Isaac Lab tensors with JAX via DLPack",
     )
     parser.add_argument(
         "--env_reuse_for_eval",
@@ -22,7 +26,8 @@ def add_env_args(parser):
     parser.add_argument(
         "--env_share_actor_obs",
         action="store_true",
-        help="also feed the mjlab actor observation group to the critic (FlashSAC convention)",
+        help="also feed the actor observation group to the critic (mjlab or Isaac Lab; FlashSAC "
+        "convention)",
     )
 
 

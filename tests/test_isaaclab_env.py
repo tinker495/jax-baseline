@@ -1,0 +1,615 @@
+"""Contract of the Isaac Lab adapter, on CPU and without Isaac Sim.
+
+Author: ksjung (tinker495)
+Why: issue #164 connects Isaac Lab to the vector environment contract of
+``jaxbl.core.env_protocols``. Isaac Lab resets finished episodes inside ``step()`` and returns only
+the observation after the reset, so the adapter has to supply the terminal observation itself.
+What: each test names the requirement of #164 that it specifies. The expected values come from the
+hand-computable dynamics of ``FakeIsaacEnv``, which follows the documented order of
+``ManagerBasedRLEnv.step`` (physics, terminations, rewards, reset, observations), never from the
+adapter's output.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from gymnasium import spaces
+
+from env_builder.env_builder import get_env_builder
+from experiments.cli._validation import parse_runner_args
+from experiments.cli.dpg import DPG_RUNNER
+from jaxbl.core.env_info import get_local_env_info
+from jaxbl.core.env_protocols import (
+    PreparedEnvSpec,
+    VectorizedEvalEnv,
+    vector_autoreset_mask,
+)
+from jaxbl.core.eval import evaluate_policy
+
+torch = pytest.importorskip("torch")
+
+from env_builder import isaaclab_env as adapter  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG = ROOT / "experiments/configs/isaaclab/flashsac_isaaclab_g1.yaml"
+RESET_POSITION = 100.0
+
+
+def observe_position(env):
+    return env.position
+
+
+def observe_height(env):
+    return env.position * 10
+
+
+def observe_cached(env):
+    """Read a derived quantity as Isaac Lab's asset data does: once per simulation time."""
+    cache = env.scene.articulations["robot"].data._projected_gravity_b
+    if cache.timestamp < env.time:
+        cache.value, cache.timestamp = env.position.clone(), env.time
+    return cache.value
+
+
+class FakeObservationManager:
+    def __init__(self, env, groups):
+        self._env = env
+        self.active_terms = {name: [name] for name in groups}
+        self._group_obs_term_cfgs = {
+            name: [SimpleNamespace(func=func, history_length=0, modifiers=None)]
+            for name, func in groups.items()
+        }
+
+    def compute(self, update_history=False):
+        return {name: terms[0].func(self._env) for name, terms in self._group_obs_term_cfgs.items()}
+
+
+class FakeIsaacEnv:
+    """Each row moves by its action; it terminates above ``bound`` and times out at ``length``.
+
+    A reset puts a row at RESET_POSITION. Every returned tensor is a reused simulator buffer.
+    """
+
+    def __init__(self, workers=3, length=4, bound=5.0, groups=None):
+        self.num_envs, self.max_episode_length, self.bound = workers, length, bound
+        self.device = torch.device("cpu")
+        self.single_action_space = spaces.Box(-np.inf, np.inf, (1,))
+        self.position = torch.zeros(workers, 1)
+        self.episode_length_buf = torch.zeros(workers, dtype=torch.long)
+        self.reward = torch.zeros(workers)
+        self.extras = {}
+        self.actions = []
+        self.closed = 0
+        self.time = 0.0
+        caches = {name: SimpleNamespace(timestamp=-1.0) for name in adapter._ROOT_STATE_CACHES}
+        robot = SimpleNamespace(data=SimpleNamespace(**caches))
+        self.scene = SimpleNamespace(articulations={"robot": robot}, rigid_objects={})
+        self.observation_manager = FakeObservationManager(
+            self, groups or {"policy": observe_position}
+        )
+
+    def _reset_idx(self, env_ids):
+        self.position[env_ids] = RESET_POSITION
+        self.episode_length_buf[env_ids] = 0
+        self.extras["log"] = {"resets": float(len(env_ids))}
+
+    def reset(self, seed=None):
+        if seed is not None:
+            torch.manual_seed(seed)
+        self._reset_idx(torch.arange(self.num_envs))
+        self.position[:] = 0
+        return self.observation_manager.compute(), self.extras
+
+    def step(self, action):
+        self.actions.append(action.clone())
+        self.position += action
+        self.time += 1.0
+        self.episode_length_buf += 1
+        terminated = (self.position[:, 0] > self.bound).clone()
+        truncated = self.episode_length_buf >= self.max_episode_length
+        self.reward[:] = self.position[:, 0]
+        finished = (terminated | truncated).nonzero().flatten()
+        if len(finished):
+            self._reset_idx(finished)
+        return self.observation_manager.compute(), self.reward, terminated, truncated, self.extras
+
+    def close(self):
+        self.closed += 1
+
+
+def make_adapter(fake=None, *, jax_arrays=True, env_id="Isaac-Fake-v0", **options):
+    options = {"randomize_episode_starts": False, **options}
+    fake = FakeIsaacEnv() if fake is None else fake
+    return adapter.IsaacLabVectorizedEnv(
+        env_id, fake, torch, seed=0, jax_arrays=jax_arrays, **options
+    )
+
+
+def step(env, *actions):
+    env.step(np.array(actions, dtype=np.float32)[:, None])
+    observation, reward, terminated, truncated, _ = env.get_result()
+    return (
+        {key: np.asarray(value)[:, 0].tolist() for key, value in observation.items()},
+        np.asarray(reward).tolist(),
+        np.asarray(terminated).tolist(),
+        np.asarray(truncated).tolist(),
+    )
+
+
+def current(env, key="unified_policy"):
+    return np.asarray(env.current_obs()[key])[:, 0].tolist()
+
+
+# Requirement: terminated and truncated stay apart, and a partial reset never puts the next
+# episode's first observation into the transition that ended the previous one.
+
+
+@pytest.mark.parametrize("jax_arrays", [True, False])
+def test_termination_keeps_the_terminal_observation(jax_arrays):
+    fake = FakeIsaacEnv(bound=1.5)
+    env = make_adapter(fake, jax_arrays=jax_arrays)
+    step(env, 1.0, 0.5, 0.0)
+    observation, reward, terminated, truncated = step(env, 1.0, 0.5, 0.0)
+    # Row 0 reaches 2.0 > 1.5; the others go on.
+    assert observation == {"unified_policy": [2.0, 1.0, 0.0]}
+    assert reward == [2.0, 1.0, 0.0]
+    assert terminated == [True, False, False]
+    assert truncated == [False, False, False]
+    assert current(env) == [RESET_POSITION, 1.0, 0.0]
+
+
+@pytest.mark.parametrize("jax_arrays", [True, False])
+def test_timeout_keeps_the_terminal_observation(jax_arrays):
+    fake = FakeIsaacEnv(length=3)
+    env = make_adapter(fake, jax_arrays=jax_arrays)
+    fake.episode_length_buf[1] = 1  # Only row 1 reaches step 3 on the second step.
+    step(env, 0.5, 1.0, 0.25)
+    observation, _, terminated, truncated = step(env, 0.5, 1.0, 0.25)
+    assert observation == {"unified_policy": [1.0, 2.0, 0.5]}
+    assert terminated == [False, False, False]
+    assert truncated == [False, True, False]
+    assert current(env) == [1.0, RESET_POSITION, 0.5]
+
+
+def test_termination_and_timeout_in_one_step_report_both_flags():
+    env = make_adapter(FakeIsaacEnv(length=1, bound=0.5))
+    observation, _, terminated, truncated = step(env, 1.0, 0.0, 0.0)
+    assert observation == {"unified_policy": [1.0, 0.0, 0.0]}
+    assert terminated == [True, False, False]
+    assert truncated == [True, True, True]
+    assert current(env) == [RESET_POSITION] * 3
+
+
+def test_a_new_episode_does_not_show_the_finished_one_through_a_cache():
+    env = make_adapter(FakeIsaacEnv(bound=0.5, groups={"policy": observe_cached}))
+    observation, *_ = step(env, 1.0, 0.25, 0.0)
+    assert observation == {"unified_policy": [1.0, 0.25, 0.0]}
+    assert current(env) == [RESET_POSITION, 0.25, 0.0]
+
+
+def test_a_step_without_a_reset_returns_the_next_observation():
+    env = make_adapter()
+    step(env, 1.0, 1.0, 1.0)
+    observation, *_ = step(env, 1.0, 0.0, 0.0)
+    assert observation == {"unified_policy": [2.0, 1.0, 1.0]}
+    assert current(env) == [2.0, 1.0, 1.0]
+
+
+def test_every_returned_row_is_a_real_transition():
+    # Isaac Lab resets within the step, so no row is an autoreset dummy.
+    env = make_adapter(FakeIsaacEnv(length=1))
+    env.step(np.zeros((3, 1), dtype=np.float32))
+    _, _, terminated, truncated, infos = env.get_result()
+    assert not np.asarray(vector_autoreset_mask(env, terminated, truncated, infos)).any()
+    assert env.env_info["autoreset_steps"] is False
+
+
+@pytest.mark.parametrize(
+    "stateful",
+    [
+        {"history_length": 3},
+        {"func": type("ClassTerm", (), {"__call__": lambda self, env: env.position})()},
+        {"modifiers": [SimpleNamespace(func=object())]},
+    ],
+    ids=["history", "class term", "class modifier"],
+)
+def test_observations_that_cannot_be_repeated_are_refused(stateful):
+    # Requirement: a combination without the needed terminal observation is blocked.
+    fake = FakeIsaacEnv()
+    vars(fake.observation_manager._group_obs_term_cfgs["policy"][0]).update(stateful)
+    with pytest.raises(ValueError, match="terminal observation is not available"):
+        make_adapter(fake)
+
+
+# Requirement: the simulator's reused buffers never change an observation that was handed out.
+
+
+@pytest.mark.parametrize("jax_arrays", [True, False])
+def test_results_do_not_alias_simulator_buffers(jax_arrays):
+    fake = FakeIsaacEnv(bound=0.8)
+    env = make_adapter(fake, jax_arrays=jax_arrays)
+    initial = env.current_obs()
+    env.step(np.array([[1.0], [0.5], [0.0]], dtype=np.float32))
+    result = env.get_result()
+    after = env.current_obs()
+    fake.position.fill_(-7.0)
+    fake.reward.fill_(-7.0)
+    env.step(np.zeros((3, 1), dtype=np.float32))
+    assert np.asarray(initial["unified_policy"])[:, 0].tolist() == [0.0, 0.0, 0.0]
+    assert np.asarray(result[0]["unified_policy"])[:, 0].tolist() == [1.0, 0.5, 0.0]
+    assert np.asarray(result[1]).tolist() == [1.0, 0.5, 0.0]
+    assert np.asarray(after["unified_policy"])[:, 0].tolist() == [RESET_POSITION, 0.5, 0.0]
+
+
+# Requirement: observation groups map to actor and critic inputs explicitly.
+
+BOTH = {"policy": observe_position, "critic": observe_height}
+
+
+@pytest.mark.parametrize(
+    ("groups", "options", "expected"),
+    [
+        ({"policy": observe_position}, {}, {"unified_policy": 1.0}),
+        (BOTH, {}, {"actor_obs": 1.0, "critic_obs": 10.0}),
+        (BOTH, {"share_actor_obs": True}, {"unified_obs": 1.0, "critic_obs": 10.0}),
+        (BOTH, {"observation_key": "critic"}, {"unified_critic": 10.0}),
+    ],
+    ids=["policy only", "separate", "shared actor", "selected group"],
+)
+def test_observation_groups_map_to_roles(groups, options, expected):
+    env = make_adapter(FakeIsaacEnv(groups=groups), **options)
+    observation, *_ = step(env, 1.0, 1.0, 1.0)
+    assert observation == {key: [value] * 3 for key, value in expected.items()}
+    assert env.env_info["observation_space"] == {key: [1] for key in expected}
+
+
+def test_sharing_the_actor_group_needs_a_critic_group():
+    with pytest.raises(ValueError, match="requires actor and critic"):
+        make_adapter(share_actor_obs=True)
+
+
+@pytest.mark.parametrize("groups", [("policy", "teacher"), ("critic",)])
+def test_groups_without_a_role_are_refused(groups):
+    with pytest.raises(ValueError, match="do not map to an actor and a critic"):
+        adapter.select_observation_groups(SimpleNamespace(**dict.fromkeys(groups, 1)), None)
+
+
+def test_a_selected_group_drops_the_others():
+    observations = SimpleNamespace(policy="policy", critic="critic", teacher="teacher")
+    adapter.select_observation_groups(observations, "policy")
+    assert vars(observations) == {"policy": "policy", "critic": None, "teacher": None}
+    with pytest.raises(ValueError, match="is not one of"):
+        adapter.select_observation_groups(observations, "typo")
+
+
+# Requirement: actions follow FlashSAC's wrapper, clamp(action, -1, 1) * bound, in float32.
+
+
+@pytest.mark.parametrize(
+    ("env_id", "bound"), [("Isaac-Velocity-Flat-G1-v0", 1.0), ("Isaac-Lift-Cube-Franka-v0", 3.0)]
+)
+def test_actions_are_clipped_and_scaled(env_id, bound):
+    fake = FakeIsaacEnv()
+    env = make_adapter(fake, env_id=env_id)
+    env.step(np.array([[-2.0], [0.5], [2.0]], dtype=np.float64))
+    assert fake.actions[0].dtype == torch.float32
+    assert fake.actions[0][:, 0].tolist() == [-bound, 0.5 * bound, bound]
+    assert (env.action_space.low.item(), env.action_space.high.item()) == (-1.0, 1.0)
+
+
+def test_a_wrong_action_shape_is_refused():
+    with pytest.raises(ValueError, match="Expected actions with shape"):
+        make_adapter().step(np.zeros((2, 1), dtype=np.float32))
+
+
+def test_result_types_and_shapes():
+    env = make_adapter()
+    env.step(np.zeros((3, 1), dtype=np.float32))
+    observation, reward, terminated, truncated, _ = env.get_result()
+    assert (observation["unified_policy"].shape, reward.shape) == ((3, 1), (3,))
+    assert (observation["unified_policy"].dtype, reward.dtype) == (np.float32, np.float32)
+    assert (terminated.dtype, truncated.dtype) == (np.bool_, np.bool_)
+
+
+def test_steps_and_results_alternate():
+    env = make_adapter()
+    with pytest.raises(RuntimeError, match="without a preceding step"):
+        env.get_result()
+    env.step(np.zeros((3, 1), dtype=np.float32))
+    with pytest.raises(RuntimeError, match="before collecting"):
+        env.step(np.zeros((3, 1), dtype=np.float32))
+    with pytest.raises(RuntimeError, match="in flight"):
+        env.reset()
+
+
+def test_training_starts_spread_over_an_episode():
+    # FlashSAC's wrapper draws the initial episode step from [0, max_episode_length).
+    fake = FakeIsaacEnv(workers=256, length=4)
+    make_adapter(fake, randomize_episode_starts=True)
+    assert set(fake.episode_length_buf.tolist()) == {0, 1, 2, 3}
+
+
+def test_the_reset_log_is_recorded_once_per_reset():
+    # Isaac Lab leaves extras["log"] in place until the next reset.
+    env = make_adapter(FakeIsaacEnv(length=2))
+    for _ in range(5):  # Resets of all three rows at steps 2 and 4.
+        step(env, 0.0, 0.0, 0.0)
+    rows = adapter._MetricRows()
+    env.log_metrics(rows, 7)
+    assert rows.rows == [("rollout/resets", 3.0, 7)]
+    assert env._metrics._weights == {}
+
+
+def test_close_is_idempotent():
+    fake = FakeIsaacEnv()
+    env = make_adapter(fake)
+    env.close()
+    env.close()
+    assert fake.closed == 1
+
+
+# Requirement: evaluation is isolated from the training environment and its generators, and every
+# process ends with the run, also after an error. The functions below run in the spawned process.
+
+
+def make_fake_evaluation(env_id, worker_num, seed, *, for_evaluation, **_):
+    assert for_evaluation
+    return adapter.IsaacLabVectorizedEnv(
+        env_id,
+        FakeIsaacEnv(workers=worker_num, bound=1.5),
+        torch,
+        seed,
+        randomize_episode_starts=False,
+    )
+
+
+def fail_to_start(**_):
+    raise FileNotFoundError("no asset")
+
+
+def die_at_start(**_):
+    import os
+
+    os._exit(3)
+
+
+@pytest.fixture
+def evaluation():
+    env = adapter.IsaacLabEvaluationEnv(
+        make_env=make_fake_evaluation, env_id="Isaac-Fake-v0", worker_num=3, seed=1
+    )
+    yield env
+    env.close()
+
+
+def test_evaluation_runs_in_its_own_process(evaluation):
+    training = make_adapter(FakeIsaacEnv(bound=1.5))
+    step(training, 0.5, 0.5, 0.5)
+    generator = torch.get_rng_state()
+
+    assert isinstance(evaluation, VectorizedEvalEnv)
+    observation, _, terminated, _ = step(evaluation, 1.0, 1.0, 1.0)
+    observation, _, terminated, truncated = step(evaluation, 1.0, 0.0, 0.0)
+    assert observation == {"unified_policy": [2.0, 1.0, 1.0]}
+    assert (terminated, truncated) == ([True, False, False], [False] * 3)
+    assert current(evaluation) == [RESET_POSITION, 1.0, 1.0]
+    evaluation.reset(seed=5)
+    assert current(evaluation) == [0.0] * 3
+
+    assert current(training) == [0.5] * 3
+    assert training.env.episode_length_buf.tolist() == [1, 1, 1]
+    assert torch.equal(torch.get_rng_state(), generator)
+
+
+def test_the_core_evaluation_loop_accepts_the_process(evaluation):
+    rows = adapter._MetricRows()
+    # Every episode starts at 0 and times out at step 4 without moving: return 0, length 4.
+    result = evaluate_policy(evaluation, 3, lambda _: np.zeros((3, 1), np.float32), rows, steps=9)
+    assert (result["mean_reward"], result["mean_ep_len"]) == (0.0, 4.0)
+    metrics = {key: (value, at) for key, value, at in rows.rows}
+    assert metrics["eval/timeout_rate"] == (1.0, 9)
+    assert metrics["eval/resets"] == (3.0, 9)
+
+
+def test_closing_ends_the_evaluation_process(evaluation):
+    evaluation.step(np.zeros((3, 1), dtype=np.float32))  # Also with a result in flight.
+    evaluation.close()
+    evaluation.close()
+    assert evaluation._process.exitcode == 0
+
+
+def test_an_evaluation_error_reaches_the_training_process(evaluation):
+    evaluation.step(np.zeros((9, 1), dtype=np.float32))
+    with pytest.raises(RuntimeError, match="Expected actions with shape"):
+        evaluation.get_result()
+
+
+@pytest.mark.parametrize(
+    ("make_env", "message"), [(fail_to_start, "no asset"), (die_at_start, "exit code 3")]
+)
+def test_a_failed_start_is_reported(make_env, message):
+    with pytest.raises(RuntimeError, match=message):
+        adapter.IsaacLabEvaluationEnv(make_env=make_env)
+
+
+def test_prepare_envs_separates_evaluation_and_cleans_up(monkeypatch):
+    fakes = []
+
+    def make_training(**options):
+        fakes.append(FakeIsaacEnv(workers=options["worker_num"]))
+        return make_adapter(fakes[-1])
+
+    class Evaluation(SimpleNamespace):
+        env_info = {"core_env_type": "VectorizedEnv", "worker_num": 3}
+
+    monkeypatch.setattr(adapter, "make_isaaclab_env", make_training)
+    monkeypatch.setattr(adapter, "IsaacLabEvaluationEnv", Evaluation)
+    builder, _ = get_env_builder("Isaac-Fake-v0", "isaaclab", jax_arrays=True)
+    prepared = builder.prepare_envs(num_workers=3, seed=4)
+    assert isinstance(prepared, PreparedEnvSpec)
+    assert prepared.env is not prepared.eval_env
+    assert prepared.eval_env.seed == 5  # The repository's rule: training seed + 1.
+    assert builder.supports_render is False
+
+    def fail(**_):
+        raise RuntimeError("no memory")
+
+    monkeypatch.setattr(adapter, "IsaacLabEvaluationEnv", fail)
+    with pytest.raises(RuntimeError, match="no memory"):
+        builder.prepare_envs(num_workers=3, seed=4)
+    assert [fake.closed for fake in fakes] == [0, 1]
+
+
+def test_the_core_accepts_the_pair(monkeypatch, evaluation):
+    monkeypatch.setattr(adapter, "make_isaaclab_env", lambda **_: make_adapter())
+    monkeypatch.setattr(adapter, "IsaacLabEvaluationEnv", lambda **_: evaluation)
+    builder, _ = get_env_builder("Isaac-Fake-v0", "isaaclab", jax_arrays=True)
+    _, _, observation_space, action_size, workers, kind = get_local_env_info(builder, 3, 0)[:6]
+    assert (observation_space, action_size, workers, kind) == (
+        {"unified_policy": [1]},
+        [1],
+        3,
+        "VectorizedEnv",
+    )
+
+
+# Requirement: unsupported set-ups stop before a simulator starts.
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"worker_num": 1}, "at least 2 workers"),
+        ({"worker_num": 2, "device": "cpu"}, "needs a device like"),
+        ({"worker_num": 2, "episode_length": 0}, "episode_length"),
+        (
+            {"worker_num": 2, "share_actor_obs": True, "observation_key": "policy"},
+            "drop observation_key",
+        ),
+    ],
+)
+def test_invalid_options_are_refused(options, message):
+    with pytest.raises(ValueError, match=message):
+        adapter.make_isaaclab_env("Isaac-Fake-v0", **options)
+
+
+@pytest.mark.parametrize(
+    ("versions", "message"),
+    [({}, "needs Isaac Sim"), ({"isaacsim": "5.1.0.0", "isaaclab": "0.54.0"}, "found isaacsim 5")],
+)
+def test_missing_or_other_versions_are_refused(monkeypatch, versions, message):
+    def version(name):
+        if name not in versions:
+            raise adapter.metadata.PackageNotFoundError(name)
+        return versions[name]
+
+    monkeypatch.setattr(adapter.metadata, "version", version)
+    with pytest.raises(ImportError, match=message):
+        adapter.make_isaaclab_env("Isaac-Fake-v0", 2)
+
+
+def test_an_unreachable_asset_is_reported():
+    scene = SimpleNamespace(
+        light=SimpleNamespace(spawn=SimpleNamespace()),
+        robot=SimpleNamespace(spawn=SimpleNamespace(usd_path="https://host/robot.usd")),
+    )
+    adapter._check_assets(scene, lambda path: 2)
+    with pytest.raises(FileNotFoundError, match="'robot': https://host/robot.usd"):
+        adapter._check_assets(scene, lambda path: 0)
+
+
+@pytest.mark.parametrize(("free", "warns"), [(1, True), (15, False)])
+def test_low_memory_warns(recwarn, free, warns):
+    memory = SimpleNamespace(mem_get_info=lambda device: (free * 2**30, 16 * 2**30))
+    adapter._check_memory(SimpleNamespace(cuda=memory), "cuda:0", simulators=2)
+    assert bool(recwarn.list) is warns
+
+
+# Requirement: Gymnasium and MJLab keep working without Isaac Lab.
+
+
+def test_other_backends_never_import_isaac():
+    script = """
+import sys
+from env_builder.env_builder import get_env_builder
+import env_builder.mjlab_env, env_builder.isaaclab_env
+builder, _ = get_env_builder("CartPole-v1")
+prepared = builder.prepare_envs(num_workers=1, seed=0)
+prepared.env.reset()
+prepared.env.close()
+get_env_builder("Mjlab-Velocity-Flat-Unitree-G1", "mjlab", jax_arrays=True)
+get_env_builder("Isaac-Velocity-Flat-G1-v0", "isaaclab", jax_arrays=True)
+roots = {name.split(".")[0] for name in sys.modules}
+assert not roots & {"isaacsim", "isaaclab", "isaaclab_tasks", "omni", "torch"}, roots
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=ROOT, check=True, timeout=120)
+
+
+# Requirement: the regular command line selects the backend and rejects what it cannot do.
+
+ISAAC = ["--algo", "FlashSAC", "--env", "Isaac-Velocity-Flat-G1-v0", "--env_backend", "isaaclab"]
+
+
+def test_the_command_line_accepts_the_backend():
+    args = parse_runner_args(
+        DPG_RUNNER, [*ISAAC, "--worker", "1024", "--env_jax_arrays", "--env_share_actor_obs"]
+    )
+    assert (args.env_backend, args.env_jax_arrays, args.env_share_actor_obs) == (
+        "isaaclab",
+        True,
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ([*ISAAC, "--worker", "8", "--env_reuse_for_eval"], "does not support Isaac Lab"),
+        (ISAAC, "requires --worker 2 or more"),
+        (
+            [*ISAAC, "--worker", "8", "--env_share_actor_obs", "--env_observation_key", "policy"],
+            "no observation key",
+        ),
+        (["--env", "Pendulum-v1", "--env_jax_arrays"], "requires --env_backend mjlab or isaaclab"),
+    ],
+)
+def test_the_command_line_refuses_unsupported_combinations(capsys, arguments, message):
+    with pytest.raises(SystemExit):
+        parse_runner_args(DPG_RUNNER, arguments)
+    assert message in capsys.readouterr().err
+
+
+def test_the_g1_config_matches_the_flashsac_recipe():
+    """The numbers are those of FlashSAC 87edc906, scripts/run_isaaclab.sh and configs/."""
+    command = [sys.executable, "-m", "experiments.cli.exp", str(CONFIG), "--dry-run"]
+    result = subprocess.run(
+        command, cwd=ROOT, check=True, capture_output=True, text=True, timeout=120
+    )
+    line = next(line for line in result.stdout.splitlines() if line.startswith("[1/1]"))
+    arguments = line[line.index("--") :].split()
+    args = vars(parse_runner_args(DPG_RUNNER, arguments))
+    expected = {
+        "algo": "FlashSAC",
+        "env": "Isaac-Velocity-Flat-G1-v0",
+        "env_backend": "isaaclab",
+        "worker": 1024,
+        "steps": 50_000_896,
+        "eval_eps": 1024,
+        "train_freq": 1024,
+        "gradient_steps": 2,
+        "batch": 2048,
+        "n_step": 3,
+        "gamma": 0.99,
+        "memory_backend": "gpu",
+        "buffer_size": 10_000_000,
+        "learning_starts": 100_000,
+        "env_share_actor_obs": False,
+    }
+    assert json.dumps({name: args[name] for name in expected}) == json.dumps(expected)

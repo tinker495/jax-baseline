@@ -1,0 +1,48 @@
+category: isaaclab
+runner: dpg
+# FlashSAC's Isaac Lab recipe on its own G1 flat velocity task.
+# https://github.com/Holiday-Robot/FlashSAC/blob/87edc9061150ae9e962dd84e6544e27a1554b3ab/scripts/run_isaaclab.sh
+# See README.md for the environment, the memory budget and the known differences.
+runtime:
+  device: 0
+base:
+  env: Isaac-Velocity-Flat-G1-v0
+  env_backend: isaaclab
+  env_device: cuda:0
+  env_jax_arrays: true
+  model_lib: flax
+  worker: 1024
+  # train_freq counts transitions across all workers: two updates per vector step, as upstream.
+  # Grouping more updates into a pulse would delay the behavior policy and break the comparison.
+  train_freq: 1024
+  gradient_steps: 2
+  steps: 50000896
+  # One episode per environment. Evaluation runs in a second simulator process.
+  eval_num: 10
+  eval_eps: 1024
+  # Log every 100 vector steps: log_interval counts transitions over all workers.
+  log_interval: 102400
+  learning_rate: 0.0003
+  learning_rate_end: 0.00015
+  optimizer: adam
+  memory_backend: gpu
+  # 1,140 bytes per transition (123-dim observations, 37 actions): 10.6 GiB. A 16 GiB GPU does not
+  # hold this next to two simulators. Reduce it there, for example with --set buffer_size=5e6
+  # (5.3 GiB), use the same size for upstream, and record the result as a reduced comparison.
+  buffer_size: 10e6
+  batch: 2048
+  learning_starts: 100000
+  gamma: 0.99
+  n_step: 3
+  actor_model: ../models/flashsac_128x2_relu.json
+  critic_model: ../models/flashsac_256x2_relu.json
+  reward_normalization: true
+  target_update_tau: 0.01
+  ent_coef: auto_0.01
+  sigma_target: 0.15
+  actor_update_period: 2
+  seed: 0
+  # Upstream trains with AMP (float16 autocast and a GradScaler). This run keeps float32 tensors.
+  # matmul_precision: bfloat16 is not equivalent, and lowers to the same HLO as JAX's default.
+variants:
+  - {algo: FlashSAC, enabled: true}

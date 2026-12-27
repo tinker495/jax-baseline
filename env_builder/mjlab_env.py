@@ -5,44 +5,21 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from typing import Any, TypeAlias
+from typing import Any
 
 import jax
-import jax.numpy as jnp
 import numpy as np
-from gymnasium import spaces
 
-from env_builder.metrics import EnvMetrics, metric_leaves
-from env_builder.observations import _to_numpy, normalize_observation
-from jaxbl.core.env_protocols import (
-    EnvInfo,
-    Observation,
-    ObservationSpace,
-    SingleEnv,
-    VectorizedEnv,
-)
+from env_builder.metrics import EnvMetrics
+from env_builder.observations import _to_numpy
+from env_builder.torch_env import TorchVectorizedEnv
+from jaxbl.core.env_protocols import Observation, SingleEnv
 from jaxbl.core.runtime_adapters import MetricLogger
 
-Array: TypeAlias = np.ndarray | jax.Array
 
-
-def _merge_reset_rows(successor, current, terminated, truncated, xp=jnp):
-    """Take reset rows from ``current``; a partial reset may recompute noisy observations."""
-    done = terminated | truncated
-    return {
-        key: xp.where(done.reshape(done.shape + (1,) * (value.ndim - 1)), current[key], value)
-        for key, value in successor.items()
-    }
-
-
-_merge_reset_rows_compiled = jax.jit(_merge_reset_rows)
-_done_flags_compiled = jax.jit(
-    lambda terminated, truncated: (terminated.astype(bool), truncated.astype(bool))
-)
-
-
-class MjlabVectorizedEnv(VectorizedEnv):
-    env_info: EnvInfo
+class MjlabVectorizedEnv(TorchVectorizedEnv):
+    actor_group = "actor"
+    critic_group = "critic"
 
     def __init__(
         self,
@@ -56,68 +33,23 @@ class MjlabVectorizedEnv(VectorizedEnv):
         reuse_for_eval=False,
         share_actor_obs=False,
     ):
-        self.env = env
-        self._torch = torch
-        self.jax_arrays = jax_arrays
+        super().__init__(
+            env,
+            torch,
+            observation_key=observation_key,
+            jax_arrays=jax_arrays,
+            share_actor_obs=share_actor_obs,
+        )
         self._reuse_for_eval = reuse_for_eval
-        self.worker_num = env.num_envs
-        self._no_autoreset = jnp.zeros(self.worker_num, dtype=bool) if jax_arrays else None
-        self._observation_key = observation_key
-        self._share_actor_obs = share_actor_obs
-        self._unsynced_device = None
-        self._pending: tuple[Observation, Array, Array, Array, dict[str, Any]] | None = None
-        self._closed = False
         self._frame = None
         self.reset(seed=seed)
-        if share_actor_obs and not any(key.startswith("critic_") for key in self._obs):
-            raise ValueError("share_actor_obs requires actor and critic observation groups")
+        self._describe(
+            env_id, "mjlab", seed, "backend-managed streams from configuration and reset seed"
+        )
         if reuse_for_eval:
             from env_builder.mjlab_state import validate_state_preservation
 
             validate_state_preservation(env)
-        shape = tuple(env.single_action_space.shape)
-        self.action_space = spaces.Box(-1.0, 1.0, shape=shape, dtype=np.float32)
-        self.observation_space: ObservationSpace = {
-            key: list(value.shape[1:]) for key, value in self._obs.items()
-        }
-        self.env_info: EnvInfo = {
-            "observation_space": self.observation_space,
-            "action_size": list(shape),
-            "action_type": "continuous",
-            "env_type": "mjlab",
-            "env_id": env_id,
-            "worker_num": self.worker_num,
-            "core_env_type": "VectorizedEnv",
-            "runtime": {
-                "backend": "mjlab",
-                "backend_env_id": env_id,
-                "seed": seed,
-                "seed_rule": "backend-managed streams from configuration and reset seed",
-                "reward_clipping": "none",
-                "episodic_life": False,
-            },
-            "autoreset_steps": False,
-        }
-
-    def _array(self, value) -> Array:
-        if not self.jax_arrays:
-            return _to_numpy(value).copy()
-        if isinstance(value, self._torch.Tensor):
-            # Copy on the producer stream before mjlab reuses its mutable buffers. The import is
-            # zero-copy; _finish_copies() must run before any JAX op reads the buffer.
-            clone = value.detach().clone(memory_format=self._torch.contiguous_format)
-            if clone.is_cuda:
-                self._unsynced_device = clone.device
-            return jax.dlpack.from_dlpack(clone)
-        return jnp.array(value, copy=True)
-
-    def _finish_copies(self) -> None:
-        # JAX consumers do not reliably wait for a busy torch stream behind a DLPack import:
-        # with a copy still queued, the reward normalizer read garbage (reward_scale inf/NaN).
-        # One stream sync after all of a step's copies, before JAX reads any of them.
-        if self._unsynced_device is not None:
-            self._torch.cuda.current_stream(self._unsynced_device).synchronize()
-            self._unsynced_device = None
 
     def _snapshot(self, value):
         if isinstance(value, Mapping):
@@ -127,32 +59,6 @@ class MjlabVectorizedEnv(VectorizedEnv):
         if isinstance(value, (self._torch.Tensor, np.ndarray, jax.Array)):
             return self._array(value)
         return value
-
-    def _selected(self, observation) -> Observation:
-        if (
-            self._observation_key is None
-            and isinstance(observation, Mapping)
-            and {"actor", "critic"} <= observation.keys()
-        ):
-            shared = {
-                key: value for key, value in observation.items() if key not in ("actor", "critic")
-            }
-            selected = normalize_observation(shared, array_converter=self._array) if shared else {}
-            for role in ("actor", "critic"):
-                # share_actor_obs marks the actor group unified_, so the critic sees actor ⊕ critic
-                # like FlashSAC's IsaacLab wrapper; otherwise the critic sees its own group only.
-                prefix = "unified" if role == "actor" and self._share_actor_obs else role
-                for key, value in normalize_observation(
-                    observation[role], array_converter=self._array
-                ).items():
-                    name = f"{prefix}_{key.removeprefix('unified_')}"
-                    if name in selected:
-                        raise ValueError(f"Observation key {name!r} is produced twice")
-                    selected[name] = value
-            return dict(sorted(selected.items()))
-        return normalize_observation(
-            observation, self._observation_key, array_converter=self._array
-        )
 
     def reset(self, *, seed: int | None = None) -> tuple[Observation, dict[str, Any]]:
         if self._pending is not None:
@@ -164,9 +70,6 @@ class MjlabVectorizedEnv(VectorizedEnv):
         info = self._snapshot({key: value for key, value in info.items() if key != "log"})
         self._finish_copies()
         return self._obs, info
-
-    def current_obs(self) -> Observation:
-        return self._obs
 
     @property
     def metadata(self):
@@ -254,21 +157,8 @@ class MjlabVectorizedEnv(VectorizedEnv):
                 # Restore before evaluation_context restores manager-owned state.
                 self.env.curriculum_manager = curriculum
 
-    def get_info(self) -> EnvInfo:
-        return self.env_info
-
     def step(self, action: Any) -> None:
-        if self._pending is not None:
-            raise RuntimeError("step() called before collecting the previous result")
-        actions = (
-            self._torch.from_dlpack(action)
-            if isinstance(action, jax.Array)
-            else self._torch.as_tensor(action)
-        )
-        expected = (self.worker_num, *self.action_space.shape)
-        if actions.shape != expected:
-            raise ValueError(f"Expected actions with shape {expected}, got {actions.shape}")
-        actions = actions.to(dtype=self._torch.float32, device=self.env.device)
+        actions = self._native_actions(action)
         observation, reward, terminated, truncated, info = self.env.step(actions)
         self._record_metrics(info["log"])
         if self.env.render_mode == "rgb_array":
@@ -280,11 +170,7 @@ class MjlabVectorizedEnv(VectorizedEnv):
         terminated, truncated = self._array(terminated), self._array(truncated)
         info = self._snapshot({key: value for key, value in info.items() if key != "log"})
         self._finish_copies()
-        terminated, truncated = (
-            _done_flags_compiled(terminated, truncated)
-            if self.jax_arrays
-            else (terminated.astype(bool), truncated.astype(bool))
-        )
+        terminated, truncated = self._done_flags(terminated, truncated)
         self._obs = successor
         # Native auto-reset (evaluation) already returned reset observations for done rows.
         if self.env.cfg.auto_reset:
@@ -296,65 +182,9 @@ class MjlabVectorizedEnv(VectorizedEnv):
             self._record_metrics(reset_info["log"])
             current = self._selected(current)
             self._finish_copies()
-            self._obs = (
-                _merge_reset_rows_compiled(successor, current, terminated, truncated)
-                if self.jax_arrays
-                else _merge_reset_rows(successor, current, terminated, truncated, xp=np)
-            )
+            # A partial reset may recompute noisy observations, so only the reset rows change.
+            self._obs = self._with_done_rows(successor, current, terminated, truncated)
         self._pending = successor, reward, terminated, truncated, info
-
-    def get_result(self) -> tuple[Observation, Array, Array, Array, dict[str, Any]]:
-        if self._pending is None:
-            raise RuntimeError("get_result() called without a preceding step()")
-        result, self._pending = self._pending, None
-        return result
-
-    def _record_metrics(self, values: Mapping[str, Any]) -> None:
-        native: dict[Any, dict[str, Any]] = {}
-        scalars = {}
-        for name, value in metric_leaves(values).items():
-            if not isinstance(value, self._torch.Tensor):
-                scalars[name] = value
-                continue
-            if not value.numel() or value.is_complex():
-                raise ValueError(f"Environment metric {name!r} must contain real numeric values")
-            if value.device not in native:
-                native[value.device] = {}
-            native[value.device][name] = (
-                value.detach() if value.ndim == 0 else value.detach().float().mean()
-            )
-        for tensors in native.values():
-            self._metrics.add_batch(tuple(tensors), self._torch.stack(tuple(tensors.values())))
-        self._metrics.add(scalars)
-
-    def log_metrics(
-        self,
-        logger: MetricLogger,
-        steps: int | None,
-        *,
-        namespace: str = "rollout",
-        active: Any = None,
-        flush: bool = True,
-    ) -> None:
-        """Average fresh native log events, already reduced over their reset cohorts."""
-        del active
-        if flush:
-            self._metrics.log(logger, steps, namespace)
-
-    def real_reset_mask(self, terminateds, truncateds, infos):
-        del infos
-        return terminateds | truncateds
-
-    def autoreset_mask(self, terminateds, truncateds, infos):
-        del truncateds, infos
-        if self.jax_arrays:
-            return self._no_autoreset
-        return np.zeros_like(terminateds, dtype=bool)
-
-    def close(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self.env.close()
 
 
 class MjlabSingleEnv(SingleEnv):
