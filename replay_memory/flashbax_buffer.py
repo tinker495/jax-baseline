@@ -99,6 +99,38 @@ class FlashbaxReplayBuffer:
         self.gamma = need.gamma
         self.priority = need.priority
         self.observation_space = need.observation_space
+        self.n_frames = int(need.n_frames)
+        if self.n_frames < 1:
+            raise ValueError("n_frames must be positive")
+        self.compress_observations = bool(need.compress_observations and self.n_frames > 1)
+        self._compressed_keys: dict[str, int] = {}
+        if self.compress_observations:
+            if self.prediction_depth is None:
+                raise ValueError(
+                    "GPU replay supports frame-stack compression only for sequence replay"
+                )
+            if self.worker_size != 1:
+                raise ValueError(
+                    "Frame-stack compression on GPU replay requires worker_size == 1"
+                )
+            if self.max_size <= self.n_frames:
+                raise ValueError(
+                    f"buffer_size ({self.max_size}) must exceed n_frames ({self.n_frames}) "
+                    "when compress_observations is enabled"
+                )
+            for key, shape in self.observation_space.items():
+                if len(shape) >= 3:
+                    if shape[-1] % self.n_frames != 0:
+                        raise ValueError(
+                            f"Observation {key!r} has {shape[-1]} channels, "
+                            f"which is not divisible by n_frames={self.n_frames}"
+                        )
+                    self._compressed_keys[key] = shape[-1] // self.n_frames
+            if not self._compressed_keys:
+                raise ValueError(
+                    "compress_observations needs an image observation of shape "
+                    "(H, W, C * n_frames)"
+                )
         self.action_shape = (
             (need.action_shape_or_n,)
             if isinstance(need.action_shape_or_n, int)
@@ -167,6 +199,11 @@ class FlashbaxReplayBuffer:
         self._update_compiled = jax.jit(self._update_priorities, donate_argnums=(0,))
         self.clear()
 
+    def _stored_obs_shape(self, key: str, shape: tuple[int, ...]) -> tuple[int, ...]:
+        if key in self._compressed_keys:
+            return (*shape[:-1], self._compressed_keys[key])
+        return tuple(shape)
+
     @property
     def state(self):
         """Replay state with every added transition."""
@@ -181,36 +218,58 @@ class FlashbaxReplayBuffer:
         self._staged_steps = 0
         self._staging = None
         with jax.default_device(self.device):
+            stored_obses = {
+                key: jnp.zeros(
+                    self._stored_obs_shape(key, shape),
+                    dtype=jnp.uint8 if len(shape) >= 3 else jnp.float32,
+                )
+                for key, shape in self.observation_space.items()
+            }
             example = {
-                "obses": {
-                    key: jnp.zeros(shape, dtype=jnp.uint8 if len(shape) >= 3 else jnp.float32)
-                    for key, shape in self.observation_space.items()
-                },
+                "obses": stored_obses,
                 "actions": jnp.zeros(self.action_shape, dtype=jnp.float32),
                 "rewards": jnp.zeros((1,), dtype=jnp.float32),
-                "nxtobses": {
-                    key: jnp.zeros(shape, dtype=jnp.uint8 if len(shape) >= 3 else jnp.float32)
-                    for key, shape in self.observation_space.items()
-                },
+                "nxtobses": {key: jnp.zeros_like(val) for key, val in stored_obses.items()},
                 "terminateds": jnp.zeros((1,), dtype=jnp.float32),
             }
             if self.prediction_depth is not None:
                 example["sequence_index"] = jnp.zeros((), dtype=jnp.int32)
                 example["episode_ends"] = jnp.zeros((), dtype=bool)
+                if self.compress_observations:
+                    example["stack_depth"] = jnp.zeros((), dtype=jnp.int32)
+                    example["pad_zero"] = jnp.zeros((), dtype=bool)
             # Flashbax starts some scalars weakly typed, but every compiled call returns strong
             # types: without the cast, the programs compiled for the first state compile again.
             self._state = jax.tree.map(
                 lambda value: value.astype(value.dtype), jax.jit(self.buffer.init)(example)
             )
-            self._pending = (
-                jax.tree.map(
-                    lambda value: jnp.zeros(
-                        (self.worker_size, self.n_step, *value.shape), dtype=value.dtype
+            if self.compress_observations:
+                self._pending = (
+                    {
+                        key: jnp.zeros(
+                            self.observation_space[key],
+                            dtype=(
+                                jnp.uint8
+                                if len(self.observation_space[key]) >= 3
+                                else jnp.float32
+                            ),
+                        )
+                        for key in self._compressed_keys
+                    },
+                    jnp.zeros((), dtype=jnp.int32),
+                    jnp.zeros((), dtype=bool),
+                    jnp.zeros((), dtype=bool),
+                )
+            else:
+                self._pending = (
+                    jax.tree.map(
+                        lambda value: jnp.zeros(
+                            (self.worker_size, self.n_step, *value.shape), dtype=value.dtype
+                        ),
+                        {key: example[key] for key in ("obses", "actions", "rewards")},
                     ),
-                    {key: example[key] for key in ("obses", "actions", "rewards")},
-                ),
-                jnp.zeros(self.worker_size, dtype=jnp.int32),
-            )
+                    jnp.zeros(self.worker_size, dtype=jnp.int32),
+                )
             self._key = jax.random.PRNGKey(self.seed)
         # Compiled calls return arrays committed to the device. Starting committed keeps the
         # first add and sample from changing the signature of every later call.
@@ -342,7 +401,12 @@ class FlashbaxReplayBuffer:
 
     def _insert(self, state, pending, batch, truncated, active):
         """Insert a block of vector steps (time first) as if they were added one by one."""
-        if self.n_step == 1:
+        if self.compress_observations:
+            pending, rows = jax.lax.scan(
+                self._compress_step, pending, (batch, truncated, active), unroll=8
+            )
+            valid = active
+        elif self.n_step == 1:
             rows, valid = batch, active
             if self.prediction_depth is not None:
                 rows = {
@@ -361,6 +425,53 @@ class FlashbaxReplayBuffer:
             ),
             pending,
         )
+
+    def _compress_step(self, pending, step):
+        """Extract single frames and track frame-stack continuity for one single-worker step."""
+        batch, truncated, active = step
+        prev_nxtobs, prev_depth, prev_pad_zero, has_prev = pending
+        live = active[0]
+        same_as_prev = jnp.asarray(True)
+        zero_prefix = jnp.asarray(True)
+        compressed_obses = {}
+        compressed_nxtobses = {}
+        next_prev_nxtobs = {}
+        for key, obs in batch["obses"].items():
+            nxtobs = batch["nxtobses"][key]
+            if key in self._compressed_keys:
+                frame_channels = self._compressed_keys[key]
+                obs_single = obs[0]
+                nxt_single = nxtobs[0]
+                same_as_prev = same_as_prev & jnp.all(obs_single == prev_nxtobs[key])
+                zero_prefix = zero_prefix & jnp.all(obs_single[..., :-frame_channels] == 0)
+                compressed_obses[key] = obs[..., -frame_channels:]
+                compressed_nxtobses[key] = nxtobs[..., -frame_channels:]
+                next_prev_nxtobs[key] = jnp.where(live, nxt_single, prev_nxtobs[key])
+            else:
+                compressed_obses[key] = obs
+                compressed_nxtobses[key] = nxtobs
+        continues = has_prev & same_as_prev
+        depth = jnp.where(
+            continues,
+            jnp.minimum(prev_depth + jnp.int32(1), jnp.int32(self.n_frames)),
+            jnp.int32(1),
+        )
+        pad_zero = jnp.where(continues, prev_pad_zero, zero_prefix)
+        next_pending = (
+            next_prev_nxtobs,
+            jnp.where(live, depth, prev_depth),
+            jnp.where(live, pad_zero, prev_pad_zero),
+            has_prev | live,
+        )
+        row = {
+            **batch,
+            "obses": compressed_obses,
+            "nxtobses": compressed_nxtobses,
+            "episode_ends": batch["terminateds"][..., 0].astype(bool) | truncated,
+            "stack_depth": jnp.broadcast_to(depth, (self.worker_size,)),
+            "pad_zero": jnp.broadcast_to(pad_zero, (self.worker_size,)),
+        }
+        return next_pending, row
 
     def _n_step_rows(self, pending, step):
         """Stage one vector step; return the n-step rows that it completes and their mask."""
@@ -433,8 +544,19 @@ class FlashbaxReplayBuffer:
         )
         if self.priority is not None:
             tree = state.sum_tree_state
+            tree = _set_priorities(tree, indexes, tree.max_recorded_priority, keep)
+            if self.compress_observations:
+                # Retire oldest slots whose frame stacks reach back into overwritten rows.
+                wrapped = state.is_full | (state.current_index + count > self.max_size)
+                new_index = (state.current_index + count) % self.max_size
+                distances = jnp.arange(1, self.n_frames, dtype=jnp.int32)
+                stale = (new_index + distances - 1) % self.max_size
+                retire = wrapped & (count > 0) & (experience["stack_depth"][0, stale] > distances)
+                tree = _set_priorities(
+                    tree, stale, jnp.zeros(stale.shape, dtype=tree.nodes.dtype), retire
+                )
             state = state.replace(
-                sum_tree_state=_set_priorities(tree, indexes, tree.max_recorded_priority, keep),
+                sum_tree_state=tree,
                 running_index=state.running_index + count,
             )
         return state.replace(
@@ -470,6 +592,22 @@ class FlashbaxReplayBuffer:
     def _sample(self, state, key, batch_size, beta):
         key, sample_key = jax.random.split(key)
         if self.priority is None:
+            if self.compress_observations:
+                valid_count = jnp.where(
+                    state.is_full,
+                    self.max_size - (self.n_frames - 1),
+                    state.current_index,
+                )
+                first_valid = jnp.where(
+                    state.is_full,
+                    (state.current_index + self.n_frames - 1) % self.max_size,
+                    jnp.int32(0),
+                )
+                indexes = (
+                    first_valid + jax.random.randint(sample_key, (batch_size,), 0, valid_count)
+                ) % self.max_size
+                starts = jax.tree.map(lambda value: value[0, indexes], state.experience)
+                return key, self._sample_sequence(state, starts)
             sample = trajectory_buffer.sample(state, sample_key, batch_size, 1, 1)
             batch = jax.tree.map(lambda value: value[:, 0], sample.experience)
             if self.prediction_depth is not None:
@@ -490,12 +628,13 @@ class FlashbaxReplayBuffer:
     def _sample_sequence(self, state, starts):
         assert self.prediction_depth is not None
         offsets = jnp.arange(self.prediction_depth)
-        indexes = (starts["sequence_index"][:, None] + offsets) % self.max_size
+        start = starts["sequence_index"]
+        indexes = (start[:, None] + offsets) % self.max_size
         episode_ends = state.experience["episode_ends"][0, indexes]
         available = jnp.where(
             state.is_full,
-            (state.current_index - starts["sequence_index"] - 1) % self.max_size + 1,
-            state.current_index - starts["sequence_index"],
+            (state.current_index - start - 1) % self.max_size + 1,
+            state.current_index - start,
         )
         filled = (offsets < available[:, None]) & (
             jnp.cumsum(episode_ends, axis=1) - episode_ends == 0
@@ -503,19 +642,46 @@ class FlashbaxReplayBuffer:
         # Repeat the final valid transition for padding; never expose a reset or
         # overwritten row as a future observation, including truncation bootstrap.
         indexes = (
-            starts["sequence_index"][:, None]
-            + jnp.minimum(offsets, jnp.sum(filled, axis=1)[:, None] - 1)
+            start[:, None] + jnp.minimum(offsets, jnp.sum(filled, axis=1)[:, None] - 1)
         ) % self.max_size
-        batch = jax.tree.map(lambda value: value[0, indexes], state.experience)
+        if not self.compress_observations:
+            batch = jax.tree.map(lambda value: value[0, indexes], state.experience)
+            return {
+                "obses": jax.tree.map(
+                    lambda obs, next_obs: jnp.concatenate((obs[:, :1], next_obs), axis=1),
+                    batch["obses"],
+                    batch["nxtobses"],
+                ),
+                "actions": batch["actions"],
+                "rewards": batch["rewards"][..., 0],
+                "terminateds": batch["terminateds"][..., 0].astype(bool),
+                "filled": filled,
+            }
+
+        ages = jnp.arange(self.n_frames - 1, -1, -1, dtype=jnp.int32)
+        depth = starts["stack_depth"]
+        pad_zero = starts["pad_zero"]
+        back_offsets = jnp.minimum(ages[None, :], depth[:, None] - 1)
+        past_indexes = (start[:, None] - back_offsets) % self.max_size
+        zero_mask = pad_zero[:, None] & (ages[None, :] >= depth[:, None])
+        obses = {}
+        for key, storage_obs in state.experience["obses"].items():
+            storage_nxt = state.experience["nxtobses"][key]
+            if key in self._compressed_keys:
+                initial = storage_obs[0, past_indexes]
+                zero_broadcast = zero_mask.reshape((*zero_mask.shape, *((1,) * (initial.ndim - 2))))
+                initial = jnp.where(zero_broadcast, jnp.zeros((), initial.dtype), initial)
+                future = storage_nxt[0, indexes]
+                obses[key] = jnp.concatenate((initial, future), axis=1)
+            else:
+                obses[key] = jnp.concatenate(
+                    (storage_obs[0, start][:, None], storage_nxt[0, indexes]), axis=1
+                )
         return {
-            "obses": jax.tree.map(
-                lambda obs, next_obs: jnp.concatenate((obs[:, :1], next_obs), axis=1),
-                batch["obses"],
-                batch["nxtobses"],
-            ),
-            "actions": batch["actions"],
-            "rewards": batch["rewards"][..., 0],
-            "terminateds": batch["terminateds"][..., 0].astype(bool),
+            "obses": obses,
+            "actions": state.experience["actions"][0, indexes],
+            "rewards": state.experience["rewards"][0, indexes, 0],
+            "terminateds": state.experience["terminateds"][0, indexes, 0].astype(bool),
             "filled": filled,
         }
 

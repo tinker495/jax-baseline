@@ -1,4 +1,4 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from copy import deepcopy
 from functools import partial
 from itertools import groupby
@@ -35,23 +35,6 @@ from jaxbl.math.param_updates import (
     tree_random_normal_like,
 )
 from jaxbl.optim import optimizer_metrics
-
-
-def _random_crop(key: jax.Array, image: jax.Array, crop_sizes: Sequence[int]) -> jax.Array:
-    """Pure-JAX random crop matching ``dm_pix.random_crop``."""
-    image_shape = image.shape
-    if len(image_shape) != len(crop_sizes):
-        raise ValueError(
-            f"Number of image dims {len(image_shape)} and crop_sizes {len(crop_sizes)} must match"
-        )
-    if any(img_size < crop_size for img_size, crop_size in zip(image_shape, crop_sizes)):
-        raise ValueError(f"Crop sizes {crop_sizes} exceed image shape {image_shape}")
-    random_keys = jax.random.split(key, len(crop_sizes))
-    slice_starts = [
-        jax.random.randint(k, (), 0, img_size - crop_size + 1)
-        for k, img_size, crop_size in zip(random_keys, image_shape, crop_sizes)
-    ]
-    return jax.lax.dynamic_slice(image, slice_starts, crop_sizes)
 
 
 def _take_step(sequence, index):
@@ -306,9 +289,33 @@ class SPR(Q_Network_Family):
             "loss/action_churn_updates_spanned": device_update_count(updates),
         }
 
+    def _stack_depth(self, name: str, value: jax.Array) -> int:
+        """Number of rolling frames to stack from ``value`` along its time axis."""
+        channels = self.observation_space[name][-1]
+        frame_channels = value.shape[-1]
+        if channels % frame_channels != 0:
+            raise ValueError(
+                f"Observation {name!r} has {frame_channels} channels, "
+                f"which does not divide observation_space channels {channels}"
+            )
+        return channels // frame_channels
+
+    def _first_stacked_obs(self, name: str, value: jax.Array) -> jax.Array:
+        """Step-0 stacked observation ``(B, H, W, C)`` from stacked or rolling-frame sequences."""
+        stack_frames = self._stack_depth(name, value)
+        if stack_frames == 1:
+            return value[:, 0]
+        frames = value[:, :stack_frames]  # B x F x H x W x C_frame
+        batch_size, _, height, width, _ = frames.shape
+        return jnp.transpose(frames, (0, 2, 3, 1, 4)).reshape(
+            (batch_size, height, width, self.observation_space[name][-1])
+        )
+
     def _action_churn(self, online_before, target_before, online_after, target_after, obses):
         """Greedy-action drift across one train call, on the first 32 sampled observations."""
-        first_obses = jax.tree.map(lambda value: value[:32, 0], obses)
+        first_obses = {
+            name: self._first_stacked_obs(name, value[:32]) for name, value in obses.items()
+        }
         key = jax.random.PRNGKey(0)
         online_before, target_before, online_after, target_after = (
             self._get_actions(params, first_obses, key)
@@ -320,44 +327,56 @@ class SPR(Q_Network_Family):
             "loss/online_target_action_agreement": jnp.mean(online_after == target_after),
         }
 
-    def _image_augmentation(self, obs, key):
-        """Random shift + intensity augmentation for B x K x H x W x C images."""
+    def _image_augmentation(self, obs, key, *, stack_frames: int = 1):
+        """Random shift + intensity augmentation for stacked or rolling-frame sequences.
 
-        def random_shift(obs, key):  # K x H x W x C
-            obs = jnp.pad(
-                obs,
-                (
-                    (self.shift_size, self.shift_size),
-                    (self.shift_size, self.shift_size),
-                    (0, 0),
-                ),
+        Accepts either stacked sequences ``(B, K + 1, H, W, C)`` (``stack_frames == 1``) or
+        compact rolling frames ``(B, K + F, H, W, C // F)`` (``stack_frames == F``). Unique
+        frames are padded once per sequence, and each of the ``K + 1`` timesteps receives an
+        independent random shift and intensity scale shared across its ``F`` stacked frames.
+        """
+        batch_size, num_frames, height, width, frame_channels = obs.shape
+        num_steps = num_frames - stack_frames + 1
+        if num_steps < 1:
+            raise ValueError(
+                f"Observation sequence has {num_frames} frames, "
+                f"fewer than stack_frames={stack_frames}"
+            )
+        out_channels = stack_frames * frame_channels
+        shift = self.shift_size
+        step_indexes = jnp.arange(num_steps, dtype=jnp.int32)
+
+        def augment_window(padded, step_idx, win_key):
+            h_key, w_key, intensity_key = jax.random.split(win_key, 3)
+            top = jax.random.randint(h_key, (), 0, 2 * shift + 1)
+            left = jax.random.randint(w_key, (), 0, 2 * shift + 1)
+            window = jax.lax.dynamic_slice(
+                padded,
+                (step_idx, top, left, 0),
+                (stack_frames, height, width, frame_channels),
+            )
+            if stack_frames == 1:
+                stacked = window[0]
+            else:
+                stacked = jnp.transpose(window, (1, 2, 0, 3)).reshape(
+                    (height, width, out_channels)
+                )
+            noise = (
+                1.0
+                + jnp.clip(jax.random.normal(intensity_key, (1, 1, 1)), -2.0, 2.0)
+                * self.intensity_scale
+            )
+            return stacked * noise
+
+        def augment(sample_frames, sample_key):
+            padded = jnp.pad(
+                sample_frames,
+                ((0, 0), (shift, shift), (shift, shift), (0, 0)),
                 mode="constant",
             )
-            obs = _random_crop(
-                key,
-                obs,
-                (
-                    obs.shape[0] - self.shift_size * 2,
-                    obs.shape[1] - self.shift_size * 2,
-                    obs.shape[2],
-                ),
-            )
-            return obs
+            step_keys = jax.random.split(sample_key, num_steps)
+            return jax.vmap(augment_window, in_axes=(None, 0, 0))(padded, step_indexes, step_keys)
 
-        def Intensity(obs, key):
-            noise = (
-                1.0 + jnp.clip(jax.random.normal(key, (1, 1, 1)), -2.0, 2.0) * self.intensity_scale
-            )
-            return obs * noise
-
-        def augment(obs, key):
-            subkey1, subkey2 = jax.random.split(key)
-            obs_len = obs.shape[0]
-            obs = jax.vmap(random_shift)(obs, jax.random.split(subkey1, obs_len))
-            obs = jax.vmap(Intensity)(obs, jax.random.split(subkey2, obs_len))
-            return obs
-
-        batch_size = obs.shape[0]
         return jax.vmap(augment)(obs, jax.random.split(key, batch_size))
 
     def get_last_idx(self, filled, n_step):
@@ -389,7 +408,12 @@ class SPR(Q_Network_Family):
         obses = convert_normalized_obs(obses)
         actions = actions.astype(jnp.int32)
         not_terminateds = 1.0 - terminateds
-        obses = jax.tree.map(lambda value: self._image_augmentation(value, key), obses)
+        obses = {
+            name: self._image_augmentation(
+                value, key, stack_frames=self._stack_depth(name, value)
+            )
+            for name, value in obses.items()
+        }
 
         batch_idxes = jnp.arange(next(iter(obses.values())).shape[0]).reshape(
             -1, self.batch_size
