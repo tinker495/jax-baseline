@@ -13,7 +13,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from audit_diagnostics import learner_function
 from jax.profiler import ProfileData
@@ -29,7 +29,7 @@ _HOST_READ = "np.asarray(jax.Array)"
 _JIT_CALL = "PjitFunction("
 # The plane whose event metadata holds the HLO of every compiled program.
 _PROGRAMS = "/host:metadata"
-_TOP = 8
+TOP = 8
 
 Span = tuple[float, float]
 
@@ -87,8 +87,8 @@ class TraceSummary:
     # Other events of the threads that call JAX. They nest, so their times overlap.
     host_operations: dict[str, Spans]
 
-    def report(self) -> dict[str, Any]:
-        """The totals under the keys of the JSON report."""
+    def report(self, update_steps: int) -> dict[str, Any]:
+        """The totals under the keys of the JSON report, for a window with this many updates."""
         has_gpu = self.kernels.count or any(copy.count for copy in self.copies.values())
         functions = []
         for name in self.modules.keys() | self.jit_calls.keys():
@@ -105,6 +105,7 @@ class TraceSummary:
                     "d2d_bytes": d2d.bytes if has_gpu else None,
                 }
             )
+        functions.sort(key=lambda item: (-item["device_seconds"], item["function"]))
         gpu = None
         if has_gpu:
             gpu = {
@@ -114,7 +115,7 @@ class TraceSummary:
                 },
                 "active_fraction": self.kernels.covered_seconds / self.seconds,
                 "kernels": self.kernels.count,
-                "timeline": self._timeline(functions),
+                "timeline": self._timeline(learner_function(functions, update_steps)),
             }
         operations = [
             {"operation": name, "count": spans.count, "seconds": spans.covered_seconds}
@@ -128,15 +129,16 @@ class TraceSummary:
                 "count": self.host_reads.count,
                 "blocked_seconds": self.host_reads.seconds,
             },
-            "top_functions": _top_functions(functions),
+            # The diagnostics need all of them; the printed table shows the first few.
+            "functions": functions,
+            "top_functions": functions[:TOP],
             "top_host_operations": sorted(
                 operations, key=lambda item: (-item["seconds"], item["operation"])
-            )[:_TOP],
+            )[:TOP],
         }
 
-    def _timeline(self, functions: list[dict[str, Any]]) -> dict[str, Any]:
+    def _timeline(self, learner: str | None) -> dict[str, Any]:
         """Who keeps the GPU busy. Kernels that overlap within a row count once."""
-        learner = learner_function(functions)
         update = Spans() if learner is None else self.module_kernels[learner]
         compiled = Spans(
             clipped=[
@@ -159,16 +161,6 @@ class TraceSummary:
             "gemm_ms": gemms * 1e3,
             "gemm_share_of_learner": gemms / total if total else None,
         }
-
-
-def _top_functions(functions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The functions with the most device time and those with the most time on the host."""
-    by_device, by_host = (
-        sorted(functions, key=lambda item: (-item[key], item["function"]))
-        for key in ("device_seconds", "host_seconds")
-    )
-    chosen = {item["function"] for item in by_device[:_TOP] + by_host[:_TOP]}
-    return [item for item in by_device if item["function"] in chosen]
 
 
 def summarize(data: ProfileData) -> TraceSummary:
@@ -286,31 +278,98 @@ def _function(module: str) -> str:
 def _is_gemm(kernel: str) -> bool:
     """A matrix product of XLA or cuBLAS. cuDNN names its convolutions after GEMMs as well."""
     kernel = kernel.lower()
-    return "gemm" in kernel and "implicit" not in kernel and "cudnn" not in kernel
+    # cuBLASLt runs a product with a vector as gemvx.
+    return (
+        ("gemm" in kernel or "gemvx" in kernel)
+        and "implicit" not in kernel
+        and "cudnn" not in kernel
+    )
 
 
 # --- Precision of compiled matrix products ------------------------------------------------------
 
-# With the shapes of the operands, as in "dot(f32[8,4]{1,0} %a, f32[4,2]{1,0} %b), ...". XLA turns
-# some products into calls of cuBLAS.
-_PRODUCT = re.compile(r"\s(?:dot|custom-call)\((?P<type>b?f\d+\w*)\[")
-_CUBLAS_GEMM = re.compile(r'custom_call_target="__cublas\$[^"]*gemm', re.IGNORECASE)
-# An attribute of a dot, a field of the backend configuration of a call.
-_PRECISION = re.compile(r'operand_precision"?[=:][{\[]"?(\w+)"?,"?(\w+)')
+_FLOAT = re.compile(r"b?f\d\w*")
+_LEVELS = ("default", "high", "highest")
+UNKNOWN = "unknown"
+
+# HLO text with the shapes of the operands: "dot(f32[8,4]{1,0} %a, f32[4,2]{1,0} %b), ...". XLA:GPU
+# turns some products into calls of cuBLAS or cuBLASLt with the same operands.
+_HLO_DOT = re.compile(r"\sdot\(")
+_CUBLAS = re.compile(r'custom_call_target="__cublas\$(?:gemm|lt\$matmul)')
+_HLO_OPERANDS = re.compile(r"\s(?:dot|custom-call)\((\w+)\[[^\]]*\](?:\{[^}]*\})? [^\s,]+, (\w+)\[")
+# StableHLO: "stablehlo.dot_general %a, %b, ... : (tensor<8x4xf32>, tensor<4x2xf32>) -> ...".
+_STABLEHLO_DOT = re.compile(r'\bstablehlo\.dot(?:_general)?["\s]')
+_STABLEHLO_OPERANDS = re.compile(r": \(tensor<([^>]*)>+, tensor<([^>]*)>")
+
+# {high,high} of an HLO dot, ["HIGH","HIGH"] of a cuBLAS configuration, and [HIGH, HIGH] or
+# [#stablehlo<precision HIGH>, ...] of StableHLO.
+_PRECISION = re.compile(
+    r'(?:operand_precision"?|\bprecision(?:_config)?) ?[=:] ?[\[{]([^\]}]*)[\]}]'
+)
+_HAS_PRECISION = re.compile(r"operand_precision|\bprecision(?:_config)? ?=")
+_LEVEL = re.compile(r'"?(?:#stablehlo<precision )?(\w+)>?"?')
+# dot_bf16_bf16_f32, "ALG_DOT_BF16_BF16_F32", and the three types of StableHLO.
+_ALGORITHM = re.compile(r'\balgorithm"? ?[=:] ?(?:"?(\w+)|[^<,]*<([^>]*)>)')
+_HAS_ALGORITHM = re.compile(r'\balgorithm"? ?[=:]')
+_ALGORITHM_TYPE = re.compile(r"(?:lhs_precision|rhs_precision|accumulation)_type = (\w+)")
 
 
-def matmul_operands(hlo: str) -> Counter[tuple[str, str]]:
-    """Count the floating-point matrix products of an HLO text by operand type and precision."""
-    found: Counter[tuple[str, str]] = Counter()
-    for line in hlo.splitlines():
-        product = _PRODUCT.search(line)
-        if product is None or (" custom-call(" in line and not _CUBLAS_GEMM.search(line)):
+class Matmul(NamedTuple):
+    """What decides the precision of a matrix product. ``unknown`` is what the parser cannot read."""
+
+    lhs_dtype: str
+    rhs_dtype: str
+    # One level for both operands, or "lhs/rhs".
+    operand_precision: str
+    # An explicit algorithm overrides the types of the operands; None is the usual case.
+    algorithm: str | None
+
+
+def matmul_operands(text: str) -> Counter[Matmul]:
+    """Count the floating-point matrix products in the text of an HLO or a StableHLO module."""
+    found: Counter[Matmul] = Counter()
+    for line in text.splitlines():
+        cublas = _CUBLAS.search(line) is not None
+        if cublas or _HLO_DOT.search(line):
+            operands = _HLO_OPERANDS.search(line)
+            dtypes = operands.groups() if operands else (UNKNOWN, UNKNOWN)
+        elif _STABLEHLO_DOT.search(line):
+            operands = _STABLEHLO_OPERANDS.search(line)
+            # The type comes after the sizes and before an encoding, as in "8x?x4xf32, #layout".
+            dtypes = (
+                tuple(item.split(",")[0].split("x")[-1] for item in operands.groups())
+                if operands
+                else (UNKNOWN, UNKNOWN)
+            )
+        else:
             continue
-        # XLA does not print the default.
-        precision = _PRECISION.search(line)
-        levels = {level.lower() for level in precision.groups()} if precision else {"default"}
-        found[product["type"], "/".join(sorted(levels))] += 1
+        if UNKNOWN in dtypes or any(_FLOAT.fullmatch(dtype) for dtype in dtypes):
+            found[Matmul(*dtypes, _operand_precision(line, cublas), _algorithm(line))] += 1
     return found
+
+
+def _operand_precision(line: str, cublas: bool) -> str:
+    attribute = _PRECISION.search(line)
+    if attribute is None:
+        # HLO omits the default and StableHLO may; a configuration of cuBLAS always has it.
+        return UNKNOWN if cublas or _HAS_PRECISION.search(line) else "default"
+    levels = [_LEVEL.fullmatch(item.strip()) for item in attribute[1].split(",")]
+    names = [UNKNOWN if level is None else level[1].lower() for level in levels]
+    if len(names) != 2 or any(name not in _LEVELS for name in names):
+        return UNKNOWN
+    return names[0] if names[0] == names[1] else "/".join(names)
+
+
+def _algorithm(line: str) -> str | None:
+    attribute = _ALGORITHM.search(line)
+    if attribute is None:
+        return UNKNOWN if _HAS_ALGORITHM.search(line) else None
+    name, types = attribute.groups()
+    if name is not None:
+        name = name.lower().removeprefix("alg_")
+        return None if name == "unset" else name
+    names = _ALGORITHM_TYPE.findall(types)
+    return "_".join(("dot", *names)) if len(names) == 3 else UNKNOWN
 
 
 def compiled_matmuls(modules: Iterable[HloModule]) -> list[dict[str, Any]]:
@@ -318,18 +377,13 @@ def compiled_matmuls(modules: Iterable[HloModule]) -> list[dict[str, Any]]:
     options = HloPrintOptions()
     options.print_operand_shape = True
     options.print_metadata = False
-    found: Counter[tuple[str, str, str]] = Counter()
+    found: dict[str, Counter[Matmul]] = defaultdict(Counter)
     for module in modules:
-        for operands, count in matmul_operands(module.to_string(options)).items():
-            found[_function(module.name), *operands] += count
+        found[_function(module.name)] += matmul_operands(module.to_string(options))
     return [
-        {
-            "function": function,
-            "operand_type": operand_type,
-            "operand_precision": precision,
-            "count": count,
-        }
-        for (function, operand_type, precision), count in sorted(found.items())
+        {"function": function, **product._asdict(), "count": count}
+        for function, products in sorted(found.items())
+        for product, count in products.most_common()
     ]
 
 

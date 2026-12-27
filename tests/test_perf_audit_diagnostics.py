@@ -16,6 +16,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import jax
+import jax.numpy as jnp
 import pytest
 from jax.profiler import ProfileData
 from jaxlib import _hlo
@@ -26,7 +28,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import audit_trace  # noqa: E402
 import compare_audits  # noqa: E402
-from audit_diagnostics import annotate, diagnose, observation_bytes  # noqa: E402
+from audit_diagnostics import CODES, annotate, diagnose, observation_bytes  # noqa: E402
 
 MIB = 2**20
 UPDATE = "_planned_updates"
@@ -87,9 +89,11 @@ def trace_proto(device: list[tuple], host: list[tuple] = (), window: float = 100
     return ProfileData.text_proto_to_serialized_xspace(text)
 
 
-def summary(device: list[tuple], host: list[tuple] = (), window: float = 100) -> dict:
+def summary(
+    device: list[tuple], host: list[tuple] = (), window: float = 100, updates: int = 1
+) -> dict:
     data = ProfileData.from_serialized_xspace(trace_proto(device, host, window))
-    return audit_trace.summarize(data).report()
+    return audit_trace.summarize(data).report(updates)
 
 
 # --- GPU timeline (#170) ------------------------------------------------------------------------
@@ -151,6 +155,7 @@ def test_timeline_without_a_learner():
         ("gemm_fusion_dot_general_12", 10),
         ("ampere_sgemm_128x64_tn", 10),
         ("sm80_xmma_fprop_implicit_gemm_indexed_f32", 0),
+        ("internal::gemvx::kernel<int, int, float>", 10),
         ("void implicit_convolve_sgemm<float>", 0),
         ("loop_multiply_fusion", 0),
     ],
@@ -175,18 +180,39 @@ def test_d2d_copies_belong_to_the_function_that_made_them():
     )
 
     assert report["gpu"]["copies"]["D2D"]["count"] == 3
-    [function] = report["top_functions"]
+    [function] = report["functions"]
     assert (function["kernels"], function["d2d_copies"], function["d2d_bytes"]) == (1, 2, 300)
 
 
-def test_functions_with_much_host_time_are_reported_beside_those_with_device_time():
-    """#168 is about functions that cost the host much and the device almost nothing."""
+def test_no_function_is_left_out_of_the_report():
+    """#168: ``_prepare_batch`` costs the device almost nothing, so eight others can hide it."""
     device = [kernel("k", 10 * i, 10 * i + 5, f"_busy_{i}") for i in range(9)]
-    functions = summary(device, [call("_prepare_batch", 10, 60)])["top_functions"]
+    report = summary(device, [call("_prepare_batch", 10, 60)])
 
-    [slow] = [item for item in functions if item["function"] == "_prepare_batch"]
+    [slow] = [item for item in report["functions"] if item["function"] == "_prepare_batch"]
     assert slow["host_seconds"] == pytest.approx(0.05)
     assert slow["calls"] == 1
+    assert len(report["functions"]) == 10
+    # What is printed keeps its meaning: the eight with the most device time.
+    assert report["top_functions"] == report["functions"][:8]
+
+
+@pytest.mark.parametrize(
+    ("updates", "function"),
+    [
+        # Whatever runs before the first update does not update.
+        (0, "_record_device_step"),
+        # A warmup acts at random, and an evaluation without exploration.
+        (1, "_uniform_actions"),
+        (1, "_eval_actions"),
+    ],
+)
+def test_work_that_is_not_an_update_is_not_the_learner(updates, function):
+    timeline = summary([kernel("fusion", 10, 30, function)], updates=updates)["gpu"]["timeline"]
+
+    assert timeline["learner_function"] is None
+    assert timeline["learner_hlo_ms"] == 0
+    assert timeline["other_hlo_ms"] == pytest.approx(20)
 
 
 # --- Precision of compiled matrix products (#170) -----------------------------------------------
@@ -213,7 +239,9 @@ ENTRY main {
 
 def _products(modules) -> dict:
     return {
-        (item["function"], item["operand_type"], item["operand_precision"]): item["count"]
+        tuple(item[key] for key in ("function", "lhs_dtype", "rhs_dtype", "operand_precision")): (
+            item["count"]
+        )
         for item in audit_trace.compiled_matmuls(modules)
     }
 
@@ -221,28 +249,163 @@ def _products(modules) -> dict:
 def test_precision_of_compiled_products():
     """Operand types and precision decide what runs; integer products have neither."""
     assert _products([_hlo.hlo_module_from_text(HLO)] * 2) == {
-        (UPDATE, "f32", "default"): 2,
-        (UPDATE, "f32", "high"): 2,
-        (UPDATE, "bf16", "default"): 2,
+        (UPDATE, "f32", "f32", "default"): 2,
+        (UPDATE, "f32", "f32", "high"): 2,
+        (UPDATE, "bf16", "bf16", "default"): 2,
     }
 
 
-def test_precision_of_cublas_calls():
-    """XLA:GPU can turn a dot into a call, which keeps the precision in its configuration."""
-    gemm = (
-        "  product = (f32[2,4]{1,0}, s8[0]{0}) custom-call(f32[2,3]{1,0} a, f32[3,4]{1,0} b), "
-        'custom_call_target="__cublas$gemm", backend_config={"gemm_backend_config":'
-        '{"precision_config":{"operand_precision":["%s","%s"],"algorithm":"ALG_UNSET"}}}'
-    )
-    other = (
-        '  factor = f32[2]{0} custom-call(f32[2]{0} a), custom_call_target="__cusolver$cholesky"'
+def hlo_dot(lhs: str, rhs: str, attributes: str = "") -> str:
+    return (
+        f"  ROOT %dot.1 = f32[2,4]{{1,0}} dot({lhs}[2,3]{{1,0}} %a, {rhs}[3,4]{{1,0}} %b), "
+        f"lhs_contracting_dims={{1}}, rhs_contracting_dims={{0}}{attributes}"
     )
 
-    found = audit_trace.matmul_operands(
-        "\n".join((gemm % ("DEFAULT", "DEFAULT"), gemm % ("HIGHEST", "HIGHEST"), other))
+
+def cublas(target: str, configuration: str, lhs: str = "f32", rhs: str = "f32") -> str:
+    """The form of XLA:GPU, with the other "algorithm" keys of a real configuration."""
+    return (
+        f"  %custom-call.1 = (f32[2,4]{{1,0}}, s8[64]{{0}}) custom-call({lhs}[2,3]{{1,0}} %a, "
+        f'{rhs}[3,4]{{1,0}} %b), custom_call_target="{target}", backend_config='
+        '{"gemm_backend_config":{"algorithm_proto":{"cublaslt":{"algo_id":21}},'
+        f'{configuration}"selected_algorithm":"0"}}}}'
     )
 
-    assert found == {("f32", "default"): 1, ("f32", "highest"): 1}
+
+def configuration(lhs: str, rhs: str, algorithm: str = "ALG_UNSET") -> str:
+    return (
+        f'"precision_config":{{"algorithm":"{algorithm}",'
+        f'"operand_precision":["{lhs}","{rhs}"]}},'
+    )
+
+
+def stablehlo_dot(lhs: str, rhs: str, attributes: str) -> str:
+    return (
+        f"    %2 = stablehlo.dot_general %0, %1, contracting_dims = [1] x [0]{attributes} : "
+        f"(tensor<2x3x{lhs}>, tensor<3x4x{rhs}>) -> tensor<2x4xf32>"
+    )
+
+
+ALGORITHM = (
+    ", precision = [DEFAULT, DEFAULT], algorithm = <lhs_precision_type = bf16, "
+    "rhs_precision_type = bf16, accumulation_type = f32, lhs_component_count = 1, "
+    "rhs_component_count = 1, num_primitive_operations = 1, "
+    "allow_imprecise_accumulation = false>"
+)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        # HLO, which omits the default.
+        (hlo_dot("f32", "f32"), ("f32", "f32", "default", None)),
+        (hlo_dot("f32", "bf16"), ("f32", "bf16", "default", None)),
+        (
+            hlo_dot("f32", "f32", ", operand_precision={high,default}"),
+            ("f32", "f32", "high/default", None),
+        ),
+        (
+            hlo_dot("f32", "f32", ", algorithm=dot_bf16_bf16_f32"),
+            ("f32", "f32", "default", "dot_bf16_bf16_f32"),
+        ),
+        # cuBLAS and cuBLASLt.
+        (
+            cublas("__cublas$gemm", configuration("DEFAULT", "DEFAULT")),
+            ("f32", "f32", "default", None),
+        ),
+        (
+            cublas("__cublas$lt$matmul", configuration("DEFAULT", "DEFAULT")),
+            ("f32", "f32", "default", None),
+        ),
+        (
+            cublas("__cublas$lt$matmul", configuration("HIGHEST", "HIGHEST"), "f32", "bf16"),
+            ("f32", "bf16", "highest", None),
+        ),
+        (
+            cublas(
+                "__cublas$lt$matmul", configuration("DEFAULT", "DEFAULT", "ALG_DOT_TF32_TF32_F32")
+            ),
+            ("f32", "f32", "default", "dot_tf32_tf32_f32"),
+        ),
+        # StableHLO, in the short and in the generic form.
+        (
+            stablehlo_dot("f32", "f32", ", precision = [DEFAULT, DEFAULT]"),
+            ("f32", "f32", "default", None),
+        ),
+        (
+            stablehlo_dot("f32", "bf16", ", precision = [HIGH, HIGH]"),
+            ("f32", "bf16", "high", None),
+        ),
+        (stablehlo_dot("f32", "f32", ALGORITHM), ("f32", "f32", "default", "dot_bf16_bf16_f32")),
+        (
+            "%2 = stablehlo.dot %0, %1 : (tensor<2x3xf32>, tensor<3xbf16>) -> tensor<2xf32>",
+            ("f32", "bf16", "default", None),
+        ),
+        (
+            '%2 = "stablehlo.dot_general"(%0, %1) <{precision_config = [#stablehlo<precision '
+            "HIGHEST>, #stablehlo<precision HIGHEST>]}> : (tensor<?x3xf32>, tensor<3x4xf32>) -> "
+            "tensor<?x4xf32>",
+            ("f32", "f32", "highest", None),
+        ),
+        # What the parser does not know must not pass for the default.
+        (
+            hlo_dot("f32", "f32", ", operand_precision={packed_nibble,default}"),
+            ("f32", "f32", "unknown", None),
+        ),
+        (cublas("__cublas$lt$matmul", ""), ("f32", "f32", "unknown", None)),
+        (
+            stablehlo_dot("f32", "f32", ", precision = LOWEST"),
+            ("f32", "f32", "unknown", None),
+        ),
+        (
+            stablehlo_dot("f32", "f32", ", algorithm = <storage = f32>"),
+            ("f32", "f32", "default", "unknown"),
+        ),
+        ("  %dot.1 = f32[2,4]{1,0} dot(%a, %b)", ("unknown", "unknown", "default", None)),
+    ],
+)
+def test_forms_of_a_matrix_product(line, expected):
+    """#170 depends on both operands and on an explicit precision or algorithm.
+
+    The forms follow the documentation of HLO and StableHLO and the traces of the saved runs.
+    """
+    assert audit_trace.matmul_operands(line) == {expected: 1}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        hlo_dot("s32", "s32"),
+        stablehlo_dot("i32", "i32", ""),
+        '  %x = f32[2]{0} custom-call(f32[2]{0} %a), custom_call_target="cusolver_geqrf_ffi"',
+        "  %dot.7 = f32[2]{0} fusion(f32[2]{0} %a), kind=kLoop, calls=%fused",
+        "    %3 = stablehlo.add %1, %2 : tensor<2x4xf32>",
+    ],
+)
+def test_other_operations_are_not_matrix_products_in_floating_point(line):
+    assert not audit_trace.matmul_operands(line)
+
+
+def test_stablehlo_that_jax_writes():
+    """The precision of a real program, as its author wrote it."""
+
+    def products(x):
+        reduced = x.astype(jnp.bfloat16)
+        return (
+            jax.lax.dot(x, x),
+            jax.lax.dot(x, x, precision="tensorfloat32"),
+            jax.lax.dot(reduced, reduced),
+            jax.lax.dot(x, x, precision=jax.lax.DotAlgorithmPreset.BF16_BF16_F32),
+        )
+
+    text = jax.jit(products).lower(jnp.ones((3, 3), jnp.float32)).as_text()
+
+    assert audit_trace.matmul_operands(text) == {
+        ("f32", "f32", "default", None): 1,
+        ("f32", "f32", "high", None): 1,
+        ("bf16", "bf16", "default", None): 1,
+        ("f32", "f32", "default", "dot_bf16_bf16_f32"): 1,
+    }
 
 
 def _field(number: int, payload: bytes) -> bytes:
@@ -269,7 +432,7 @@ def test_programs_are_read_from_a_trace_file(tmp_path):
     [module] = audit_trace.traced_modules(path)
 
     assert module.name == "jit__planned_updates"
-    assert _products([module])[UPDATE, "bf16", "default"] == 1
+    assert _products([module])[UPDATE, "bf16", "bf16", "default"] == 1
 
 
 # --- Reports ------------------------------------------------------------------------------------
@@ -357,6 +520,7 @@ def make_report(
             },
             "dispatches": dispatches,
             "host_reads": {"count": 500, "blocked_seconds": blocked},
+            "functions": list(functions),
             "top_functions": list(functions),
             "trace": "gone.xplane.pb",
         },
@@ -368,6 +532,17 @@ def make_report(
         },
         "matmul_precision": None,
     }
+
+
+def as_older(report: dict) -> dict:
+    """What the audit wrote before the diagnostics: no table of all functions, no attribution."""
+    profile = report["profile"]
+    del profile["functions"]
+    # It kept the eight functions with the most device time.
+    kept = sorted(profile["top_functions"], key=lambda item: -item["device_seconds"])[:8]
+    known = ("function", "calls", "device_seconds", "host_seconds")
+    profile["top_functions"] = [{key: item[key] for key in known} for item in kept]
+    return report
 
 
 def codes(report: dict) -> set[str]:
@@ -474,8 +649,7 @@ def test_high_d2d_per_update(learner_copies, other_copies, found):
 
 def test_high_d2d_is_not_judged_by_copies_of_unknown_origin():
     """A report from before the attribution holds only the total, simulator included."""
-    report = make_report(d2d=100_000)
-    del report["profile"]["top_functions"][0]["d2d_copies"]
+    report = as_older(make_report(d2d=100_000))
 
     findings, not_checked = diagnose(report)
 
@@ -534,6 +708,88 @@ def test_auxiliary_host_heavy_fn(name, calls, host_ms, kernels_per_call, found):
     assert ("auxiliary_host_heavy_fn" in codes(report)) == found
 
 
+def test_kernels_that_were_not_counted_do_not_make_a_function_light():
+    """#168's padded scan shows in its kernels alone, which older reports lack."""
+    scan = function("_scan_record_rows", 1000, 100, 10, 518_000)
+    report = make_report(function(UPDATE, 1000, 800, 100, 256_000), scan)
+    assert subjects(report, "auxiliary_host_heavy_fn") == ["_scan_record_rows"]
+
+    findings, not_checked = diagnose(as_older(report))
+
+    assert "auxiliary_host_heavy_fn" not in {item["code"] for item in findings}
+    assert "auxiliary_host_heavy_fn" in not_checked
+
+
+def test_host_time_alone_can_make_a_function_heavy():
+    """A quarter of the window on the host is enough evidence without the kernels."""
+    slow = function("_prepare_batch", 1000, 1, 250, 0)
+    report = as_older(make_report(function(UPDATE, 1000, 800, 100, 1000), slow))
+
+    assert subjects(report, "auxiliary_host_heavy_fn") == ["_prepare_batch"]
+
+
+def many_functions() -> list[dict]:
+    """#168's ``_prepare_batch`` behind the update and eight others with more device time."""
+    others = [function(f"_other_{i}", 1, 10 + i, 1, 1) for i in range(8)]
+    slow = function("_prepare_batch", 1000, 0.1, 250, 0)
+    return [function(UPDATE, 1000, 800, 100, 1000), *others, slow]
+
+
+def test_many_functions_do_not_hide_a_small_one():
+    report = make_report(*many_functions())
+
+    assert subjects(report, "multi_dispatch_per_update") == ["_prepare_batch"]
+    assert subjects(report, "auxiliary_host_heavy_fn") == ["_prepare_batch"]
+
+
+def test_a_truncated_table_does_not_prove_that_nothing_was_there():
+    findings, not_checked = diagnose(as_older(make_report(*many_functions())))
+
+    assert findings == []
+    assert {"multi_dispatch_per_update", "auxiliary_host_heavy_fn"} <= not_checked.keys()
+
+
+def test_a_truncated_table_with_kernels_proves_as_little():
+    """The first reports with diagnostics counted kernels, but still kept only the top functions."""
+    report = make_report(*many_functions())
+    del report["profile"]["functions"]
+    del report["profile"]["top_functions"][8:]
+
+    findings, not_checked = diagnose(report)
+
+    assert findings == []
+    assert {"multi_dispatch_per_update", "auxiliary_host_heavy_fn"} <= not_checked.keys()
+
+
+@pytest.mark.parametrize("name", ["_eval_actions", "_uniform_actions"])
+def test_acting_is_neither_learner_nor_auxiliary(name):
+    """An evaluation or a random warmup can take more device time than the updates beside it."""
+    report = make_report(
+        function(name, 1000, 500, 300, 200_000), function(UPDATE, 1000, 100, 50, 1000, d2d=54_000)
+    )
+
+    assert codes(report) == {"high_d2d_per_update"}
+    assert subjects(report, "high_d2d_per_update") == [UPDATE]
+
+
+def test_a_window_without_updates_has_no_learner_to_compare_with():
+    """Work before the first update is not auxiliary to one, however heavy."""
+    report = make_report(
+        function("_record_device_step", 1000, 500, 100, 1000),
+        function("_scan_record_rows", 1000, 100, 300, 518_000),
+        updates=0,
+    )
+
+    findings, not_checked = diagnose(report)
+
+    assert findings == []
+    assert {
+        "high_d2d_per_update",
+        "multi_dispatch_per_update",
+        "auxiliary_host_heavy_fn",
+    } <= not_checked.keys()
+
+
 FRAMES = 84 * 84 * 4
 
 
@@ -569,7 +825,11 @@ def test_redundant_h2d_observations_without_env_info(second_bytes, found):
     report = make_report(runner="pg", sites=sites, h2d_bytes=57_833_472 + second_bytes)
     del report["env_info"]
 
-    assert ("redundant_h2d_observations" in codes(report)) == found
+    findings, not_checked = diagnose(report)
+
+    assert ("redundant_h2d_observations" in {item["code"] for item in findings}) == found
+    # One large upload may still be three times its observations.
+    assert ("redundant_h2d_observations" in not_checked) != found
 
 
 def test_observation_size():
@@ -596,34 +856,59 @@ def test_host_bound_low_gpu_duty(active, blocked, dispatches, found):
     assert ("host_bound_low_gpu_duty" in codes(report)) == found
 
 
-def product(operand_type: str, precision: str) -> dict:
-    return {
-        "function": UPDATE,
-        "operand_type": operand_type,
-        "operand_precision": precision,
-        "count": 13,
-    }
+PLAIN = hlo_dot("f32", "f32")
+UNREADABLE = hlo_dot("f32", "f32", ", operand_precision={packed_nibble,default}")
 
 
 @pytest.mark.parametrize(
-    ("requested", "compiled", "found"),
+    ("requested", "lines", "verdict"),
     [
         # #170: --matmul_precision bfloat16 leaves all 13 products as they are without it.
-        ("bfloat16", [product("f32", "default")], True),
+        ("bfloat16", [PLAIN] * 13, "found"),
+        ("tensorfloat32", [PLAIN], "found"),
+        (
+            "bfloat16",
+            [cublas("__cublas$lt$matmul", configuration("DEFAULT", "DEFAULT"))],
+            "found",
+        ),
+        ("bfloat16", [stablehlo_dot("f32", "f32", ", precision = [DEFAULT, DEFAULT]")], "found"),
         # The layers compute in bfloat16; the f32 rest is, for example, a distribution head.
-        ("bfloat16", [product("bf16", "default"), product("f32", "default")], False),
-        ("tensorfloat32", [product("f32", "high")], False),
-        # Full precision was asked for.
-        ("float32", [product("f32", "highest")], False),
-        # --check_precision without a request.
-        (None, [product("f32", "default")], False),
+        ("bfloat16", [hlo_dot("bf16", "bf16"), PLAIN], "absent"),
+        # One reduced operand is enough, on either side.
+        ("bfloat16", [hlo_dot("f32", "bf16")], "absent"),
+        ("bfloat16", [hlo_dot("bf16", "f32")], "absent"),
+        # So is an algorithm with float32 operands.
+        ("bfloat16", [stablehlo_dot("f32", "f32", ALGORITHM)], "absent"),
+        ("tensorfloat32", [hlo_dot("f32", "f32", ", operand_precision={high,high}")], "absent"),
+        # A form that the parser does not know could be a reduced one.
+        ("bfloat16", [PLAIN, UNREADABLE], "not checked"),
+        ("bfloat16", [hlo_dot("f32", "bf16"), UNREADABLE], "absent"),
+        # Nothing reduced was asked for, so there is nothing that could have had no effect.
+        (
+            "float32",
+            [hlo_dot("f32", "f32", ", operand_precision={highest,highest}")],
+            "not checked",
+        ),
+        (None, [PLAIN], "not checked"),
     ],
 )
-def test_matmul_precision_noop(requested, compiled, found):
+def test_matmul_precision_noop(requested, lines, verdict):
+    products = audit_trace.matmul_operands("\n".join(lines))
     report = make_report()
-    report["matmul_precision"] = {"requested": requested, "compiled": compiled}
+    report["matmul_precision"] = {
+        "requested": requested,
+        "compiled": [
+            {"function": UPDATE, **product._asdict(), "count": count}
+            for product, count in products.items()
+        ],
+    }
 
-    assert ("matmul_precision_noop" in codes(report)) == found
+    findings, not_checked = diagnose(report)
+
+    assert [item["evidence"]["matmuls"] for item in findings] == (
+        [len(lines)] if verdict == "found" else []
+    )
+    assert ("matmul_precision_noop" in not_checked) == (verdict == "not checked")
 
 
 @pytest.mark.parametrize(
@@ -646,6 +931,27 @@ def test_excessive_warmup_compile(warmup, compiling, functions, found):
     report["steady_state"] = steady_state(warmup, compiling, functions)
 
     assert ("excessive_warmup_compile" in codes(report)) == found
+
+
+@pytest.mark.parametrize(
+    ("warmup", "compiling", "verdict"),
+    [
+        # Cold CrossQ, #171's rule for one function: 35.88 s, but of which function?
+        (55.90, 35.88, "not checked"),
+        # The rule for the share of the warmup needs no functions.
+        (65.209, 59.461, "found"),
+        # All functions together stay below the limit for one.
+        (9.31, 3.338, "absent"),
+    ],
+)
+def test_warmup_compile_without_the_time_of_each_function(warmup, compiling, verdict):
+    report = make_report()
+    report["steady_state"] = steady_state(warmup, compiling)
+
+    findings, not_checked = diagnose(report)
+
+    assert bool(findings) == (verdict == "found")
+    assert ("excessive_warmup_compile" in not_checked) == (verdict == "not checked")
 
 
 def test_warmup_compile_time_by_function():
@@ -738,6 +1044,25 @@ def test_diff_does_not_call_a_finding_resolved_that_it_could_not_check(tmp_path)
     assert diff["conditions"] == ["--seed: 0 -> 1"]
 
 
+def test_diff_does_not_resolve_what_an_older_report_could_not_measure():
+    """The same run, once with the time and kernels of each function and once without."""
+    functions = (
+        function(UPDATE, 1000, 800, 100, 256_000),
+        function("_scan_record_rows", 100, 100, 10, 518_000),
+    )
+    before, after = make_report(*functions), as_older(make_report(*functions))
+    before["steady_state"] = steady_state(55.90, 35.88, {"jit(_update)": 35.88})
+    after["steady_state"] = steady_state(55.90, 35.88)
+    annotate(before)
+    annotate(after)
+    lost = ["auxiliary_host_heavy_fn", "excessive_warmup_compile"]
+
+    forward, backward = compare_audits.compare(before, after), compare_audits.compare(after, before)
+
+    assert forward["unknown"] == backward["unknown"] == lost
+    assert forward["resolved"] == backward["regressed"] == []
+
+
 def test_diff_prints_a_markdown_table(tmp_path, capsys):
     paths = [
         str(write(tmp_path / f"{name}.json", report))
@@ -763,10 +1088,8 @@ def test_diagnose_completes_an_older_report_from_its_trace(tmp_path, capsys):
     report["runner_args"] = ["--algo", "X", "--matmul_precision=bfloat16"]
     report["profile"]["trace"] = str(trace)
     del report["env_info"], report["matmul_precision"]
-    for key in ("kernels", "d2d_copies", "d2d_bytes"):
-        del report["profile"]["top_functions"][0][key]
 
-    path = write(tmp_path / "old.json", report)
+    path = write(tmp_path / "old.json", as_older(report))
     assert compare_audits.main(["diagnose", str(path), "--json"]) == 0
 
     found = json.loads(capsys.readouterr().out)["diagnostics"]
@@ -785,24 +1108,27 @@ def test_another_schema_is_refused(tmp_path):
 # --- perf_audit.py ------------------------------------------------------------------------------
 
 
-def test_a_finding_does_not_fail_a_real_run(tmp_path):
-    """#170 on a real DQN: the option has no effect, and the audit reports it but still passes."""
+def test_audit_of_a_real_run(tmp_path):
+    """The seams of the runners, the compiled programs and the report fit together.
+
+    Whether the option has an effect is up to the models (#170), so it is not specified here.
+    """
     path = tmp_path / "dqn.json"
     options = (
         "qnet --algo DQN --env CartPole-v1 --steps 600 --learning_starts 100 --batch 32 "
         "--log_interval 100 --logger none --eval_num 0 --skip_test --strict_transfers "
-        "--strict_compiles --matmul_precision bfloat16"
+        "--strict_compiles --check_precision --matmul_precision bfloat16"
     ).split()
-    environment = os.environ | {"JAX_PLATFORMS": "cpu"}
     result = subprocess.run(
         [sys.executable, str(SCRIPTS / "perf_audit.py"), *options, "--json", str(path)],
         cwd=ROOT,
-        env=environment,
+        env=os.environ | {"JAX_PLATFORMS": "cpu"},
         capture_output=True,
         text=True,
         timeout=300,
     )
 
+    # Findings never fail a run.
     assert result.returncode == 0, result.stderr
     report = json.loads(path.read_text())
     assert report["failures"] == []
@@ -810,8 +1136,21 @@ def test_a_finding_does_not_fail_a_real_run(tmp_path):
     # CartPole observes four numbers.
     assert list(report["env_info"]["observation_space"].values()) == [[4]]
     assert report["env_info"]["observation_bytes"] == 16
-    # Other findings depend on how fast this machine compiles.
-    assert "matmul_precision_noop" in {item["code"] for item in report["diagnostics"]}
+
+    precision = report["matmul_precision"]
+    assert precision["requested"] == "bfloat16"
+    assert precision["compiled"]
+    for product in precision["compiled"]:
+        assert product["count"] > 0
+        assert {product["lhs_dtype"], product["rhs_dtype"]} <= {"f32", "bf16", "f16"}
+        assert product["operand_precision"] in ("default", "high", "highest")
+
+    for finding in report["diagnostics"]:
+        assert finding.keys() == {"code", "issue", "message", "subjects", "evidence"}
+    found = {finding["code"] for finding in report["diagnostics"]}
+    assert found | report["diagnostics_not_checked"].keys() <= set(CODES)
+    assert not found & report["diagnostics_not_checked"].keys()
+
     # The functions compile one after the other, so their times add up to the total.
     steady = report["steady_state"]
     by_function = [item["seconds"] for item in steady["warmup_compiles"]["functions"]]

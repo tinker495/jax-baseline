@@ -38,6 +38,8 @@ _DISPATCHES_PER_UPDATE = 2
 # Compiled functions that choose actions. They run for each env step, not for each update.
 _ACTING = frozenset(
     (
+        "_uniform_actions",
+        "_eval_actions",
         "_get_actions",
         "_get_eval_actions",
         "_sample_actions",
@@ -48,8 +50,12 @@ _ACTING = frozenset(
 )
 # A replay on the host has to upload every batch that it samples; an on-policy rollout goes once.
 _ON_POLICY = ("pg", "impala")
+# Operand types, precision and algorithm of a product that no option or dtype has changed.
+_PLAIN_PRODUCT = ("f32", "f32", "default", None)
 _REDUCED_PRECISION = ("bfloat16", "tensorfloat32")
 _TOP_COMPILES = 8
+# Audits from before ``profile.functions`` kept only this many, by device time.
+_OLD_TOP_FUNCTIONS = 8
 
 
 class NotMeasured(Exception):
@@ -135,11 +141,14 @@ def observation_bytes(space: dict[str, list[int]]) -> int:
     return sum(prod(shape) * (1 if len(shape) >= 3 else 4) for shape in space.values())
 
 
-def learner_function(functions: Iterable[dict[str, Any]]) -> str | None:
+def learner_function(functions: Iterable[dict[str, Any]], update_steps: int) -> str | None:
     """The compiled function that updates the parameters: the one that takes the most device time.
 
-    On a GPU, only functions with kernels count; a policy may act on the CPU beside it.
+    On a GPU, only functions with kernels count; a policy may act on the CPU beside it. A window
+    without updates has no learner, whatever else runs in it.
     """
+    if not update_steps:
+        return None
     candidates = [
         item
         for item in functions
@@ -207,6 +216,7 @@ def _multi_dispatch_per_update(report: dict[str, Any]) -> Evidence | None:
         item for item in _auxiliary(profile, learner) if item["calls"] / updates >= _EACH_UPDATE
     ]
     if not others:
+        _require_all_functions(profile)
         return None
     return {
         "subjects": [item["function"] for item in others],
@@ -220,7 +230,8 @@ def _auxiliary_host_heavy_fn(report: dict[str, Any]) -> Evidence | None:
     profile = _measured(report["profile"], "needs --profile_steps")
     total_kernels = profile["gpu"]["kernels"] if profile["gpu"] is not None else 0
     heavy = []
-    for item in _auxiliary(profile, _learner(profile)):
+    others = _auxiliary(profile, _learner(profile))
+    for item in others:
         kernels, calls = item.get("kernels") or 0, item["calls"]
         if item["host_seconds"] >= _HOST_HEAVY * profile["seconds"] or (
             calls
@@ -236,6 +247,9 @@ def _auxiliary_host_heavy_fn(report: dict[str, Any]) -> Evidence | None:
                 }
             )
     if not heavy:
+        _require_all_functions(profile)
+        if any(item.get("kernels") is None for item in others):
+            raise NotMeasured("needs a GPU trace to count the kernels of each function")
         return None
     return {"subjects": [item["function"] for item in heavy], "functions": heavy}
 
@@ -265,10 +279,9 @@ def _redundant_h2d_observations(report: dict[str, Any]) -> Evidence | None:
     if expected is None and transfers is None:
         raise NotMeasured("needs env_info or --trace_transfers")
     if expected is None:
-        redundant = len(main) >= 2
-    else:
-        redundant = per_step > _OBSERVATION_RATIO * expected
-    if not redundant:
+        if len(main) < 2:
+            raise NotMeasured("needs env_info to judge a single upload by its size")
+    elif per_step <= _OBSERVATION_RATIO * expected:
         return None
     return {
         "subjects": main,
@@ -294,18 +307,21 @@ def _host_bound_low_gpu_duty(report: dict[str, Any]) -> Evidence | None:
 
 
 def _matmul_precision_noop(report: dict[str, Any]) -> Evidence | None:
-    precision = _measured(
-        report.get("matmul_precision"), "needs --matmul_precision or --check_precision"
-    )
+    need = f"needs --matmul_precision {' or '.join(_REDUCED_PRECISION)}"
+    precision = _measured(report.get("matmul_precision"), need)
     if precision["requested"] not in _REDUCED_PRECISION:
-        return None
+        raise NotMeasured(need)
     products = precision["compiled"]
     if not products:
         raise NotMeasured("found no compiled matrix product")
-    if any(
-        (item["operand_type"], item["operand_precision"]) != ("f32", "default") for item in products
-    ):
+    forms = [
+        (item["lhs_dtype"], item["rhs_dtype"], item["operand_precision"], item["algorithm"])
+        for item in products
+    ]
+    if any(form != _PLAIN_PRODUCT and "unknown" not in form for form in forms):
         return None
+    if any("unknown" in form for form in forms):
+        raise NotMeasured("cannot read the precision of some compiled matrix products")
     return {
         "subjects": sorted({item["function"] for item in products}),
         "requested": precision["requested"],
@@ -317,10 +333,14 @@ def _excessive_warmup_compile(report: dict[str, Any]) -> Evidence | None:
     steady = _measured(report["steady_state"], "needs a steady state; train longer")
     compiles = _warmup_compiles(steady)
     seconds, fraction = compiles["warmup_compile_seconds"], compiles["warmup_compile_fraction"]
-    slow = [
-        item for item in compiles["top_compile_functions"] if item["seconds"] > _COMPILE_SECONDS
-    ]
-    if not slow and (seconds <= _COMPILE_SECONDS or fraction <= _COMPILE_SHARE):
+    functions = steady["warmup_compiles"]["functions"]
+    slow = [item for item in functions if item.get("seconds", 0) > _COMPILE_SECONDS]
+    if seconds <= _COMPILE_SECONDS:
+        # No single function can take longer than all of them.
+        return None
+    if not slow and fraction <= _COMPILE_SHARE:
+        if any("seconds" not in item for item in functions):
+            raise NotMeasured("needs the compile time of each function, which old reports lack")
         return None
     return {
         "subjects": [item["function"] for item in slow],
@@ -433,11 +453,21 @@ def _updates(scope: dict[str, Any]) -> int:
     return scope["update_steps"]
 
 
+def _functions(profile: dict[str, Any]) -> list[dict[str, Any]]:
+    return profile.get("functions", profile["top_functions"])
+
+
+def _require_all_functions(profile: dict[str, Any]) -> None:
+    """Absence can only be told from the whole table."""
+    if "functions" not in profile and len(profile["top_functions"]) >= _OLD_TOP_FUNCTIONS:
+        raise NotMeasured("needs all compiled functions, but the report has only the top ones")
+
+
 def _learner(profile: dict[str, Any]) -> dict[str, Any]:
-    name = learner_function(profile["top_functions"])
+    name = learner_function(_functions(profile), _updates(profile))
     if name is None:
         raise NotMeasured("found no compiled update in the profile")
-    [learner] = [item for item in profile["top_functions"] if item["function"] == name]
+    [learner] = [item for item in _functions(profile) if item["function"] == name]
     return learner
 
 
@@ -445,7 +475,7 @@ def _auxiliary(profile: dict[str, Any], learner: dict[str, Any]) -> list[dict[st
     """The compiled functions that neither update the parameters nor choose actions."""
     return [
         item
-        for item in profile["top_functions"]
+        for item in _functions(profile)
         if item["function"] not in _ACTING and item["function"] != learner["function"]
     ]
 

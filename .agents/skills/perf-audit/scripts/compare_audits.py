@@ -35,8 +35,9 @@ def load(path: Path) -> dict[str, Any]:
     profile = report["profile"]
     trace = None if profile is None else Path(profile["trace"])
     if trace is not None and trace.is_file():
-        if "per_update" not in profile:
-            profile.update(summarize(ProfileData.from_file(str(trace))).report())
+        if "functions" not in profile:
+            summary = summarize(ProfileData.from_file(str(trace)))
+            profile.update(summary.report(profile["update_steps"]))
         requested = _options(report["runner_args"]).get("--matmul_precision")
         if report.get("matmul_precision") is None and requested is not None:
             report["matmul_precision"] = {

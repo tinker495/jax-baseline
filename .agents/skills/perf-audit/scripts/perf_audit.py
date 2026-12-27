@@ -605,6 +605,7 @@ class Audit:
             return None
         _, opened, closed, _ = self._window_marks
         _, end = self._options.window
+        updates = closed.update_steps - opened.update_steps
         # Unique, since several audits may share the directory.
         session_id = f"{time.strftime('%Y_%m_%d_%H_%M_%S')}_{os.getpid()}"
         directory = self._options.profile_dir
@@ -614,9 +615,9 @@ class Audit:
             "requested_steps": list(self._options.window),
             "cut_short": closed.loop_steps < end,
             "env_steps": self._env_steps(opened, closed),
-            "update_steps": closed.update_steps - opened.update_steps,
+            "update_steps": updates,
             "compiles": self._compiles(opened, closed),
-            **summarize(self._trace).report(),
+            **summarize(self._trace).report(updates),
             "trace": str(path),
         }
 
@@ -788,9 +789,10 @@ def _print_matmuls(precision: dict[str, Any]) -> None:
     requested = precision["requested"] or "JAX's default"
     print(f"\nCompiled matrix products, requested precision {requested}")
     for item in precision["compiled"]:
+        algorithm = "" if item["algorithm"] is None else f", {item['algorithm']}"
         print(
-            f"  {item['count']:5d} x {item['operand_type']:<5} at {item['operand_precision']:<8} "
-            f"{item['function']}"
+            f"  {item['count']:5d}  {item['lhs_dtype']} x {item['rhs_dtype']} at "
+            f"{item['operand_precision']}{algorithm}  {item['function']}"
         )
 
 
