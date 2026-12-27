@@ -27,15 +27,16 @@ Aim의 experiment와 W&B의 project도 `category`를 사용하므로 같은 카�
 함께 비교할 수 있다. 로컬 폴더의 `PG` 등은 `experiment_name`을 따른다. sweep 없이 runner를
 직접 실행하면 Aim/W&B의 그룹 이름도 `experiment_name`을 사용한다.
 
-| 폴더                                                           | 실험 대상                          | 대표 설정                                                                                                                                                                                                           |
-| -------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [atari_100k/](../../experiments/configs/atari_100k/)           | Atari 100K 샘플 효율 실험          | [Breakout DQN 계열](../../experiments/configs/atari_100k/dqn_breakout100k.yaml), [Asterix DQN 계열](../../experiments/configs/atari_100k/dqn_asterix100k.yaml)                                                      |
-| [atari/](../../experiments/configs/atari/)                     | 일반 Atari 실험과 APE-X·IMPALA     | [Breakout DQN](../../experiments/configs/atari/dqn_breakout.yaml), [Breakout PG](../../experiments/configs/atari/pg_breakout.yaml), [Space Invaders APE-X](../../experiments/configs/atari/apex_spaceinvaders.yaml) |
-| [mjlab/](mjlab.md)                                             | mjlab의 Cartpole·보행·로봇팔 실험  | [권장 설정과 출처](mjlab.md), [Go1 rough PPO](../../experiments/configs/mjlab/pg_mjlab_go1_rough.yaml), [YAM PPO](../../experiments/configs/mjlab/pg_mjlab_yam.yaml)                                                |
-| [mujoco/](../../experiments/configs/mujoco/)                   | Humanoid·Walker2d 연속 제어        | [Humanoid DPG](../../experiments/configs/mujoco/dpg_humanoid.yaml), [Walker2d APE-X](../../experiments/configs/mujoco/apex_dpg_walker2d.yaml), [Humanoid XQC](../../experiments/configs/mujoco/xqc_humanoid.yaml)   |
-| [box2d/](../../experiments/configs/box2d/)                     | LunarLander·BipedalWalker          | [LunarLander PG](../../experiments/configs/box2d/pg_lunarlander.yaml), [BipedalWalker IMPALA](../../experiments/configs/box2d/impala_bipedal.yaml)                                                                  |
-| [classic_control/](../../experiments/configs/classic_control/) | 고전 제어 환경                     | [Acrobot DQN](../../experiments/configs/classic_control/dqn_acrobot.yaml)                                                                                                                                           |
-| [models/](../../experiments/configs/models/)                   | 여러 실험이 공유하는 네트워크 JSON | [모델 스키마](models.md)                                                                                                                                                                                            |
+| 폴더                                                           | 실험 대상                             | 대표 설정                                                                                                                                                                                                           |
+| -------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [atari_100k/](../../experiments/configs/atari_100k/)           | Atari 100K 샘플 효율 실험             | [Breakout DQN 계열](../../experiments/configs/atari_100k/dqn_breakout100k.yaml), [Asterix DQN 계열](../../experiments/configs/atari_100k/dqn_asterix100k.yaml)                                                      |
+| [atari/](../../experiments/configs/atari/)                     | 일반 Atari 실험과 APE-X·IMPALA        | [Breakout DQN](../../experiments/configs/atari/dqn_breakout.yaml), [Breakout PG](../../experiments/configs/atari/pg_breakout.yaml), [Space Invaders APE-X](../../experiments/configs/atari/apex_spaceinvaders.yaml) |
+| [mjlab/](mjlab.md)                                             | mjlab의 Cartpole·보행·로봇팔 실험     | [권장 설정과 출처](mjlab.md), [Go1 rough PPO](../../experiments/configs/mjlab/pg_mjlab_go1_rough.yaml), [YAM PPO](../../experiments/configs/mjlab/pg_mjlab_yam.yaml)                                                |
+| [isaaclab/](../../experiments/configs/isaaclab/README.md)      | Isaac Lab의 FlashSAC G1 벤치마크 과제 | [FlashSAC G1](../../experiments/configs/isaaclab/flashsac_isaaclab_g1.yaml)                                                                                                                                         |
+| [mujoco/](../../experiments/configs/mujoco/)                   | Humanoid·Walker2d 연속 제어           | [Humanoid DPG](../../experiments/configs/mujoco/dpg_humanoid.yaml), [Walker2d APE-X](../../experiments/configs/mujoco/apex_dpg_walker2d.yaml), [Humanoid XQC](../../experiments/configs/mujoco/xqc_humanoid.yaml)   |
+| [box2d/](../../experiments/configs/box2d/)                     | LunarLander·BipedalWalker             | [LunarLander PG](../../experiments/configs/box2d/pg_lunarlander.yaml), [BipedalWalker IMPALA](../../experiments/configs/box2d/impala_bipedal.yaml)                                                                  |
+| [classic_control/](../../experiments/configs/classic_control/) | 고전 제어 환경                        | [Acrobot DQN](../../experiments/configs/classic_control/dqn_acrobot.yaml)                                                                                                                                           |
+| [models/](../../experiments/configs/models/)                   | 여러 실험이 공유하는 네트워크 JSON    | [모델 스키마](models.md)                                                                                                                                                                                            |
 
 `atari_100k/`에는 환경 상호작용 100,000회를 목표로 하는 설정을 둔다.
 `steps`의 의미는 실행 계열에 따라 다르므로 값만 보고 분류하지 않는다.
@@ -106,7 +107,7 @@ uv run python -m experiments.cli.exp experiments/configs/atari_100k/dqn_breakout
 uv run python -m experiments.cli.exp experiments/configs/atari/dqn_breakout.yaml
 ```
 
-환경별로 의존성 그룹이 필요하다. [설치](README.md#%EC%84%A4%EC%B9%98)를 참고한다. mjlab은 [mjlab 안내](mjlab.md)를 따른다.
+환경별로 의존성 그룹이 필요하다. [설치](README.md#%EC%84%A4%EC%B9%98)를 참고한다. mjlab은 [mjlab 안내](mjlab.md)를, Isaac Lab은 [Isaac Lab 안내(영문)](../../experiments/configs/isaaclab/README.md)를 따른다.
 
 `model`, `actor_model`, `critic_model` 경로는 해당 YAML을 기준으로 해석한다.
 각 실험 폴더에서는 공통 모델을 `../models/<name>.json`으로 참조한다.

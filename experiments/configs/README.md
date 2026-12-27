@@ -24,6 +24,7 @@ variants:
 | [atari_100k/](atari_100k/)           | Atari 100K sample efficiency                             | [Breakout DQN family](atari_100k/dqn_breakout100k.yaml), [Asterix DQN family](atari_100k/dqn_asterix100k.yaml)                          |
 | [atari/](atari/)                     | General Atari, APE-X, and IMPALA                         | [Breakout DQN](atari/dqn_breakout.yaml), [Breakout PG](atari/pg_breakout.yaml), [Space Invaders APE-X](atari/apex_spaceinvaders.yaml)   |
 | [mjlab/](mjlab/README.md)            | Cartpole, locomotion, and robot arm experiments in mjlab | [Recommended settings and sources](mjlab/README.md), [Go1 rough PPO](mjlab/pg_mjlab_go1_rough.yaml), [YAM PPO](mjlab/pg_mjlab_yam.yaml) |
+| [isaaclab/](isaaclab/README.md)      | FlashSAC's G1 benchmark task in Isaac Lab                | [FlashSAC G1](isaaclab/flashsac_isaaclab_g1.yaml)                                                                                       |
 | [mujoco/](mujoco/)                   | Continuous control with Humanoid and Walker2d            | [Humanoid DPG](mujoco/dpg_humanoid.yaml), [Walker2d APE-X](mujoco/apex_dpg_walker2d.yaml), [Humanoid XQC](mujoco/xqc_humanoid.yaml)     |
 | [box2d/](box2d/)                     | LunarLander and BipedalWalker                            | [LunarLander PG](box2d/pg_lunarlander.yaml), [BipedalWalker IMPALA](box2d/impala_bipedal.yaml)                                          |
 | [classic_control/](classic_control/) | Classic control environments                             | [Acrobot DQN](classic_control/dqn_acrobot.yaml)                                                                                         |
@@ -60,7 +61,7 @@ uv run python -m experiments.cli.exp experiments/configs/atari_100k/dqn_breakout
 uv run python -m experiments.cli.exp experiments/configs/atari/dqn_breakout.yaml
 ```
 
-The environments need dependency groups; see [Installation](../../README.md#installation). For mjlab, follow the [mjlab guide](mjlab/README.md).
+The environments need dependency groups; see [Installation](../../README.md#installation). For mjlab, follow the [mjlab guide](mjlab/README.md), and for Isaac Lab, the [Isaac Lab guide](isaaclab/README.md).
 
 `model`, `actor_model`, and `critic_model` paths are resolved relative to the YAML file. From any experiment folder, refer to the shared models as `../models/<name>.json`. The same rule applies when you replace a model with `--set`:
 

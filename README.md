@@ -19,7 +19,7 @@ Jax-Baseline is a collection of reinforcement learning algorithms written in JAX
 | Path                                                    | Contents                                                                                     | In the `jaxbl` wheel |
 | ------------------------------------------------------- | -------------------------------------------------------------------------------------------- | -------------------- |
 | [`src/jaxbl/`](src/jaxbl/)                              | Algorithms, math, and the protocols for environments, replay, loggers, and checkpoint stores | Yes                  |
-| [`env_builder/`](env_builder/)                          | Gymnasium, EnvPool, and mjlab adapters                                                       | No                   |
+| [`env_builder/`](env_builder/)                          | Gymnasium, EnvPool, mjlab, and Isaac Lab adapters                                            | No                   |
 | [`model_builder/`](model_builder/)                      | Flax and Haiku networks, configured by JSON files                                            | No                   |
 | [`replay_memory/`](replay_memory/)                      | Replay storage behind the core's protocols                                                   | No                   |
 | [`experiments/cli/`](experiments/cli/)                  | Runners for training, YAML sweeps, and dashboards                                            | No                   |
@@ -68,6 +68,7 @@ uv sync --group atari --group box2d --group mujoco --group other
 - **Test video:** `qnet`, `dpg`, and `pg` record the final test. If a package needed for recording is missing, they print a warning with the install command before training and run the test without video.
 - **NVIDIA GPU:** add either `--extra cuda12` or `--extra cuda13`; they conflict with each other. `all-reference` already installs CUDA 12 and conflicts with `cuda13`. These are the only extras; everything else is a dependency group.
 - **mjlab:** it conflicts with `other` and `all-reference`. Follow the [mjlab guide](experiments/configs/mjlab/README.md).
+- **Isaac Lab:** it needs its own virtual environment instead of a dependency group. Follow the [Isaac Lab guide](experiments/configs/isaaclab/README.md).
 - **Atari ROMs:** accept the license through AutoROM before the first Atari run:
 
 ```bash
@@ -167,8 +168,9 @@ It reports the steady-state throughput and peak memory, fails on implicit transf
 | Gymnasium | :heavy_check_mark: | :heavy_check_mark:     | :heavy_check_mark: | :heavy_check_mark:   |
 | EnvPool   | :heavy_check_mark: | :heavy_check_mark:     | :heavy_check_mark: | :x:                  |
 | mjlab     | :x:                | :heavy_check_mark:     | :heavy_check_mark: | :x:                  |
+| Isaac Lab | :x:                | :heavy_check_mark:     | :heavy_check_mark: | :x:                  |
 
-mjlab actions are continuous, so the Q-Net family cannot use it.
+mjlab and Isaac Lab actions are continuous, so the Q-Net family cannot use them.
 
 ### Implemented Algorithms
 

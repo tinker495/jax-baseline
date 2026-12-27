@@ -3,6 +3,7 @@ from experiments.cli._common import default_logdir
 from env_builder.env_builder import get_env_builder
 
 # isort: on
+from env_builder.backends import HOST_BACKENDS
 from experiments.cli._env import add_env_args, env_builder_kwargs
 from experiments.cli._run import (
     AlgoSpec,
@@ -29,7 +30,8 @@ def add_args(parser):
     parser.add_argument("--learning_rate", type=float, default=0.0000625, help="learning rate")
     parser.add_argument("--model_lib", type=str, default="flax", help="model lib")
     parser.add_argument("--env", type=str, default="CartPole-v1", help="environment")
-    add_env_args(parser)
+    # Q-networks need discrete actions, which the torch simulators do not have.
+    add_env_args(parser, HOST_BACKENDS)
     parser.add_argument("--algo", type=str, default="DQN", help="algo ID")
     parser.add_argument("--gamma", type=float, default=0.99, help="gamma")
     parser.add_argument("--target_update", type=int, default=2000, help="target update intervals")

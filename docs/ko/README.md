@@ -21,7 +21,7 @@ Jax-Baseline은 JAX로 작성한 강화학습 알고리즘 모음입니다. 두 
 | 경로                                         | 내용                                                                        | `jaxbl` wheel 포함 |
 | -------------------------------------------- | --------------------------------------------------------------------------- | ------------------ |
 | [`src/jaxbl/`](../../src/jaxbl/)             | 알고리즘, 수학 함수, 그리고 환경·replay·logger·체크포인트 저장소의 프로토콜 | 예                 |
-| [`env_builder/`](../../env_builder/)         | Gymnasium, EnvPool, mjlab 어댑터                                            | 아니요             |
+| [`env_builder/`](../../env_builder/)         | Gymnasium, EnvPool, mjlab, Isaac Lab 어댑터                                 | 아니요             |
 | [`model_builder/`](../../model_builder/)     | JSON 파일로 설정하는 Flax·Haiku 네트워크                                    | 아니요             |
 | [`replay_memory/`](../../replay_memory/)     | 코어의 프로토콜을 따르는 replay 저장소                                      | 아니요             |
 | [`experiments/cli/`](../../experiments/cli/) | 학습, YAML sweep, 대시보드 runner                                           | 아니요             |
@@ -70,6 +70,7 @@ uv sync --group atari --group box2d --group mujoco --group other
 - **테스트 영상:** `qnet`, `dpg`, `pg`는 최종 테스트를 녹화합니다. 녹화에 필요한 패키지가 없으면 학습 전에 설치 명령을 담은 경고를 출력하고, 테스트를 녹화 없이 실행합니다.
 - **NVIDIA GPU:** `--extra cuda12`와 `--extra cuda13` 중 하나를 추가합니다. 둘은 함께 설치할 수 없습니다. `all-reference`에는 CUDA 12가 들어 있어 `cuda13`과 함께 설치할 수 없습니다. extra는 이 둘뿐이고 나머지는 모두 의존성 그룹입니다.
 - **mjlab:** `other`, `all-reference`와 함께 설치할 수 없습니다. [mjlab 안내](mjlab.md)를 따릅니다.
+- **Isaac Lab:** 의존성 그룹이 아니라 별도의 가상 환경이 필요합니다. [Isaac Lab 안내(영문)](../../experiments/configs/isaaclab/README.md)를 따릅니다.
 - **Atari ROM:** 처음 Atari를 실행하기 전에 AutoROM으로 라이선스에 동의합니다.
 
 ```bash
@@ -169,8 +170,9 @@ uv run python .agents/skills/perf-audit/scripts/perf_audit.py dpg --algo SAC --e
 | Gymnasium | :heavy_check_mark: | :heavy_check_mark:    | :heavy_check_mark: | :heavy_check_mark: |
 | EnvPool   | :heavy_check_mark: | :heavy_check_mark:    | :heavy_check_mark: | :x:                |
 | mjlab     | :x:                | :heavy_check_mark:    | :heavy_check_mark: | :x:                |
+| Isaac Lab | :x:                | :heavy_check_mark:    | :heavy_check_mark: | :x:                |
 
-mjlab의 행동은 연속값이므로 Q-Net 계열에서는 쓸 수 없습니다.
+mjlab과 Isaac Lab의 행동은 연속값이므로 Q-Net 계열에서는 쓸 수 없습니다.
 
 ### 구현된 알고리즘
 

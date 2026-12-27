@@ -12,6 +12,7 @@ from gymnasium import spaces
 from gymnasium.vector.utils import concatenate, iterate
 from gymnasium.wrappers.utils import rescale_box
 
+from env_builder.backends import ENV_BACKENDS, TORCH_BACKENDS
 from env_builder.gym_rendering import GymRenderingWrapper
 from env_builder.metrics import GymEnvMetrics, GymLoggingWrapper
 from env_builder.observations import (
@@ -139,9 +140,6 @@ def get_env_info(env, env_id: str) -> EnvInfo:
     return env.get_info()
 
 
-_ENV_BACKENDS = ("gymnasium", "envpool", "mjlab")
-
-
 def _close_envs(*envs):
     seen = set()
     for env in envs:
@@ -167,14 +165,27 @@ def get_env_builder(
     reuse_for_eval=False,
     share_actor_obs=False,
 ):
-    if env_backend not in _ENV_BACKENDS:
-        raise ValueError(f"env_backend must be one of {_ENV_BACKENDS}, got {env_backend!r}")
-    if jax_arrays and env_backend != "mjlab":
-        raise ValueError("jax_arrays requires env_backend='mjlab'")
-    if share_actor_obs and env_backend != "mjlab":
-        raise ValueError("share_actor_obs requires env_backend='mjlab'")
+    if env_backend not in ENV_BACKENDS:
+        raise ValueError(f"env_backend must be one of {ENV_BACKENDS}, got {env_backend!r}")
+    if jax_arrays and env_backend not in TORCH_BACKENDS:
+        raise ValueError("jax_arrays requires env_backend='mjlab' or 'isaaclab'")
+    if share_actor_obs and env_backend not in TORCH_BACKENDS:
+        raise ValueError("share_actor_obs requires env_backend='mjlab' or 'isaaclab'")
     if reuse_for_eval and env_backend == "envpool":
         raise ValueError("EnvPool does not support training environment state preservation")
+    if reuse_for_eval and env_backend == "isaaclab":
+        raise ValueError("Isaac Lab evaluates in its own process: PhysX cannot restore a scene")
+
+    def isaaclab_options(worker, seed):
+        return {
+            "env_id": env_name,
+            "worker_num": worker,
+            "seed": seed,
+            "observation_key": observation_key,
+            "episode_length": episode_length,
+            "device": device,
+            "share_actor_obs": share_actor_obs,
+        }
 
     def make_vector_env(worker, seed, render_mode=None, reuse_for_eval=False, metric_suffixes=None):
         # Vectorized backend is an explicit choice: gymnasium AsyncVectorEnv
@@ -219,6 +230,12 @@ def get_env_builder(
                 reuse_for_eval=reuse_for_eval and render_mode is None,
                 share_actor_obs=share_actor_obs,
             )
+        if env_backend == "isaaclab":
+            from env_builder.isaaclab_env import make_isaaclab_env
+
+            if render_mode is not None:
+                raise ValueError("The Isaac Lab adapter is headless and cannot render")
+            return make_isaaclab_env(**isaaclab_options(worker, seed), jax_arrays=jax_arrays)
         # EnvPool only has vector environments, so one worker is a batch of one.
         if worker > 1 or env_backend == "envpool":
             return make_vector_env(
@@ -254,37 +271,49 @@ def get_env_builder(
         seed_env(env, seed)
         return GymLoggingWrapper(env, env_id=env_name, seed=seed, is_atari=env_type == "atari_env")
 
+    def make_eval_env(num_workers, seed, training_info):
+        if env_backend == "isaaclab":
+            from env_builder.isaaclab_env import IsaacLabEvaluationEnv
+
+            # Only the seed differs, and knowing the rest lets the simulator start when needed.
+            runtime = {**training_info["runtime"], "seed": seed}
+            return IsaacLabEvaluationEnv(
+                jax_arrays=jax_arrays,
+                env_info={**training_info, "runtime": runtime},
+                **isaaclab_options(num_workers, seed),
+            )
+        return env_builder(
+            num_workers,
+            seed=seed,
+            render_mode="rgb_array" if env_backend == "envpool" else None,
+        )
+
     def prepare_envs(num_workers=1, seed=None):
         eval_seed = None if seed is None else seed + 1
         env = eval_env = None
         try:
             env = env_builder(num_workers, seed=seed)
-            eval_env = (
-                env
-                if reuse_for_eval
-                else env_builder(
-                    num_workers,
-                    seed=eval_seed,
-                    render_mode="rgb_array" if env_backend == "envpool" else None,
-                )
-            )
+            info = get_env_info(env, env_name)
+            eval_env = env if reuse_for_eval else make_eval_env(num_workers, eval_seed, info)
             return PreparedEnvSpec(
                 env=env,
                 eval_env=eval_env,
-                env_info=get_env_info(env, env_name),
+                env_info=info,
             )
         except Exception:
             _close_envs(env, eval_env)
             raise
 
     def prepare_actor_env(num_workers=1, seed=None, metric_suffixes=None):
-        if env_backend == "mjlab":
-            raise ValueError("Actor threads step Gymnasium or EnvPool environments, not mjlab")
+        if env_backend in TORCH_BACKENDS:
+            raise ValueError(
+                f"Actor threads step Gymnasium or EnvPool environments, not {env_backend}"
+            )
         return make_vector_env(num_workers, seed, metric_suffixes=metric_suffixes)
 
     env_builder.prepare_envs = prepare_envs
     env_builder.prepare_actor_env = prepare_actor_env
-    env_builder.supports_render = True
+    env_builder.supports_render = env_backend != "isaaclab"
 
     env_info = {
         "env_type": "adapter_factory",
