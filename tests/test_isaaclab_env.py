@@ -856,6 +856,32 @@ def test_occupied_monitoring_tools_are_reported_before_isaac_sim_starts(monkeypa
     assert adapter._app_device is None
 
 
+def test_failed_starts_do_not_use_up_the_monitoring_tools(monkeypatch):
+    # Python has six tool IDs, so a start that keeps one after it fails can fail only six times.
+    def fail(**_):
+        raise OSError("Kit did not start")
+
+    launcher = SimpleNamespace(AppLauncher=fail)
+    monkeypatch.setitem(sys.modules, "isaaclab", SimpleNamespace(app=launcher))
+    monkeypatch.setitem(sys.modules, "isaaclab.app", launcher)
+    monkeypatch.setattr(adapter.faulthandler, "enable", lambda: None)  # pytest has its own.
+    monitoring = sys.monitoring
+    before = [monitoring.get_tool(number) for number in range(6)]
+    for _ in range(7):
+        with pytest.raises(OSError, match="Kit did not start"):
+            adapter._launch_app("cuda:0")
+    assert [monitoring.get_tool(number) for number in range(6)] == before
+    assert adapter._app_device is None
+    # The next owner of an ID must not inherit events or a callback either.
+    for number in (number for number in range(6) if before[number] is None):
+        monitoring.use_tool_id(number, "test")
+        try:
+            assert monitoring.get_events(number) == monitoring.events.NO_EVENTS
+            assert monitoring.register_callback(number, monitoring.events.PY_UNWIND, None) is None
+        finally:
+            monitoring.free_tool_id(number)
+
+
 def test_prepare_envs_starts_only_the_training_simulator(monkeypatch):
     monkeypatch.setattr(adapter, "make_isaaclab_env", lambda **_: make_adapter())
     builder, _ = get_env_builder("Isaac-Fake-v0", "isaaclab", jax_arrays=True)

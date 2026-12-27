@@ -243,9 +243,10 @@ def _check_cuda(torch, device: str, jax_arrays: bool) -> None:
         raise RuntimeError(f"jax_arrays needs JAX on the GPU, not on {jax.default_backend()}")
 
 
-def _exit_status() -> Callable[[], int]:
-    """Watch how the program ends; the result returns its exit status from an ``atexit`` hook.
+def _exit_status() -> tuple[Callable[[], int], Callable[[], None]]:
+    """Watch how the program ends.
 
+    The first result returns the exit status from an ``atexit`` hook, the second ends the watch.
     Python tells such hooks nothing: ``SystemExit`` reaches neither ``sys.excepthook`` nor
     ``sys.last_exc``. The exception that leaves the outermost frame decides the status.
     """
@@ -280,7 +281,12 @@ def _exit_status() -> Callable[[], int]:
             return 0 if code is None else code if isinstance(code, int) else 1
         return 128 + signal.SIGINT if isinstance(exception, KeyboardInterrupt) else 1
 
-    return status
+    def release() -> None:
+        monitoring.set_events(tool, monitoring.events.NO_EVENTS)
+        monitoring.register_callback(tool, monitoring.events.PY_UNWIND, None)
+        monitoring.free_tool_id(tool)
+
+    return status, release
 
 
 def _launch_app(device: str) -> None:
@@ -292,7 +298,7 @@ def _launch_app(device: str) -> None:
         return
     from isaaclab.app import AppLauncher
 
-    status = _exit_status()  # It can fail, so it comes before the start.
+    status, release = _exit_status()  # It can fail, so it comes before the start.
     # Kit parses the runner's arguments as its own, and Isaac installs signal handlers that end
     # the process before the runner can close its logger and environments.
     argv, stdout = sys.argv, sys.stdout
@@ -301,6 +307,9 @@ def _launch_app(device: str) -> None:
     sys.argv = argv[:1]
     try:
         app = AppLauncher(headless=True, device=device).app
+    except BaseException:
+        release()
+        raise
     finally:
         sys.argv, sys.stdout = argv, stdout
         for number, handler in zip(signals, handlers, strict=True):
