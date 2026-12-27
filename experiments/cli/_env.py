@@ -1,13 +1,11 @@
-ENV_BACKENDS = ("gymnasium", "envpool", "mjlab", "isaaclab")
-# These step all their environments in one batch of torch tensors on the GPU.
-TORCH_BACKENDS = ("mjlab", "isaaclab")
+from env_builder.backends import ENV_BACKENDS
 
 
-def add_env_args(parser):
+def add_env_args(parser, backends=ENV_BACKENDS):
     parser.add_argument(
         "--env_backend",
         default="gymnasium",
-        choices=ENV_BACKENDS,
+        choices=backends,
         help="environment runtime backend",
     )
     parser.add_argument("--env_observation_key", help="dotted observation path")

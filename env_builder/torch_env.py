@@ -33,9 +33,6 @@ def _merge_reset_rows(successor, current, terminated, truncated, xp=jnp):
 
 
 _merge_reset_rows_compiled = jax.jit(_merge_reset_rows)
-_done_flags_compiled = jax.jit(
-    lambda terminated, truncated: (terminated.astype(bool), truncated.astype(bool))
-)
 
 
 class TorchVectorizedEnv(VectorizedEnv):
@@ -112,11 +109,6 @@ class TorchVectorizedEnv(VectorizedEnv):
         if self._unsynced_device is not None:
             self._torch.cuda.current_stream(self._unsynced_device).synchronize()
             self._unsynced_device = None
-
-    def _done_flags(self, terminated: Array, truncated: Array) -> tuple[Array, Array]:
-        if self.jax_arrays:
-            return _done_flags_compiled(terminated, truncated)
-        return terminated.astype(bool), truncated.astype(bool)
 
     def _with_done_rows(self, observation, done_rows, terminated, truncated) -> Observation:
         """``observation`` with the rows of finished episodes taken from ``done_rows``."""

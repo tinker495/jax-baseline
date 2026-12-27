@@ -11,12 +11,16 @@ import atexit
 import faulthandler
 import inspect
 import multiprocessing
+import platform
 import re
 import signal
 import sys
 import traceback
 import warnings
+from collections.abc import Callable
 from importlib import metadata
+from importlib.util import find_spec
+from multiprocessing.connection import wait
 from typing import Any
 
 import gymnasium as gym
@@ -52,8 +56,12 @@ _ROOT_STATE_CACHES = (
     "_root_com_ang_vel_b",
 )
 
-# Assumed, not measured: below this much free memory per simulator, startup warns.
+# Assumed, not measured: below this much free memory, starting a simulator warns.
 _SIMULATOR_BYTES = 4 * 2**30
+
+# Seconds. A first start compiles shaders and downloads assets.
+_START_TIMEOUT = 900.0
+_REPLY_TIMEOUT = 120.0
 
 _app_device: str | None = None
 
@@ -139,9 +147,8 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
             self._stepping = False
         current = self._selected(observation)
         reward = self._array(reward)
-        terminated, truncated = self._array(terminated), self._array(truncated)
+        terminated, truncated = self._array(terminated.bool()), self._array(truncated.bool())
         self._finish_copies()
-        terminated, truncated = self._done_flags(terminated, truncated)
         successor = (
             current
             if self._terminal is None
@@ -150,16 +157,31 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
         self._obs = current
         self._pending = successor, reward, terminated, truncated, {}
 
+    def close(self) -> None:
+        if not self._closed:
+            self.env._reset_idx = self._isaaclab_reset_idx
+            self._terminal = self._pending = None
+            self._obs = {}
+        super().close()
+
+
+def _is_plain_function(func) -> bool:
+    # Isaac Lab's configurations name functions by callable strings. The manager has replaced every
+    # class by an instance of it, so a string that is left names a function.
+    return inspect.isfunction(func) or isinstance(func, str)
+
 
 def reject_stateful_observations(manager) -> None:
     """Refuse observation terms that a second evaluation in one step would advance."""
     for group, terms in manager._group_obs_term_cfgs.items():
         for name, term in zip(manager.active_terms[group], terms, strict=True):
             functions = [term.func, *(modifier.func for modifier in term.modifiers or ())]
-            if term.history_length or not all(map(inspect.isfunction, functions)):
+            if term.noise is not None:
+                functions.append(term.noise.func)  # A noise model object may hold a drifting bias.
+            if term.history_length or not all(map(_is_plain_function, functions)):
                 raise ValueError(
                     f"Observation term {group}/{name} keeps state between steps (a history, or a "
-                    "class-based term or modifier), so its terminal observation is not available"
+                    "class-based term, modifier or noise model), so its terminal observation is not available"
                 )
 
 
@@ -181,7 +203,17 @@ def select_observation_groups(observations, observation_key: str | None) -> None
         setattr(observations, name, None)
 
 
-def _check_versions() -> None:
+def _check_installation(jax_arrays: bool) -> None:
+    """Refuse what cannot work before Isaac Sim starts, which takes a while.
+
+    It does not ask torch about CUDA: Isaac Lab imports torch only once Kit runs, because its
+    fork handlers can crash Kit's start.
+    """
+    system = platform.system(), platform.machine()
+    if system != ("Linux", "x86_64"):
+        raise RuntimeError(
+            f"The Isaac Lab adapter needs Linux on x86_64, not {' on '.join(system)}"
+        )
     try:
         isaacsim, isaaclab = metadata.version("isaacsim"), metadata.version("isaaclab")
     except metadata.PackageNotFoundError as exc:
@@ -193,6 +225,50 @@ def _check_versions() -> None:
             f"The adapter supports isaacsim {ISAACSIM_SERIES}* with isaaclab {ISAACLAB_VERSION}, "
             f"found isaacsim {isaacsim} with isaaclab {isaaclab}; see {SETUP_GUIDE}"
         )
+    if jax_arrays and not any(map(find_spec, ("jax_cuda12_plugin", "jax_cuda13_plugin"))):
+        raise ImportError(f"jax_arrays needs JAX with CUDA; see {SETUP_GUIDE}")
+
+
+def _check_cuda(torch, device: str, jax_arrays: bool) -> None:
+    """Refuse a missing GPU by name. Isaac Sim has started, so torch may be used."""
+    count = torch.cuda.device_count()
+    if int(device.removeprefix("cuda:")) >= count:
+        raise RuntimeError(f"PyTorch sees {count} CUDA device(s), so {device} does not exist")
+    if jax_arrays and jax.default_backend() != "gpu":
+        raise RuntimeError(f"jax_arrays needs JAX on the GPU, not on {jax.default_backend()}")
+
+
+def _exit_status() -> Callable[[], int]:
+    """Watch how the program ends; the result returns its exit status from an ``atexit`` hook.
+
+    Python tells such hooks nothing: ``SystemExit`` reaches neither ``sys.excepthook`` nor
+    ``sys.last_exc``. The exception that leaves the outermost frame decides the status.
+    """
+    outermost = sys._getframe()
+    while outermost.f_back is not None:
+        outermost = outermost.f_back
+    ending: list[BaseException] = []
+
+    def unwound(code, offset, exception):
+        if sys._getframe(1) is outermost:
+            ending.append(exception)
+
+    monitoring = sys.monitoring
+    tool = next(number for number in range(5, -1, -1) if monitoring.get_tool(number) is None)
+    monitoring.use_tool_id(tool, "isaaclab-exit-status")
+    monitoring.register_callback(tool, monitoring.events.PY_UNWIND, unwound)
+    monitoring.set_events(tool, monitoring.events.PY_UNWIND)
+
+    def status() -> int:
+        exception = ending[-1] if ending else None
+        if exception is None:
+            return 0
+        if isinstance(exception, SystemExit):
+            code = exception.code
+            return 0 if code is None else code if isinstance(code, int) else 1
+        return 128 + signal.SIGINT if isinstance(exception, KeyboardInterrupt) else 1
+
+    return status
 
 
 def _launch_app(device: str) -> None:
@@ -218,21 +294,20 @@ def _launch_app(device: str) -> None:
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
         faulthandler.enable()
     _app_device = device
-
-    def close_app():
-        # close() ends the process with this status, so an uncaught error must not become 0.
-        app.close(exit_code=int(hasattr(sys, "last_exc")))
-
-    atexit.register(close_app)
+    # close() ends the process itself, with the status it is given.
+    status = _exit_status()
+    atexit.register(lambda: app.close(exit_code=status()))
 
 
-def _check_memory(torch, device: str, simulators: int) -> None:
+def _check_memory(torch, device: str) -> None:
     free, total = torch.cuda.mem_get_info(device)
-    print(f"Isaac Lab on {device}: {free / 2**30:.1f} of {total / 2**30:.1f} GiB free")
-    if free < simulators * _SIMULATOR_BYTES:
+    print(
+        f"Isaac Lab on {device}: {free / 2**30:.1f} of {total / 2**30:.1f} GiB free for this "
+        "simulator. The first evaluation of a run starts a second one."
+    )
+    if free < _SIMULATOR_BYTES:
         warnings.warn(
-            f"Only {free / 2**30:.1f} GiB is free on {device} for {simulators} simulator(s), the "
-            "replay and the networks. Reduce worker or buffer_size, and set "
+            f"Only {free / 2**30:.1f} GiB is free on {device}. Reduce worker or buffer_size, and set "
             "XLA_PYTHON_CLIENT_PREALLOCATE=false so that JAX does not reserve memory up front.",
             stacklevel=2,
         )
@@ -269,7 +344,7 @@ def make_isaaclab_env(
         raise ValueError("share_actor_obs needs both observation groups; drop observation_key")
     if not re.fullmatch(r"cuda:\d+", device):
         raise ValueError(f"Isaac Lab needs a device like 'cuda:0', got {device!r}")
-    _check_versions()
+    _check_installation(jax_arrays)
     _launch_app(device)
 
     # These modules load only inside the running application.
@@ -278,8 +353,8 @@ def make_isaaclab_env(
     from isaaclab.utils.assets import check_file_path
     from isaaclab_tasks.utils.parse_cfg import parse_env_cfg
 
-    # The training process starts first and leaves room for the evaluation process.
-    _check_memory(torch, device, simulators=1 if for_evaluation else 2)
+    _check_cuda(torch, device, jax_arrays)
+    _check_memory(torch, device)
     cfg = parse_env_cfg(env_id, device=device, num_envs=worker_num)
     if not isinstance(cfg, ManagerBasedRLEnvCfg):
         raise ValueError(
@@ -375,8 +450,11 @@ def _serve_evaluation(connection, make_env, options) -> None:
 class IsaacLabEvaluationEnv(VectorizedEnv):
     """Evaluation environment in a process with its own simulator and random generators.
 
-    Observations and actions cross the process boundary in host memory, one transfer per
-    direction and step. Training steps do not pass through here.
+    Results cross the process boundary in host memory. The core reads rewards and flags on the
+    host and gives only the observation for the next action to the policy, so ``jax_arrays`` puts
+    that observation on the device and the rest of a result stays in NumPy. An evaluation step
+    thus costs this process one download (the actions) and one upload (the observation), and the
+    simulator's process one upload and a download per result array. Training does not pass here.
 
     With ``env_info``, the metadata to expect, the process starts at the first use of the
     environment, so a run that never evaluates starts one simulator. Without it, the process
@@ -391,9 +469,12 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
         jax_arrays=False,
         make_env=make_isaaclab_env,
         env_info: EnvInfo | None = None,
+        start_timeout: float = _START_TIMEOUT,
+        reply_timeout: float = _REPLY_TIMEOUT,
         **options,
     ):
         self.jax_arrays = jax_arrays
+        self._start_timeout, self._reply_timeout = start_timeout, reply_timeout
         self._make_env = make_env
         self._options = options
         self._process: Any = None
@@ -414,10 +495,10 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
             name="isaaclab-evaluation",
             daemon=True,
         )
-        self._process.start()
-        connection.close()
         try:
-            env_info, observation = self._receive()
+            with connection:
+                self._process.start()
+            env_info, observation = self._receive(self._start_timeout)
             expected = self._expected or env_info
             differing = {
                 key: (expected[key], env_info[key])
@@ -429,11 +510,11 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
                     "The evaluation environment differs from the training environment "
                     f"(expected, actual): {differing}"
                 )
+            self._obs: Observation = self._delivered(observation)
         except BaseException:
             self.close()
             raise
         self.env_info = env_info
-        self._obs: Observation = self._delivered(observation)
 
     def _ensure_started(self) -> None:
         if self._closed:
@@ -441,27 +522,43 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
         if self._process is None:
             self._start()
 
-    def _receive(self):
+    def _receive(self, timeout: float):
+        """The reply to the last request. Any failure ends the process."""
+        # A dead process wakes this up too, even if something else still holds its connection.
+        if not wait([self._connection, self._process.sentinel], timeout):
+            self._process.kill()  # It would not notice a closed connection either.
+            self.close()
+            raise TimeoutError(f"The evaluation process did not answer within {timeout:g} s")
         try:
+            if not self._connection.poll():
+                raise EOFError
             error, reply = self._connection.recv()
-        except (EOFError, ConnectionResetError) as exc:
-            self._process.join(timeout=5)
-            raise RuntimeError(
-                f"The evaluation process died with exit code {self._process.exitcode}"
-            ) from exc
+        except (EOFError, OSError) as exc:
+            raise self._died() from exc
         if error is not None:
+            self.close()
             raise RuntimeError(f"The evaluation process failed:\n{error}")
         return reply
+
+    def _send(self, method: str, *arguments) -> None:
+        try:
+            self._connection.send((method, arguments))
+        except OSError as exc:
+            raise self._died() from exc
+
+    def _died(self) -> RuntimeError:
+        self.close()
+        return RuntimeError(f"The evaluation process died with exit code {self._process.exitcode}")
 
     def _request(self, method: str, *arguments):
         self._ensure_started()
         if self._in_flight:
             raise RuntimeError(f"{method}() called while a step is in flight")
-        self._connection.send((method, arguments))
-        return self._receive()
+        self._send(method, *arguments)
+        return self._receive(self._reply_timeout)
 
-    def _delivered(self, arrays):
-        return jax.device_put(arrays) if self.jax_arrays else arrays
+    def _delivered(self, observation: Observation) -> Observation:
+        return jax.device_put(observation) if self.jax_arrays else observation
 
     def get_info(self) -> EnvInfo:
         return self.env_info
@@ -478,14 +575,16 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
         self._ensure_started()
         if self._in_flight:
             raise RuntimeError("step() called before collecting the previous result")
-        self._connection.send(("step", (np.asarray(jax.device_get(action)),)))
+        self._send("step", np.asarray(jax.device_get(action)))
         self._in_flight = True
 
     def get_result(self) -> tuple[Observation, Any, Any, Any, dict[str, Any]]:
         if not self._in_flight:
             raise RuntimeError("get_result() called without a preceding step()")
         self._in_flight = False
-        successor, self._obs, reward, terminated, truncated = self._delivered(self._receive())
+        reply = self._receive(self._reply_timeout)
+        successor, observation, reward, terminated, truncated = reply
+        self._obs = self._delivered(observation)
         return successor, reward, terminated, truncated, {}
 
     def log_metrics(
@@ -516,6 +615,8 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
             return
         # The process ends when its connection closes; the simulator needs time to shut down.
         self._connection.close()
+        if self._process.pid is None:  # It could not even start.
+            return
         self._process.join(timeout=30)
         if self._process.is_alive():
             self._process.kill()

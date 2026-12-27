@@ -8,7 +8,7 @@ from collections.abc import Callable
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
-from experiments.cli._env import TORCH_BACKENDS
+from env_builder.backends import TORCH_BACKENDS
 from experiments.cli._loggers import add_logger_args
 from experiments.optimizers import select_optimizer
 from model_builder.model_config import (

@@ -167,10 +167,9 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
         successor = self._selected(observation)
         done = terminated | truncated
         reward = self._array(reward)
-        terminated, truncated = self._array(terminated), self._array(truncated)
+        terminated, truncated = self._array(terminated.bool()), self._array(truncated.bool())
         info = self._snapshot({key: value for key, value in info.items() if key != "log"})
         self._finish_copies()
-        terminated, truncated = self._done_flags(terminated, truncated)
         self._obs = successor
         # Native auto-reset (evaluation) already returned reset observations for done rows.
         if self.env.cfg.auto_reset:

@@ -13,18 +13,26 @@ adapter's output.
 from __future__ import annotations
 
 import json
+import multiprocessing
+import pickle
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import jax
 import numpy as np
 import pytest
 from gymnasium import spaces
 
 from env_builder.env_builder import get_env_builder
 from experiments.cli._validation import parse_runner_args
+from experiments.cli.apex_dpg import APEX_DPG_RUNNER
+from experiments.cli.apex_qnet import APEX_QNET_RUNNER
 from experiments.cli.dpg import DPG_RUNNER
+from experiments.cli.impala import IMPALA_RUNNER
+from experiments.cli.qnet import QNET_RUNNER
 from jaxbl.core.env_info import get_local_env_info
 from jaxbl.core.env_protocols import (
     PreparedEnvSpec,
@@ -63,7 +71,7 @@ class FakeObservationManager:
         self._env = env
         self.active_terms = {name: [name] for name in groups}
         self._group_obs_term_cfgs = {
-            name: [SimpleNamespace(func=func, history_length=0, modifiers=None)]
+            name: [SimpleNamespace(func=func, history_length=0, modifiers=None, noise=None)]
             for name, func in groups.items()
         }
 
@@ -217,8 +225,10 @@ def test_every_returned_row_is_a_real_transition():
         {"history_length": 3},
         {"func": type("ClassTerm", (), {"__call__": lambda self, env: env.position})()},
         {"modifiers": [SimpleNamespace(func=object())]},
+        # Isaac Lab stores the instance of a NoiseModelCfg's class in func; it may hold a bias.
+        {"noise": SimpleNamespace(func=type("Bias", (), {"__call__": lambda self, x: x})())},
     ],
-    ids=["history", "class term", "class modifier"],
+    ids=["history", "class term", "class modifier", "class noise model"],
 )
 def test_observations_that_cannot_be_repeated_are_refused(stateful):
     # Requirement: a combination without the needed terminal observation is blocked.
@@ -226,6 +236,24 @@ def test_observations_that_cannot_be_repeated_are_refused(stateful):
     vars(fake.observation_manager._group_obs_term_cfgs["policy"][0]).update(stateful)
     with pytest.raises(ValueError, match="terminal observation is not available"):
         make_adapter(fake)
+
+
+class CallableString(str):
+    """Isaac Lab's ResolvableString: a function named in a configuration and loaded when called."""
+
+    def __call__(self, value, cfg):
+        return value
+
+
+@pytest.mark.parametrize(
+    "func", [lambda value, cfg: value, CallableString("noise_model:uniform_noise")]
+)
+def test_function_noise_is_allowed(func):
+    # The G1 task draws uniform noise through a plain function, which its configuration names.
+    fake = FakeIsaacEnv()
+    noise = SimpleNamespace(func=func)
+    fake.observation_manager._group_obs_term_cfgs["policy"][0].noise = noise
+    make_adapter(fake)
 
 
 # Requirement: the simulator's reused buffers never change an observation that was handed out.
@@ -353,6 +381,15 @@ def test_close_is_idempotent():
     env.close()
     env.close()
     assert fake.closed == 1
+
+
+def test_close_releases_the_simulator_and_its_observations():
+    fake = FakeIsaacEnv(length=1)
+    env = make_adapter(fake)
+    env.step(np.zeros((3, 1), dtype=np.float32))
+    env.close()
+    assert fake._reset_idx == env._isaaclab_reset_idx  # Isaac Lab's own method is back.
+    assert (env.current_obs(), env._terminal, env._pending) == ({}, None, None)
 
 
 # Requirement: evaluation is isolated from the training environment and its generators, and every
@@ -516,6 +553,133 @@ def test_a_failed_late_start_is_reported_and_not_retried():
         env.reset()
 
 
+def hang(**_):
+    time.sleep(600)
+
+
+def make_hanging_step(**options):
+    env = make_fake_evaluation(**options)
+    env.env.step = hang_on_step
+    return env
+
+
+def hang_on_step(_):
+    time.sleep(600)
+
+
+def test_a_hung_start_times_out_and_ends_the_process():
+    with pytest.raises(TimeoutError, match="did not answer within 0.5 s"):
+        adapter.IsaacLabEvaluationEnv(make_env=hang, start_timeout=0.5)
+    assert multiprocessing.active_children() == []
+
+
+def test_a_hung_step_times_out_and_ends_the_process():
+    env = adapter.IsaacLabEvaluationEnv(
+        make_env=make_hanging_step, reply_timeout=0.5, env_id="Fake", worker_num=3, seed=1
+    )
+    env.step(np.zeros((3, 1), dtype=np.float32))
+    with pytest.raises(TimeoutError, match="did not answer within 0.5 s"):
+        env.get_result()
+    assert multiprocessing.active_children() == []
+    with pytest.raises(RuntimeError, match="is closed"):
+        env.reset()
+
+
+def test_a_process_that_dies_between_steps_is_reported(evaluation):
+    evaluation._process.kill()
+    evaluation._process.join()
+    with pytest.raises(RuntimeError, match="died with exit code -9"):
+        evaluation.step(np.zeros((3, 1), dtype=np.float32))
+        evaluation.get_result()
+
+
+def test_a_start_that_fails_in_the_training_process_leaves_no_process(monkeypatch):
+    def refuse(self, observation):
+        raise MemoryError("no room for the first observation")
+
+    monkeypatch.setattr(adapter.IsaacLabEvaluationEnv, "_delivered", refuse)
+    with pytest.raises(MemoryError, match="no room"):
+        lazy_evaluation().reset()
+    # A function that cannot be sent to the process fails before the process exists.
+    with pytest.raises((AttributeError, pickle.PicklingError), match="local object"):
+        lazy_evaluation(make_env=lambda **_: None).reset()
+    assert multiprocessing.active_children() == []
+
+
+def test_only_the_next_observation_goes_to_the_device():
+    # The core's evaluation loop reads rewards and flags on the host and drops the successor.
+    env = adapter.IsaacLabEvaluationEnv(
+        make_env=make_fake_evaluation, jax_arrays=True, env_id="Fake", worker_num=3, seed=1
+    )
+    try:
+        env.step(np.zeros((3, 1), dtype=np.float32))
+        successor, *results, _ = env.get_result()
+        arrays = [successor["unified_policy"], *results]
+        assert [type(array) for array in arrays] == [np.ndarray] * 4
+        assert isinstance(env.current_obs()["unified_policy"], jax.Array)
+    finally:
+        env.close()
+
+
+# Requirement: Isaac Sim ends the process itself, so the adapter has to hand it the exit status.
+# A failed performance audit raises SystemExit(1), and Isaac Sim must not turn that into 0.
+
+EXIT_SCRIPT = """
+import os, sys, types
+
+
+class App:
+    def close(self, exit_code=0):  # Like SimulationApp.close() with its default fast shutdown.
+        sys.stdout.flush()
+        os._exit(exit_code)
+
+
+class AppLauncher:
+    def __init__(self, **_):
+        self.app = App()
+
+
+for name in ("isaaclab", "isaaclab.app"):
+    sys.modules[name] = types.ModuleType(name)
+sys.modules["isaaclab.app"].AppLauncher = AppLauncher
+from env_builder import isaaclab_env
+
+isaaclab_env._launch_app("cuda:0")
+
+
+def main():
+"""
+
+# The statuses are those of the Python documentation of sys.exit(), and 128 + SIGINT for Ctrl-C.
+EXITS = {
+    "return": 0,
+    "sys.exit()": 0,
+    "sys.exit(0)": 0,
+    "raise SystemExit(1)": 1,
+    "sys.exit(3)": 3,
+    "sys.exit('failed')": 1,
+    "raise ValueError('failed')": 1,
+    "raise KeyboardInterrupt": 130,
+    "try: sys.exit(3)\n    except SystemExit: pass": 0,
+}
+
+
+def test_the_exit_status_survives_isaac_sim():
+    processes = {
+        ending: subprocess.Popen(
+            [sys.executable, "-c", f"{EXIT_SCRIPT}    {ending}\n\nmain()"],
+            cwd=ROOT,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for ending in EXITS
+    }
+    errors = {ending: process.communicate(timeout=120)[1] for ending, process in processes.items()}
+    assert {ending: process.returncode for ending, process in processes.items()} == EXITS
+    assert "failed" in errors["sys.exit('failed')"]
+    assert "ValueError: failed" in errors["raise ValueError('failed')"]
+
+
 def test_prepare_envs_starts_only_the_training_simulator(monkeypatch):
     monkeypatch.setattr(adapter, "make_isaaclab_env", lambda **_: make_adapter())
     builder, _ = get_env_builder("Isaac-Fake-v0", "isaaclab", jax_arrays=True)
@@ -603,6 +767,33 @@ def test_missing_or_other_versions_are_refused(monkeypatch, versions, message):
         adapter.make_isaaclab_env("Isaac-Fake-v0", 2)
 
 
+SUPPORTED = {"isaacsim": "6.0.0.1", "isaaclab": "6.1.14"}
+
+
+def test_another_platform_is_refused(monkeypatch):
+    monkeypatch.setattr(adapter.platform, "machine", lambda: "aarch64")
+    with pytest.raises(RuntimeError, match="needs Linux on x86_64, not Linux on aarch64"):
+        adapter.make_isaaclab_env("Isaac-Fake-v0", 2)
+
+
+def test_jax_arrays_need_a_cuda_build_of_jax(monkeypatch):
+    monkeypatch.setattr(adapter.metadata, "version", SUPPORTED.__getitem__)
+    monkeypatch.setattr(adapter, "find_spec", lambda name: None)
+    adapter._check_installation(jax_arrays=False)
+    with pytest.raises(ImportError, match="JAX with CUDA"):
+        adapter.make_isaaclab_env("Isaac-Fake-v0", 2, jax_arrays=True)
+
+
+def test_a_missing_gpu_is_refused(monkeypatch):
+    devices = SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 1))
+    adapter._check_cuda(devices, "cuda:0", jax_arrays=False)
+    with pytest.raises(RuntimeError, match="1 CUDA device.*cuda:1 does not exist"):
+        adapter._check_cuda(devices, "cuda:1", jax_arrays=False)
+    monkeypatch.setattr(adapter.jax, "default_backend", lambda: "cpu")
+    with pytest.raises(RuntimeError, match="JAX on the GPU, not on cpu"):
+        adapter._check_cuda(devices, "cuda:0", jax_arrays=True)
+
+
 def test_an_unreachable_asset_is_reported():
     scene = SimpleNamespace(
         light=SimpleNamespace(spawn=SimpleNamespace()),
@@ -614,10 +805,11 @@ def test_an_unreachable_asset_is_reported():
 
 
 @pytest.mark.parametrize(("free", "warns"), [(1, True), (15, False)])
-def test_low_memory_warns(recwarn, free, warns):
+def test_low_memory_warns_for_the_one_simulator_that_starts(recwarn, capsys, free, warns):
     memory = SimpleNamespace(mem_get_info=lambda device: (free * 2**30, 16 * 2**30))
-    adapter._check_memory(SimpleNamespace(cuda=memory), "cuda:0", simulators=2)
+    adapter._check_memory(SimpleNamespace(cuda=memory), "cuda:0")
     assert bool(recwarn.list) is warns
+    assert "first evaluation of a run starts a second one" in capsys.readouterr().out
 
 
 # Requirement: Gymnasium and MJLab keep working without Isaac Lab.
@@ -671,6 +863,24 @@ def test_the_command_line_accepts_the_backend():
 def test_the_command_line_refuses_unsupported_combinations(capsys, arguments, message):
     with pytest.raises(SystemExit):
         parse_runner_args(DPG_RUNNER, arguments)
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("runner", "message"),
+    [
+        (QNET_RUNNER, "invalid choice: 'isaaclab'"),  # Q-networks need discrete actions.
+        # The actor-learner runners step host environments and have no backend option.
+        (IMPALA_RUNNER, "unrecognized arguments: --env_backend isaaclab"),
+        (APEX_QNET_RUNNER, "unrecognized arguments: --env_backend isaaclab"),
+        (APEX_DPG_RUNNER, "unrecognized arguments: --env_backend isaaclab"),
+    ],
+    ids=["qnet", "impala", "apex_qnet", "apex_dpg"],
+)
+def test_runners_without_support_refuse_the_backend(capsys, runner, message):
+    arguments = ["--env", "Isaac-Velocity-Flat-G1-v0", "--env_backend", "isaaclab"]
+    with pytest.raises(SystemExit):
+        parse_runner_args(runner, arguments)
     assert message in capsys.readouterr().err
 
 

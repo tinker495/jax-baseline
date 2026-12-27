@@ -12,6 +12,7 @@ from gymnasium import spaces
 from gymnasium.vector.utils import concatenate, iterate
 from gymnasium.wrappers.utils import rescale_box
 
+from env_builder.backends import ENV_BACKENDS, TORCH_BACKENDS
 from env_builder.gym_rendering import GymRenderingWrapper
 from env_builder.metrics import GymEnvMetrics, GymLoggingWrapper
 from env_builder.observations import (
@@ -139,11 +140,6 @@ def get_env_info(env, env_id: str) -> EnvInfo:
     return env.get_info()
 
 
-_ENV_BACKENDS = ("gymnasium", "envpool", "mjlab", "isaaclab")
-# These step all their environments in one batch of torch tensors on the GPU.
-_TORCH_BACKENDS = ("mjlab", "isaaclab")
-
-
 def _close_envs(*envs):
     seen = set()
     for env in envs:
@@ -169,11 +165,11 @@ def get_env_builder(
     reuse_for_eval=False,
     share_actor_obs=False,
 ):
-    if env_backend not in _ENV_BACKENDS:
-        raise ValueError(f"env_backend must be one of {_ENV_BACKENDS}, got {env_backend!r}")
-    if jax_arrays and env_backend not in _TORCH_BACKENDS:
+    if env_backend not in ENV_BACKENDS:
+        raise ValueError(f"env_backend must be one of {ENV_BACKENDS}, got {env_backend!r}")
+    if jax_arrays and env_backend not in TORCH_BACKENDS:
         raise ValueError("jax_arrays requires env_backend='mjlab' or 'isaaclab'")
-    if share_actor_obs and env_backend not in _TORCH_BACKENDS:
+    if share_actor_obs and env_backend not in TORCH_BACKENDS:
         raise ValueError("share_actor_obs requires env_backend='mjlab' or 'isaaclab'")
     if reuse_for_eval and env_backend == "envpool":
         raise ValueError("EnvPool does not support training environment state preservation")
@@ -309,7 +305,7 @@ def get_env_builder(
             raise
 
     def prepare_actor_env(num_workers=1, seed=None, metric_suffixes=None):
-        if env_backend in _TORCH_BACKENDS:
+        if env_backend in TORCH_BACKENDS:
             raise ValueError(
                 f"Actor threads step Gymnasium or EnvPool environments, not {env_backend}"
             )
