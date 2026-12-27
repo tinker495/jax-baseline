@@ -54,13 +54,18 @@ Aim의 experiment와 W&B의 project도 `category`를 사용하므로 같은 카�
   이 환경에서 `1000` 같은 작은 기본값은 매 vector step마다 로깅을 유발한다.
   필요한 관측 해상도를 유지하는 충분한 간격을 선택해 상세 진단과 host 전송이
   매번 발생하지 않도록 한다. 디버깅용 짧은 간격은 실행 override로 지정한다.
-- **학습 일정**: `train_freq`, `gradient_steps`, worker 수와 체크포인팅이 언제 몇 번 학습할지를
+- **학습 일정**: `dpg`·`qnet`에서는 `train_freq`, `gradient_steps`, worker 수와 체크포인팅이 언제 몇 번 학습할지를
   정한다. 한 번에 여러 update를 실행하도록 함께 설계한다.
   환경 상호작용 대비 update 수, actor·target 갱신 주기와 메모리 한도를 확인한다.
   update 비율이 같아도 학습을 모아서 실행하면 행동 정책이 갱신되는 시점은 달라질 수 있다.
   따라서 무조건 많이 모으지 않고 처리량·메모리·학습 성능으로 결정한다.
+  `apex_dpg`·`apex_qnet`은 `gradient_steps`만 받고 `train_freq`와 `max_updates_per_chunk`는 받지
+  않는다. 여기서 `gradient_steps`는 learner 반복 한 번의 update 호출 수이며, 호출마다 따로 JIT를
+  실행한다.
 - **Update chunking**: `max_updates_per_chunk`(기본 32)는 예정된 update 중 몇 개까지 JIT 호출
-  하나에 담을지 정한다. 학습 시점과 총 update 수는 바뀌지 않는다. 값을 키우면 dispatch가 줄지만
+  하나에 담을지 정한다. 학습 시점과 총 update 수는 바뀌지 않는다. 항상 함께 실행하는
+  update group(`gradient_steps` × max(1, `worker` // `train_freq`))은 나누지 못한다. 값이 이보다
+  작으면 chunk는 한 group이 되므로, 메모리를 더 줄이려면 학습 일정을 바꾼다. 값을 키우면 dispatch가 줄지만
   컴파일 시간이 늘고, CPU replay에서는 업로드당 메모리와 PER priority 반환 지연도 커진다.
 - **Replay batching**: 별도 옵션이 없다. CPU replay는 chunk 전체의 minibatch를 한 번에 뽑아
   업로드한다. GPU replay는 JIT 안에서 update마다 minibatch 하나를 뽑고, CPU 환경의 transition은
