@@ -105,8 +105,13 @@ class FlashbaxReplayBuffer:
             else tuple(need.action_shape_or_n)
         )
         self.seed = need.seed
-        self._all_active = np.ones(self.worker_size, dtype=bool)
-        self._not_truncated = np.zeros(self.worker_size, dtype=bool)
+        # Masks of an add that omits them: nothing truncated, every worker active. Device
+        # transitions take the device pair, so that a device rollout uploads nothing.
+        self._host_masks = (
+            np.zeros(self.worker_size, dtype=bool),
+            np.ones(self.worker_size, dtype=bool),
+        )
+        self._device_masks = jax.device_put(self._host_masks, self.device)
         if self.priority is None:
             self.buffer = flashbax.make_item_buffer(
                 max_length=self.max_size,
@@ -307,11 +312,16 @@ class FlashbaxReplayBuffer:
             "nxtobses": dict(nxtobs_t),
             "terminateds": terminated,
         }
+        on_device = any(
+            isinstance(value, jax.Array)
+            for value in jax.tree.leaves((batch, truncated, store_mask))
+        )
+        not_truncated, all_active = self._device_masks if on_device else self._host_masks
         # Dtype casts and reshapes are left to the staging copy or to the compiled add.
         inputs = (
             batch,
-            self._not_truncated if truncated is False else truncated,
-            self._all_active if store_mask is None else store_mask,
+            not_truncated if truncated is False else truncated,
+            all_active if store_mask is None else store_mask,
         )
         for value, spec in zip(jax.tree.leaves(inputs), jax.tree.leaves(self._input_specs)):
             if prod(np.shape(value)) != prod(spec.shape):
