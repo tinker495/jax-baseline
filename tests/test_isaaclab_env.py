@@ -18,6 +18,7 @@ import pickle
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -274,6 +275,80 @@ def test_results_do_not_alias_simulator_buffers(jax_arrays):
     assert np.asarray(result[0]["unified_policy"])[:, 0].tolist() == [1.0, 0.5, 0.0]
     assert np.asarray(result[1]).tolist() == [1.0, 0.5, 0.0]
     assert np.asarray(after["unified_policy"])[:, 0].tolist() == [RESET_POSITION, 0.5, 0.0]
+
+
+# Requirement (AGENTS.md, transfer boundary): no forced synchronization in a step. JAX's stream waits
+# for torch's on the device, through torch.Tensor.__dlpack__(stream=...), so the host never does.
+# from_dlpack(copy=True) crashed real runs, so a copy is always torch's own.
+
+
+class CudaLikeTensor(torch.Tensor):
+    """A CPU tensor that takes the adapter's CUDA paths."""
+
+    is_cuda = property(lambda self: True)
+
+
+class CudaLikeEnv(FakeIsaacEnv):
+    def __init__(self):
+        super().__init__(
+            bound=0.8, groups={"policy": lambda env: env.position.as_subclass(CudaLikeTensor)}
+        )
+
+    def step(self, action):
+        observation, *results, extras = super().step(action)
+        return observation, *(value.as_subclass(CudaLikeTensor) for value in results), extras
+
+
+def test_a_step_hands_copies_to_jax_without_blocking_the_host(monkeypatch):
+    def refuse(*_, **__):
+        raise AssertionError("the host waits for the GPU")
+
+    for owner, name in (
+        (torch.cuda, "current_stream"),
+        (torch.cuda, "synchronize"),
+        (torch.cuda.Stream, "synchronize"),
+        (torch.cuda.Event, "synchronize"),
+        (jax, "block_until_ready"),
+    ):
+        monkeypatch.setattr(owner, name, refuse)
+    imports = []
+    from_dlpack = jax.dlpack.from_dlpack
+
+    def record(tensor, *args, **options):
+        imports.append((tensor, args, options))
+        return from_dlpack(tensor, *args, **options)
+
+    monkeypatch.setattr(jax.dlpack, "from_dlpack", record)
+    fake = CudaLikeEnv()
+    env = make_adapter(fake)
+    imports.clear()
+    env.step(np.array([[1.0], [0.5], [0.0]], dtype=np.float32))
+    successor, reward, terminated, truncated, _ = env.get_result()
+
+    # The terminal and the next observation, the reward and the two flags.
+    assert len(imports) == 5
+    assert all(isinstance(tensor, CudaLikeTensor) for tensor, _, _ in imports)
+    assert all((args, options) == ((), {}) for _, args, options in imports)
+    simulator = {fake.position.data_ptr(), fake.reward.data_ptr()}
+    assert simulator.isdisjoint(tensor.data_ptr() for tensor, _, _ in imports)
+    assert np.asarray(successor["unified_policy"])[:, 0].tolist() == [1.0, 0.5, 0.0]
+    assert np.asarray(reward).tolist() == [1.0, 0.5, 0.0]
+    assert np.asarray(terminated).tolist() == [True, False, False]
+    assert np.asarray(truncated).tolist() == [False] * 3
+
+
+# JAX 0.10.0 read unfinished copies in real training runs; 0.12.2 is the oldest version tested clean.
+
+
+def test_jax_versions_without_a_tested_handoff_are_refused(monkeypatch):
+    monkeypatch.setattr(jax, "__version__", "0.12.1")
+    monkeypatch.setattr(jax, "__version_info__", (0, 12, 1))
+    with pytest.raises(ImportError, match="needs JAX 0.12.2 or later, found 0.12.1"):
+        make_adapter()
+    make_adapter(jax_arrays=False)
+    monkeypatch.setattr(adapter.metadata, "version", SUPPORTED.__getitem__)
+    with pytest.raises(ImportError, match="needs JAX 0.12.2"):  # Before Isaac Sim starts.
+        adapter.make_isaaclab_env("Isaac-Fake-v0", 2, jax_arrays=True)
 
 
 # Requirement: observation groups map to actor and critic inputs explicitly.
@@ -585,6 +660,87 @@ def test_a_hung_step_times_out_and_ends_the_process():
         env.reset()
 
 
+# Requirement (review of #164): the timeout bounds a whole message in both directions. A process that
+# stops in the middle of a reply, or that no longer reads, must not hang the training. The functions
+# below replace the evaluation process's own side of the connection.
+
+
+def send_half(connection, message, timeout=None):
+    data = pickle.dumps(message)
+    connection.sendall(adapter._LENGTH.pack(len(data)) + data[: len(data) // 2])
+    time.sleep(600)
+
+
+def send_a_trickle(connection, message, timeout=None):
+    connection.sendall(adapter._LENGTH.pack(10_000))
+    for _ in range(10_000):  # Every byte comes well within the timeout, the message does not.
+        connection.sendall(b"x")
+        time.sleep(0.05)
+
+
+def send_half_and_die(connection, message, timeout=None):
+    import os
+
+    connection.sendall(adapter._LENGTH.pack(1000) + b"x")
+    # A helper process that survives and keeps the connection open, so its end is not reported.
+    subprocess.Popen(["sleep", "5"], pass_fds=[connection.fileno()])
+    os._exit(4)
+
+
+def make_evaluation_that_breaks(function, replacement, **options):
+    env = make_fake_evaluation(**options)
+    take_step = env.env.step
+
+    def step_and_break(action):
+        setattr(adapter, function, replacement)
+        return take_step(action)
+
+    env.env.step = step_and_break
+    return env
+
+
+def breaking_evaluation(function, replacement):
+    return adapter.IsaacLabEvaluationEnv(
+        make_env=partial(make_evaluation_that_breaks, function, replacement),
+        reply_timeout=0.5,
+        env_id="Fake",
+        worker_num=3,
+        seed=1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("replacement", "error", "message"),
+    [
+        (send_half, TimeoutError, "did not answer within 0.5 s"),
+        (send_a_trickle, TimeoutError, "did not answer within 0.5 s"),
+        (send_half_and_die, RuntimeError, "died with exit code 4"),
+    ],
+)
+def test_an_unfinished_reply_ends_the_process(replacement, error, message):
+    env = breaking_evaluation("_send_message", replacement)
+    step(env, 0.0, 0.0, 0.0)  # Python has already looked up the function that sends this reply.
+    env.step(np.zeros((3, 1), dtype=np.float32))
+    started = time.monotonic()
+    with pytest.raises(error, match=message):
+        env.get_result()
+    assert time.monotonic() - started < 10
+    assert multiprocessing.active_children() == []
+
+
+def test_a_request_that_nobody_reads_times_out_and_ends_the_process():
+    env = breaking_evaluation("_receive_message", hang_on_step)
+    env.step(np.zeros((3, 1), dtype=np.float32))
+    env.get_result()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="did not take a request within 0.5 s"):
+        env.step(np.zeros((3, 10_000_000), dtype=np.float32))  # More than the socket buffers hold.
+    assert time.monotonic() - started < 10
+    assert multiprocessing.active_children() == []
+    with pytest.raises(RuntimeError, match="is closed"):
+        env.reset()
+
+
 def test_a_process_that_dies_between_steps_is_reported(evaluation):
     evaluation._process.kill()
     evaluation._process.join()
@@ -678,6 +834,26 @@ def test_the_exit_status_survives_isaac_sim():
     assert {ending: process.returncode for ending, process in processes.items()} == EXITS
     assert "failed" in errors["sys.exit('failed')"]
     assert "ValueError: failed" in errors["raise ValueError('failed')"]
+
+
+def test_occupied_monitoring_tools_are_reported_before_isaac_sim_starts(monkeypatch):
+    # Python has six tool IDs (0 to 5, documentation of sys.monitoring.use_tool_id). A failure after
+    # the start would leave Isaac Sim without a hook that passes on the exit status.
+    started = []
+    launcher = SimpleNamespace(AppLauncher=lambda **_: started.append(True))
+    monkeypatch.setitem(sys.modules, "isaaclab", SimpleNamespace(app=launcher))
+    monkeypatch.setitem(sys.modules, "isaaclab.app", launcher)
+    free = [number for number in range(6) if sys.monitoring.get_tool(number) is None]
+    for number in free:
+        sys.monitoring.use_tool_id(number, "test")
+    try:
+        with pytest.raises(RuntimeError, match="six sys.monitoring tool IDs"):
+            adapter._launch_app("cuda:0")
+    finally:
+        for number in free:
+            sys.monitoring.free_tool_id(number)
+    assert started == []
+    assert adapter._app_device is None
 
 
 def test_prepare_envs_starts_only_the_training_simulator(monkeypatch):

@@ -11,10 +11,14 @@ import atexit
 import faulthandler
 import inspect
 import multiprocessing
+import pickle
 import platform
 import re
 import signal
+import socket
+import struct
 import sys
+import time
 import traceback
 import warnings
 from collections.abc import Callable
@@ -29,7 +33,7 @@ import numpy as np
 
 from env_builder.metrics import EnvMetrics
 from env_builder.observations import _to_numpy
-from env_builder.torch_env import TorchVectorizedEnv
+from env_builder.torch_env import TorchVectorizedEnv, check_jax_version
 from jaxbl.core.env_protocols import EnvInfo, Observation, VectorizedEnv
 from jaxbl.core.runtime_adapters import MetricLogger
 
@@ -56,8 +60,9 @@ _ROOT_STATE_CACHES = (
     "_root_com_ang_vel_b",
 )
 
-# Assumed, not measured: below this much free memory, starting a simulator warns.
-_SIMULATOR_BYTES = 4 * 2**30
+# Below this much free memory, starting a simulator warns. One G1 simulator with 1,024 environments
+# takes 2.95 GiB (PhysX on CUDA, RTX 4080 SUPER). More environments or contacts take more.
+_SIMULATOR_BYTES = 3 * 2**30
 
 # Seconds. A first start compiles shaders and downloads assets.
 _START_TIMEOUT = 900.0
@@ -134,7 +139,6 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
                 self.env.episode_length_buf, high=int(self.env.max_episode_length)
             )
         self._obs = self._selected(observation)
-        self._finish_copies()
         return self._obs, {}
 
     def step(self, action: Any) -> None:
@@ -148,7 +152,6 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
         current = self._selected(observation)
         reward = self._array(reward)
         terminated, truncated = self._array(terminated.bool()), self._array(truncated.bool())
-        self._finish_copies()
         successor = (
             current
             if self._terminal is None
@@ -225,8 +228,10 @@ def _check_installation(jax_arrays: bool) -> None:
             f"The adapter supports isaacsim {ISAACSIM_SERIES}* with isaaclab {ISAACLAB_VERSION}, "
             f"found isaacsim {isaacsim} with isaaclab {isaaclab}; see {SETUP_GUIDE}"
         )
-    if jax_arrays and not any(map(find_spec, ("jax_cuda12_plugin", "jax_cuda13_plugin"))):
-        raise ImportError(f"jax_arrays needs JAX with CUDA; see {SETUP_GUIDE}")
+    if jax_arrays:
+        check_jax_version()
+        if not any(map(find_spec, ("jax_cuda12_plugin", "jax_cuda13_plugin"))):
+            raise ImportError(f"jax_arrays needs JAX with CUDA; see {SETUP_GUIDE}")
 
 
 def _check_cuda(torch, device: str, jax_arrays: bool) -> None:
@@ -254,7 +259,14 @@ def _exit_status() -> Callable[[], int]:
             ending.append(exception)
 
     monitoring = sys.monitoring
-    tool = next(number for number in range(5, -1, -1) if monitoring.get_tool(number) is None)
+    tool = next(
+        (number for number in range(5, -1, -1) if monitoring.get_tool(number) is None), None
+    )
+    if tool is None:
+        raise RuntimeError(
+            "The Isaac Lab adapter needs one of the six sys.monitoring tool IDs to pass on the exit "
+            "status, and debuggers, profilers or coverage tools use all of them"
+        )
     monitoring.use_tool_id(tool, "isaaclab-exit-status")
     monitoring.register_callback(tool, monitoring.events.PY_UNWIND, unwound)
     monitoring.set_events(tool, monitoring.events.PY_UNWIND)
@@ -280,6 +292,7 @@ def _launch_app(device: str) -> None:
         return
     from isaaclab.app import AppLauncher
 
+    status = _exit_status()  # It can fail, so it comes before the start.
     # Kit parses the runner's arguments as its own, and Isaac installs signal handlers that end
     # the process before the runner can close its logger and environments.
     argv, stdout = sys.argv, sys.stdout
@@ -295,7 +308,6 @@ def _launch_app(device: str) -> None:
         faulthandler.enable()
     _app_device = device
     # close() ends the process itself, with the status it is given.
-    status = _exit_status()
     atexit.register(lambda: app.close(exit_code=status()))
 
 
@@ -424,6 +436,45 @@ class _EvaluationServer:
         return logger.rows
 
 
+_LENGTH = struct.Struct("!Q")
+
+
+def _send_message(connection: socket.socket, message, timeout: float | None = None) -> None:
+    """Send a pickled message behind its length. ``timeout`` bounds the whole message."""
+    data = pickle.dumps(message, pickle.HIGHEST_PROTOCOL)
+    connection.settimeout(timeout)
+    connection.sendall(_LENGTH.pack(len(data)) + data)
+
+
+def _receive_message(connection: socket.socket, timeout: float | None = None, sentinel=None):
+    """Receive one message. ``timeout`` bounds the whole message, not each part of it.
+
+    ``sentinel`` is that of the sending process. Its death ends the wait even if another process
+    still holds its connection.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    sources = [connection] if sentinel is None else [connection, sentinel]
+
+    def read(size: int) -> bytearray:
+        data = bytearray(size)
+        received = 0
+        while received < size:
+            ready = wait(
+                sources, None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
+            if not ready:
+                raise TimeoutError
+            count = connection.recv_into(memoryview(data)[received:]) if connection in ready else 0
+            if not count:
+                raise EOFError
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError
+            received += count
+        return data
+
+    return pickle.loads(read(*_LENGTH.unpack(read(_LENGTH.size))))
+
+
 def _serve_evaluation(connection, make_env, options) -> None:
     """Run the evaluation environment until the training process closes the connection."""
     # Ctrl-C reaches the whole process group; the training process decides when to stop.
@@ -434,14 +485,16 @@ def _serve_evaluation(connection, make_env, options) -> None:
     try:
         env = make_env(**options, for_evaluation=True)
         server = _EvaluationServer(env)
-        connection.send((None, (env.get_info(), env.current_obs())))
+        # No timeouts here: the training process may take any time between two requests, and its
+        # end closes the connection.
+        _send_message(connection, (None, (env.get_info(), env.current_obs())))
         while True:
-            method, arguments = connection.recv()
-            connection.send((None, getattr(server, method)(*arguments)))
+            method, arguments = _receive_message(connection)
+            _send_message(connection, (None, getattr(server, method)(*arguments)))
     except (EOFError, BrokenPipeError, ConnectionResetError):
         pass
     except Exception:
-        connection.send((traceback.format_exc(), None))
+        _send_message(connection, (traceback.format_exc(), None))
     finally:
         if env is not None:
             env.close()
@@ -488,7 +541,7 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
 
     def _start(self) -> None:
         context = multiprocessing.get_context("spawn")
-        self._connection, connection = context.Pipe()
+        self._connection, connection = socket.socketpair()
         self._process = context.Process(
             target=_serve_evaluation,
             args=(connection, self._make_env, self._options),
@@ -524,29 +577,28 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
 
     def _receive(self, timeout: float):
         """The reply to the last request. Any failure ends the process."""
-        # A dead process wakes this up too, even if something else still holds its connection.
-        if not wait([self._connection, self._process.sentinel], timeout):
-            self._process.kill()  # It would not notice a closed connection either.
-            self.close()
-            raise TimeoutError(f"The evaluation process did not answer within {timeout:g} s")
         try:
-            if not self._connection.poll():
-                raise EOFError
-            error, reply = self._connection.recv()
+            error, reply = _receive_message(self._connection, timeout, self._process.sentinel)
         except (EOFError, OSError) as exc:
-            raise self._died() from exc
+            raise self._lost(exc, f"did not answer within {timeout:g} s") from exc
         if error is not None:
             self.close()
             raise RuntimeError(f"The evaluation process failed:\n{error}")
         return reply
 
     def _send(self, method: str, *arguments) -> None:
+        timeout = self._reply_timeout
         try:
-            self._connection.send((method, arguments))
+            _send_message(self._connection, (method, arguments), timeout)
         except OSError as exc:
-            raise self._died() from exc
+            raise self._lost(exc, f"did not take a request within {timeout:g} s") from exc
 
-    def _died(self) -> RuntimeError:
+    def _lost(self, exc: Exception, hung: str) -> Exception:
+        """End the process after a failed exchange and say whether it hung or died."""
+        if isinstance(exc, TimeoutError):
+            self._process.kill()  # It would not notice a closed connection.
+            self.close()
+            return TimeoutError(f"The evaluation process {hung}")
         self.close()
         return RuntimeError(f"The evaluation process died with exit code {self._process.exitcode}")
 

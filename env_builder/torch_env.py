@@ -34,6 +34,19 @@ def _merge_reset_rows(successor, current, terminated, truncated, xp=jnp):
 
 _merge_reset_rows_compiled = jax.jit(_merge_reset_rows)
 
+# With jax 0.10.0 the import in TorchVectorizedEnv._array() let the reward normalizer read copies
+# that were not finished (reward_scale became inf or NaN). 0.12.2 is the oldest version tested clean.
+_MIN_JAX = (0, 12, 2)
+
+
+def check_jax_version() -> None:
+    """Refuse JAX versions that are not known to wait for torch's copies."""
+    if jax.__version_info__ < _MIN_JAX:
+        raise ImportError(
+            f"jax_arrays needs JAX {'.'.join(map(str, _MIN_JAX))} or later, found {jax.__version__}: "
+            "an older version can read simulator results before torch has written them"
+        )
+
 
 class TorchVectorizedEnv(VectorizedEnv):
     """Copies, observation roles and metrics shared by the torch simulator adapters.
@@ -49,6 +62,8 @@ class TorchVectorizedEnv(VectorizedEnv):
     def __init__(
         self, env, torch, *, observation_key=None, jax_arrays=False, share_actor_obs=False
     ):
+        if jax_arrays:
+            check_jax_version()
         self.env = env
         self._torch = torch
         self.jax_arrays = jax_arrays
@@ -56,7 +71,6 @@ class TorchVectorizedEnv(VectorizedEnv):
         self._no_autoreset = jnp.zeros(self.worker_num, dtype=bool) if jax_arrays else None
         self._observation_key = observation_key
         self._share_actor_obs = share_actor_obs
-        self._unsynced_device = None
         self._obs: Observation = {}
         self._pending: tuple[Observation, Array, Array, Array, dict[str, Any]] | None = None
         self._metrics = EnvMetrics(array_converter=_to_numpy)
@@ -94,21 +108,16 @@ class TorchVectorizedEnv(VectorizedEnv):
         if not self.jax_arrays:
             return _to_numpy(value).copy()
         if isinstance(value, self._torch.Tensor):
-            # Copy on the producer stream before the simulator reuses its mutable buffers. The
-            # import is zero-copy; _finish_copies() must run before any JAX op reads the buffer.
+            # Copy on torch's stream, because the simulator reuses its buffers. The import does not
+            # copy and does not block the host: from_dlpack() passes a stream of JAX's to
+            # torch.Tensor.__dlpack__(stream=...), which makes that stream wait, on the device, for
+            # an event on torch's current stream. device_of() makes that the stream of the clone's
+            # GPU. Do not let JAX copy instead: from_dlpack(copy=True) crashes the process (SIGSEGV
+            # with jax 0.12.2 and torch 2.11.0+cu128).
             clone = value.detach().clone(memory_format=self._torch.contiguous_format)
-            if clone.is_cuda:
-                self._unsynced_device = clone.device
-            return jax.dlpack.from_dlpack(clone)
+            with self._torch.cuda.device_of(clone):
+                return jax.dlpack.from_dlpack(clone)
         return jnp.array(value, copy=True)
-
-    def _finish_copies(self) -> None:
-        # JAX consumers do not reliably wait for a busy torch stream behind a DLPack import:
-        # with a copy still queued, the reward normalizer read garbage (reward_scale inf/NaN).
-        # One stream sync after all of a step's copies, before JAX reads any of them.
-        if self._unsynced_device is not None:
-            self._torch.cuda.current_stream(self._unsynced_device).synchronize()
-            self._unsynced_device = None
 
     def _with_done_rows(self, observation, done_rows, terminated, truncated) -> Observation:
         """``observation`` with the rows of finished episodes taken from ``done_rows``."""

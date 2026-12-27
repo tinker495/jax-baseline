@@ -68,7 +68,6 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
         observation, info = self.env.reset(seed=seed)
         self._obs = self._selected(observation)
         info = self._snapshot({key: value for key, value in info.items() if key != "log"})
-        self._finish_copies()
         return self._obs, info
 
     @property
@@ -169,7 +168,6 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
         reward = self._array(reward)
         terminated, truncated = self._array(terminated.bool()), self._array(truncated.bool())
         info = self._snapshot({key: value for key, value in info.items() if key != "log"})
-        self._finish_copies()
         self._obs = successor
         # Native auto-reset (evaluation) already returned reset observations for done rows.
         if self.env.cfg.auto_reset:
@@ -180,7 +178,6 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
             current, reset_info = self.env.reset(env_ids=done_ids)
             self._record_metrics(reset_info["log"])
             current = self._selected(current)
-            self._finish_copies()
             # A partial reset may recompute noisy observations, so only the reset rows change.
             self._obs = self._with_done_rows(successor, current, terminated, truncated)
         self._pending = successor, reward, terminated, truncated, info
