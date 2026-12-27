@@ -13,7 +13,7 @@ base:
   # Upstream evaluates 50 episodes every 100k env steps.
   eval_num: 10
   eval_eps: 50
-  # Bulk updates: every 32 env steps, 32 updates in one compiled scan (UTD stays 1).
+  # Grouped updates: every 32 env steps, 32 updates in one compiled scan (UTD stays 1).
   # Upstream updates once per env step; the policy here acts up to 32 updates stale.
   train_freq: 32
   gradient_steps: 32

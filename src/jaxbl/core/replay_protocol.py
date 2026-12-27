@@ -5,7 +5,6 @@ Algorithm-family code depends on these minimal callable seams instead of naming
 a storage backend.
 """
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -72,16 +71,23 @@ class PrioritizedReplayBuffer(ReplayBuffer, Protocol):
 
 @runtime_checkable
 class DeviceReplayBuffer(ReplayBuffer, Protocol):
-    """Device-resident replay supporting fused compiled add/sample/priority steps."""
+    """Device-resident replay supporting fused compiled add/sample/priority steps.
+
+    ``add`` may hold host transitions back to insert several at once. Reading ``state`` or
+    calling ``flush`` inserts them, so batching never changes what a reader sees.
+    """
 
     state: Any
     _key: Any
     _pending: Any
 
+    def flush(self) -> None:
+        ...
+
     def require_sampleable(self, beta: float) -> None:
         ...
 
-    def compile_batch_sizes(self, batch_sizes: Iterable[int], beta: float = 0.4) -> None:
+    def peek(self, batch_size: int, beta: float = 0.4) -> dict[str, Any]:
         ...
 
     def prepare_add(

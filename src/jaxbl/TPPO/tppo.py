@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
-from jaxbl.core.bulk_training import SCAN_UNROLL
+from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
 from jaxbl.math.param_updates import add_shared_critic_grad

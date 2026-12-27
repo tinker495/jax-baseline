@@ -3,25 +3,32 @@
 Centralises replay sampling, reward normalization, PER priority updates, and metric/histogram logging
 behind a single training-lifecycle object. Algorithms keep their JIT-compiled
 tuple returns and translate them into a lifecycle result on the Python side via
-`_train_on_batch`. Every update program but the scheduled resets is compiled before the
-first update that can need it. Environment rollout and the checkpoint training pulse live
-in `jaxbl.core.rollout`.
+`_train_chunk`. With a device replay, one compiled call (`_update_from_replay`) draws,
+trains on and reprioritises a minibatch per update. Every update program but the scheduled
+resets is compiled before the first update that can need it. Environment rollout and the
+checkpoint training pulse live in `jaxbl.core.rollout`.
 """
 
 from dataclasses import dataclass, field, replace
+from functools import partial
 
 import jax
+import jax.numpy as jnp
 
-from jaxbl.core.bulk_training import (
-    bulk_chunk_schedule,
-    bulk_chunk_sizes,
+from jaxbl.core.replay_batching import (
     host_priority_values,
     prepare_replay_batch,
-    rehearsal,
     resize_batch,
-    uses_bulk_pulse,
+    update_from_replay,
+    zeros_like_outputs,
 )
 from jaxbl.core.replay_protocol import DeviceReplayBuffer
+from jaxbl.core.update_schedule import (
+    SCAN_UNROLL,
+    rehearsal,
+    update_chunk_sizes,
+    update_chunks,
+)
 
 
 @dataclass(frozen=True)
@@ -98,6 +105,34 @@ class QNetTrainingLifecycle:
         self.agent = agent
         # Return horizons whose update programs are compiled.
         self._compiled_horizons: set[int] = set()
+        self._compiled_replay_update = jax.jit(
+            self._update_from_replay, static_argnums=4, donate_argnums=(1,)
+        )
+
+    def _update_from_replay(self, learner, replay_state, replay_key, reward_stats, plan):
+        agent = self.agent
+
+        def update(carry, _, flags):
+            def train(learner, batch):
+                *learner, (loss, target, priorities, metrics, histograms) = agent._update(
+                    *learner, batch, **dict(flags)
+                )
+                return tuple(learner), priorities, (loss, target, metrics, histograms)
+
+            return update_from_replay(
+                carry, train, agent=agent, obs_stats=None, reward_stats=reward_stats
+            )
+
+        carry = learner, replay_state, replay_key
+        outputs = []
+        for flags, repeats in plan:
+            carry, output = jax.lax.scan(
+                partial(update, flags=flags), carry, length=repeats, unroll=SCAN_UNROLL
+            )
+            outputs.append(output)
+        return *carry, jax.tree.map(
+            lambda *values: jnp.mean(jnp.concatenate(values), axis=0), *outputs
+        )
 
     def train(self, steps, gradient_steps, logger_run=None, log_interval=None):
         if gradient_steps <= 0:
@@ -106,11 +141,7 @@ class QNetTrainingLifecycle:
         interval = self.agent.log_interval if log_interval is None else log_interval
         # Same gate as _log_report, decided once per pulse before any update runs.
         log_due = bool(logger_run and steps - self.agent._last_log_step >= interval)
-        chunk_sizes = (
-            bulk_chunk_schedule(self.agent, gradient_steps)
-            if uses_bulk_pulse(self.agent)
-            else (None,) * gradient_steps
-        )
+        chunk_sizes = update_chunks(self.agent, gradient_steps)
         last = len(chunk_sizes) - 1
         report = self.agent._aggregate_train_reports(
             [
@@ -123,14 +154,15 @@ class QNetTrainingLifecycle:
         return report.loss
 
     def _train_one_chunk(self, chunk_size, diagnostics, collect_diagnostics):
-        """Train on one replay sample; ``None`` stands for a single update outside bulk mode.
+        """Train one compiled chunk of updates.
 
-        Bulk mode is a throughput path: one replay sample is split into mini-updates,
-        then PER priorities are written back once for the sampled chunk.
+        A host replay gives one sample per chunk, which is split into minibatches and whose
+        priorities are written back once. A device replay gives one sample per update.
         """
         agent = self.agent
+        on_device = isinstance(agent.replay_buffer, DeviceReplayBuffer)
         first = agent.train_steps_count + 1
-        agent.train_steps_count += chunk_size or 1
+        agent.train_steps_count += chunk_size
         reset_period = agent._reset_period
         contexts = [
             QNetTrainContext(
@@ -141,59 +173,99 @@ class QNetTrainingLifecycle:
             )
             for step in range(first, agent.train_steps_count + 1)
         ]
-        data = agent._sample_batch(len(contexts) * agent.batch_size)
-        horizon = agent._return_horizon(first)
+        # A device replay anneals the return per update, so its longest one sets the program.
+        longest = (
+            max(range(first, agent.train_steps_count + 1), key=agent._return_horizon)
+            if on_device
+            else first
+        )
+        horizon = agent._return_horizon(longest)
+        data = None if on_device else agent._sample_batch(chunk_size * agent.batch_size)
         if horizon not in self._compiled_horizons:
             # After the first update, only the annealed horizon of BBF brings in new programs.
-            self._compile_updates(data, first)
+            self._compile_updates(data, longest)
             self._compiled_horizons.add(horizon)
+        if on_device:
+            return agent._train_from_replay(contexts, self._run_from_replay).report
         data = self._prepare_batch(data, chunk_size)
-        result = self._run_update(data, contexts, chunk_size)
+        result = self._train_chunk(data, contexts)
         self._update_priorities(data, result)
         return result.report
 
-    def _run_update(self, data, contexts, chunk_size):
-        return self._normalise_train_result(
-            self.agent._train_on_batch(data, contexts[0])
-            if chunk_size is None
-            else self.agent._train_on_bulk(data, contexts)
+    def _train_chunk(self, data, contexts):
+        return self._normalise_train_result(self.agent._train_chunk(data, contexts))
+
+    def _replay_inputs(self):
+        agent = self.agent
+        return (
+            (agent._train_state, agent._train_key, agent._update_count),
+            agent.replay_buffer.state,
+            agent.replay_buffer._key,
+            None if agent.reward_normalizer is None else agent.reward_normalizer.stats,
+        )
+
+    def _run_from_replay(self, contexts):
+        agent, replay = self.agent, self.agent.replay_buffer
+        (
+            (agent._train_state, agent._train_key, agent._update_count),
+            replay.state,
+            replay._key,
+            outputs,
+        ) = self._compiled_replay_update(*self._replay_inputs(), agent._update_plan(contexts))
+        return self._replay_result(outputs, contexts)
+
+    def _compile_from_replay(self, contexts):
+        """Stand in for ``_run_from_replay``: compile the call, which would consume the replay."""
+        lowered = self._compiled_replay_update.lower(
+            *self._replay_inputs(), self.agent._update_plan(contexts)
+        )
+        lowered.compile()
+        outputs = zeros_like_outputs(lowered.out_info[-1], self.agent._update_count.sharding)
+        return self._replay_result(outputs, contexts)
+
+    def _replay_result(self, outputs, contexts):
+        loss, target, metrics, histograms = outputs
+        return QNetTrainResult.from_values(
+            loss, target, None, metrics, histograms, update_count=len(contexts)
         )
 
     def _compile_updates(self, data, first_update):
-        """Rehearse, on a replay sample, every program that updates from ``first_update`` can run.
+        """Compile every program that updates from ``first_update`` on can run.
+
+        Updates of a host replay are rehearsed on ``data``; ``None`` stands for a device replay.
 
         Pulses vary in length, so the first use of a chunk size can come at any point of the
         run, long after warmup.
         """
         agent = self.agent
-        chunk_sizes = bulk_chunk_sizes(agent) if uses_bulk_pulse(agent) else (None,)
-        if isinstance(agent.replay_buffer, DeviceReplayBuffer):
-            agent.replay_buffer.compile_batch_sizes(
-                [(chunk_size or 1) * agent.batch_size for chunk_size in chunk_sizes],
-                *((agent.prioritized_replay_beta0,) if agent.prioritized_replay else ()),
+        if data is None:
+            agent.replay_buffer.require_sampleable(agent.prioritized_replay_beta0)
+
+        def rehearse(chunk_size, context):
+            contexts = [context] * chunk_size
+            if data is None:
+                return agent._train_from_replay(contexts, self._compile_from_replay).report
+            batch = self._prepare_batch(
+                resize_batch(data, chunk_size * agent.batch_size), chunk_size
             )
+            return self._train_chunk(batch, contexts).report
+
         with rehearsal(agent):
             for diagnostics in (False, True):
-                for chunk_size in chunk_sizes:
-                    updates = chunk_size or 1
-                    batch = self._prepare_batch(
-                        resize_batch(data, updates * agent.batch_size), chunk_size
-                    )
+                for chunk_size in update_chunk_sizes(agent):
                     context = QNetTrainContext(first_update, diagnostics)
-                    report = self._run_update(batch, [context] * updates, chunk_size).report
-                    last = report
+                    report = last = rehearse(chunk_size, context)
                     if diagnostics:
-                        context = replace(context, collect_diagnostics=True)
-                        last = self._run_update(batch, [context] * updates, chunk_size).report
+                        last = rehearse(chunk_size, replace(context, collect_diagnostics=True))
                 # The last report of a logged pulse can carry metrics that the others lack.
                 agent._aggregate_train_reports([report, report, last])
 
-    def _prepare_batch(self, data, chunk_size=None):
+    def _prepare_batch(self, data, chunk_size):
         return prepare_replay_batch(
             data,
             chunk_size=chunk_size,
             batch_size=self.agent.batch_size,
-            flat=self.agent.flat_bulk_batches,
+            flat=self.agent.flat_chunks,
             rewards=self.agent.reward_normalizer,
         )
 
@@ -203,7 +275,7 @@ class QNetTrainingLifecycle:
         if isinstance(result, QNetTrainReport):
             return QNetTrainResult(report=result)
         raise TypeError(
-            "_train_on_batch must return QNetTrainResult "
+            "_train_chunk must return QNetTrainResult "
             f"or QNetTrainReport, got {type(result).__name__}"
         )
 
@@ -217,14 +289,13 @@ class QNetTrainingLifecycle:
             raise KeyError("PER priority update requires sampled data to include 'indexes'")
         if result.replay_priorities is None:
             raise ValueError(
-                "_train_on_batch must return QNetTrainResult with replay_priorities "
+                "_train_chunk must return QNetTrainResult with replay_priorities "
                 "when prioritized_replay is enabled"
             )
 
-        priorities = result.replay_priorities
-        if not isinstance(data["indexes"], jax.Array):
-            priorities = host_priority_values(priorities)
-        self.agent.replay_buffer.update_priorities(data["indexes"], priorities)
+        self.agent.replay_buffer.update_priorities(
+            data["indexes"], host_priority_values(result.replay_priorities)
+        )
 
     def _log_report(self, report, steps, logger_run, log_interval):
         interval = self.agent.log_interval if log_interval is None else log_interval

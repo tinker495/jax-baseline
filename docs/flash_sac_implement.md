@@ -140,14 +140,14 @@ The speed comes from how each step is executed:
 - **Compiled hot paths:**
   - Action selection, updates, reward normalization and replay batch preparation are each one compiled call.
   - Transfers between host and device are explicit; `--strict_transfers` of the [performance audit](../.agents/skills/perf-audit/SKILL.md) fails on any implicit one.
-- **Bulk updates** (`train_freq` and `gradient_steps` both 32): 32 updates run as one compiled scan every 32 env steps, keeping one update per env step.
+- **Update chunking** (`train_freq` and `gradient_steps` both 32): 32 updates run as one compiled scan every 32 env steps, keeping one update per env step.
   - The acting policy can be up to 32 updates behind, where upstream updates after every step.
 - **Host-simulated envs:**
   - Actions are computed on the CPU backend from a mirror of the policy parameters. The mirror refreshes only when the parameters change. Under WSL2 this took 0.25 ms per step, against 2.0 ms for the GPU round trip.
   - Reward-normalizer records are queued and applied in one upload when the statistics are next read.
 - **Device-simulated envs (mjlab):**
   - Observations reach JAX through DLPack without a host copy.
-  - The flashbax GPU replay fuses sample → batch preparation → updates into one call, and record → episode statistics → add into another.
+  - The flashbax GPU replay fuses a scan over sample → batch preparation → update into one call, with a fresh minibatch for every update, and record → episode statistics → add into another.
   - The update pulse is dispatched after the action and before the simulator step, so it overlaps the simulator. The replay rows and the reward normalizer it reads lag by one vector step.
   - Metrics are logged every 100 vector steps (`log_interval: 102400`).
 - **Persistent compilation cache** (`~/.cache/jaxbl/xla`): repeated runs skip recompiling the update step.

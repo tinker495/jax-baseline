@@ -1,19 +1,20 @@
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from functools import partial
+from itertools import groupby
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import optax
 
-from jaxbl.core.bulk_training import SCAN_UNROLL
 from jaxbl.core.replay_protocol import (
     PriorityNeed,
     SelfPredictionReplayNeed,
     require_replay_factory,
 )
-from jaxbl.DQN.base_class import Q_Network_Family
+from jaxbl.core.update_schedule import SCAN_UNROLL
+from jaxbl.DQN.base_class import Q_Network_Family, device_update_count
 from jaxbl.DQN.training import QNetTrainResult
 from jaxbl.math.distributional import (
     MunchausenSpec,
@@ -80,8 +81,7 @@ def scan_with_resets(body, carry, xs, resets):
 
 class SPR(Q_Network_Family):
     _run_name = "SPR"
-    supports_bulk_training = True
-    flat_bulk_batches = True
+    flat_chunks = True
     _uses_rng = True
     # Share of fresh weights a reset mixes in outside the Q-head, which it fully redraws.
     _reset_share = 0.2
@@ -245,10 +245,7 @@ class SPR(Q_Network_Family):
         # `_train_step` scans every batch_size slice of `data` as its own update.
         return data["actions"].shape[0] // self.batch_size
 
-    def _train_on_batch(self, data, context):
-        return self._train_on_bulk(data, (context,))
-
-    def _train_on_bulk(self, data, contexts):
+    def _train_chunk(self, data, contexts):
         # One call runs the whole chunk: schedule from its first update, probe on its last.
         first, last = contexts[0], contexts[-1]
         if last.collect_diagnostics:
@@ -267,11 +264,47 @@ class SPR(Q_Network_Family):
         )
         if last.collect_diagnostics:
             result.report.metrics.update(
-                self._compiled_action_churn(
-                    online_before, target_before, self.params, self.target_params, data["obses"]
+                self._action_churn_metrics(
+                    online_before, target_before, data["obses"], len(contexts)
                 )
             )
         return result
+
+    def _train_from_replay(self, contexts, run):
+        if not contexts[-1].collect_diagnostics:
+            return run(contexts)
+        # Probe on the first minibatch of the chunk, as with a host replay.
+        batch = self.replay_buffer.peek(self.batch_size, self.prioritized_replay_beta0)
+        online_before, target_before = self.params, self.target_params
+        result = run(contexts)
+        result.report.metrics.update(
+            self._action_churn_metrics(online_before, target_before, batch["obses"], len(contexts))
+        )
+        return result
+
+    def _update_plan(self, contexts):
+        # Every update is its own `_train_step` call here, so a reset is always on index 0. The
+        # longest return of the chunk bounds all of them and keeps its updates in one program.
+        horizon = max(self._return_horizon(context.train_steps_count) for context in contexts)
+        return tuple(
+            (
+                (
+                    ("diagnostics", contexts[0].diagnostics),
+                    ("resets", (0,) if reset else ()),
+                    ("horizon", horizon),
+                ),
+                len(tuple(updates)),
+            )
+            for reset, updates in groupby(contexts, key=lambda context: context.reset)
+        )
+
+    def _action_churn_metrics(self, online_before, target_before, obses, updates):
+        return {
+            **self._compiled_action_churn(
+                online_before, target_before, self.params, self.target_params, obses
+            ),
+            "loss/action_churn_updates_spanned": device_update_count(updates),
+        }
 
     def _action_churn(self, online_before, target_before, online_after, target_after, obses):
         """Greedy-action drift across one train call, on the first 32 sampled observations."""
@@ -285,9 +318,6 @@ class SPR(Q_Network_Family):
             "loss/online_action_churn": jnp.mean(online_before != online_after),
             "loss/target_action_churn": jnp.mean(target_before != target_after),
             "loss/online_target_action_agreement": jnp.mean(online_after == target_after),
-            "loss/action_churn_updates_spanned": jnp.asarray(
-                next(iter(obses.values())).shape[0] // self.batch_size
-            ),
         }
 
     def _image_augmentation(self, obs, key):
@@ -548,10 +578,10 @@ class SPR(Q_Network_Family):
         actions = jnp.swapaxes(actions, 0, 1)
         filled = jnp.swapaxes(filled, 0, 1)
         target_projection = jnp.swapaxes(target_projection, 0, 1)
+        # Unrolled in full: as a loop, its stacked residuals become copies of several MB inside
+        # XLA's recorded CUDA graphs, and re-addressing those can crash in libcuda (#161).
         _, current_features = jax.lax.scan(
-            body,
-            initial_features,
-            actions,
+            body, initial_features, actions, unroll=self.prediction_depth
         )
         current_projection = jax.vmap(self.projection, in_axes=(None, None, 1), out_axes=1)(
             params, key, current_features

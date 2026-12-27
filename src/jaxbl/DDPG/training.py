@@ -2,33 +2,35 @@
 
 Owns replay sampling, SIMBA/reward normalization, PER priority updates, and metric
 logging. Algorithm subclasses only provide `_train_state` and the pure update
-`_train_step`; the base class compiles single (`_train_on_batch`) and bulk
-(`_train_on_bulk`) updates. The host owns the update schedule: every update runs a
-compiled variant specialised on static flags (actor update, reset, diagnostics), and
-diagnostics are computed only for pulses whose report will be logged. Every variant but
-the reset is compiled before the first update. Environment rollout and the checkpoint
-training pulse live in `jaxbl.core.rollout`.
+`_train_step`; the base class compiles chunks of it (`_train_chunk`) for minibatches that a
+host replay sampled together. With a device replay, one compiled call
+(`_update_from_replay`) draws, trains on and reprioritises a minibatch per update. The
+host owns the update schedule: every update runs a compiled variant specialised on static
+flags (actor update, reset, diagnostics), and diagnostics are computed only for pulses
+whose report will be logged. Every variant but the reset is compiled before the
+first update. Environment rollout and the checkpoint training pulse live in `jaxbl.core.rollout`.
 """
 
 from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
-from jaxbl.core.bulk_training import (
-    _prepare_batch,
-    bulk_chunk_schedule,
-    bulk_chunk_sizes,
-    chunk_phases,
+from jaxbl.core.replay_batching import (
     host_priority_values,
     prepare_replay_batch,
-    rehearsal,
     resize_batch,
-    uses_bulk_pulse,
+    update_from_replay,
+    zeros_like_outputs,
 )
 from jaxbl.core.replay_protocol import DeviceReplayBuffer
 from jaxbl.core.rollout_stats import device_episode_step
+from jaxbl.core.update_schedule import (
+    chunk_phases,
+    rehearsal,
+    update_chunk_sizes,
+    update_chunks,
+)
 
 
 @dataclass
@@ -55,37 +57,30 @@ class DPGTrainingLifecycle:
         self.agent = agent
         self._updates_compiled = False
         self._compiled_replay_update = jax.jit(
-            self._update_from_replay, static_argnums=(5, 6), donate_argnums=(1,)
+            self._update_from_replay, static_argnums=5, donate_argnums=(1,)
         )
         self._compiled_record_step = jax.jit(
             self._record_device_step, static_argnums=5, donate_argnums=(0, 1)
         )
 
-    def _update_from_replay(
-        self, carry, replay_state, replay_key, obs_stats, reward_stats, plan, chunk_size
-    ):
+    def _update_from_replay(self, learner, replay_state, replay_key, obs_stats, reward_stats, plan):
         agent = self.agent
-        replay = agent.replay_buffer
-        replay_key, data = replay._sample(
-            replay_state,
-            replay_key,
-            chunk_size * agent.batch_size,
-            agent.prioritized_replay_beta0,
+
+        def update(carry, _, flags):
+            def train(learner, batch):
+                learner, (priorities, metrics, counts) = agent._counted_update(
+                    learner, batch, flags
+                )
+                return learner, priorities, (None, metrics, counts)
+
+            return update_from_replay(
+                carry, train, agent=agent, obs_stats=obs_stats, reward_stats=reward_stats
+            )
+
+        carry, (_, metrics, counts) = agent._planned_updates(
+            (learner, replay_state, replay_key), None, plan, update
         )
-        batch = _prepare_batch(
-            {name: value for name, value in data.items() if name != "indexes"},
-            obs_stats,
-            reward_stats,
-            chunk_size=chunk_size,
-            batch_size=agent.batch_size,
-            flat=False,
-            obs_apply=agent.obs_rms.apply if agent.obs_rms_norm else None,
-            reward_apply=None if agent.reward_normalizer is None else agent.reward_normalizer.apply,
-        )
-        carry, outputs = agent._planned_updates(carry, batch, plan)
-        if agent.prioritized_replay:
-            replay_state = replay._update_priorities(replay_state, data["indexes"], outputs[0])
-        return carry, replay_state, replay_key, outputs
+        return *carry, (metrics, counts)
 
     def _record_device_step(
         self,
@@ -159,67 +154,55 @@ class DPGTrainingLifecycle:
         # One decision per pulse, before running: diagnostics only when the report is logged.
         interval = self.agent.log_interval if log_interval is None else log_interval
         diagnostics = bool(logger_run) and steps - self.agent._last_log_step >= interval
-        if uses_bulk_pulse(self.agent):
-            report = self._train_bulk_pulse(gradient_steps, diagnostics)
-        else:
-            report = self.agent._aggregate_train_reports(
-                [self._train_one_batch(diagnostics) for _ in range(gradient_steps)]
-            )
+        report = self._train_pulse(gradient_steps, diagnostics)
         if diagnostics:
             self._log_report(report, steps, logger_run)
         return report.loss
 
-    def _train_bulk_pulse(self, gradient_steps, diagnostics):
-        """Run chunked bulk updates.
+    def _train_pulse(self, gradient_steps, diagnostics):
+        """Run the updates in compiled chunks.
 
-        Bulk mode is a throughput path: one replay sample is split into mini-updates,
-        then PER priorities are written back once for the sampled chunk.
+        A host replay gives one sample per chunk, which is split into minibatches and whose
+        priorities are written back once. A device replay gives one sample per update.
         """
         reports = []
-        for chunk_size in bulk_chunk_schedule(self.agent, gradient_steps):
-            report = self._train_one_bulk_chunk(chunk_size, diagnostics)
+        for chunk_size in update_chunks(self.agent, gradient_steps):
+            report = self._train_one_chunk(chunk_size, diagnostics)
             # Priorities are already written back; drop them so a long pulse does not hold them.
             reports.append(replace(report, new_priorities=None))
         return self.agent._aggregate_train_reports(reports)
 
     # The host train_steps_count schedules the static update flags (and logging/checkpoints);
     # the device counter carried through the compiled update mirrors it for in-jit use.
-    def _train_one_bulk_chunk(self, chunk_size, diagnostics):
+    def _train_from_replay(self, chunk_size, diagnostics):
+        """Run a chunk of any length, one update included, inside one call."""
+        agent, replay = self.agent, self.agent.replay_buffer
+        if not self._updates_compiled:
+            replay.require_sampleable(agent.prioritized_replay_beta0)
+            self._compile_replay_updates()
+        plan = agent._update_plan(
+            self._chunk_flags(agent.train_steps_count, chunk_size, diagnostics)
+        )
+        agent.train_steps_count += chunk_size
+        (
+            (agent._train_state, agent._train_key, agent._update_count),
+            replay.state,
+            replay._key,
+            outputs,
+        ) = self._compiled_replay_update(*self._replay_inputs(), plan)
+        return DPGTrainReport(*outputs)
+
+    def _train_one_chunk(self, chunk_size, diagnostics):
+        if isinstance(self.agent.replay_buffer, DeviceReplayBuffer):
+            return self._train_from_replay(chunk_size, diagnostics)
         flags = self._chunk_flags(self.agent.train_steps_count, chunk_size, diagnostics)
         plan = self.agent._update_plan(flags)
         self.agent.train_steps_count += chunk_size
-        replay = self.agent.replay_buffer
-        if isinstance(replay, DeviceReplayBuffer):
-            if not self._updates_compiled:
-                replay.require_sampleable(self.agent.prioritized_replay_beta0)
-                self._compile_replay_updates()
-            (
-                (
-                    self.agent._train_state,
-                    self.agent._train_key,
-                    self.agent._update_count,
-                ),
-                replay.state,
-                replay._key,
-                (priorities, metrics, counts),
-            ) = self._compiled_replay_update(*self._replay_inputs(), plan, chunk_size)
-            return DPGTrainReport(metrics, counts, priorities)
         data = self._sample_batch(chunk_size * self.agent.batch_size)
         if not self._updates_compiled:
-            self._compile_updates(data, bulk_chunk_sizes(self.agent))
+            self._compile_updates(data)
         data = self._prepare_batch(data, chunk_size)
-        report = self.agent._train_on_bulk(data, plan)
-        self._update_priorities(data, report)
-        return report
-
-    def _train_one_batch(self, diagnostics):
-        (flags,) = self._chunk_flags(self.agent.train_steps_count, 1, diagnostics)
-        self.agent.train_steps_count += 1
-        data = self._sample_batch(self.agent.batch_size)
-        if not self._updates_compiled:
-            self._compile_updates(data, (None,))
-        data = self._prepare_batch(data)
-        report = self.agent._train_on_batch(data, flags)
+        report = self.agent._train_chunk(data, plan)
         self._update_priorities(data, report)
         return report
 
@@ -239,22 +222,17 @@ class DPGTrainingLifecycle:
 
     # Pulses vary in length and start anywhere in the actor schedule, so the first use of a
     # program can come at any point of the run. All of them are compiled before the first update.
-    def _compile_updates(self, data, chunk_sizes):
-        """Rehearse the updates on a replay sample; ``None`` stands for a single update."""
+    def _compile_updates(self, data):
+        """Rehearse the updates on a host replay sample."""
         agent = self.agent
         with rehearsal(agent):
             for diagnostics in (False, True):
-                for chunk_size in chunk_sizes:
-                    updates = 1 if chunk_size is None else chunk_size
+                for chunk_size in update_chunk_sizes(agent):
                     batch = self._prepare_batch(
-                        resize_batch(data, updates * agent.batch_size), chunk_size
+                        resize_batch(data, chunk_size * agent.batch_size), chunk_size
                     )
-                    for flags in self._reachable_flags(updates, diagnostics):
-                        report = (
-                            agent._train_on_batch(batch, flags[0])
-                            if chunk_size is None
-                            else agent._train_on_bulk(batch, agent._update_plan(flags))
-                        )
+                    for flags in self._reachable_flags(chunk_size, diagnostics):
+                        report = agent._train_chunk(batch, agent._update_plan(flags))
                 agent._aggregate_train_reports([report, report])
         self._updates_compiled = True
 
@@ -266,18 +244,12 @@ class DPGTrainingLifecycle:
         agent = self.agent
         inputs = self._replay_inputs()
         for diagnostics in (False, True):
-            for chunk_size in bulk_chunk_sizes(agent):
+            for chunk_size in update_chunk_sizes(agent):
                 for flags in self._reachable_flags(chunk_size, diagnostics):
-                    lowered = self._compiled_replay_update.lower(
-                        *inputs, agent._update_plan(flags), chunk_size
-                    )
+                    lowered = self._compiled_replay_update.lower(*inputs, agent._update_plan(flags))
                     lowered.compile()
-            _, _, _, (_, metrics, counts) = lowered.out_info
             report = DPGTrainReport(
-                *jax.device_put(
-                    jax.tree.map(lambda leaf: np.zeros(leaf.shape, leaf.dtype), (metrics, counts)),
-                    agent._update_count.sharding,
-                )
+                *zeros_like_outputs(lowered.out_info[-1], agent._update_count.sharding)
             )
             agent._aggregate_train_reports([report, report])
         self._updates_compiled = True
@@ -301,7 +273,7 @@ class DPGTrainingLifecycle:
             )
         return self.agent.replay_buffer.sample(batch_size)
 
-    def _prepare_batch(self, data, chunk_size=None):
+    def _prepare_batch(self, data, chunk_size):
         return prepare_replay_batch(
             data,
             chunk_size=chunk_size,
@@ -313,10 +285,9 @@ class DPGTrainingLifecycle:
     def _update_priorities(self, data, report):
         if not self.agent.prioritized_replay:
             return
-        priorities = report.new_priorities
-        if not isinstance(data["indexes"], jax.Array):
-            priorities = host_priority_values(priorities)
-        self.agent.replay_buffer.update_priorities(data["indexes"], priorities)
+        self.agent.replay_buffer.update_priorities(
+            data["indexes"], host_priority_values(report.new_priorities)
+        )
 
     def _log_report(self, report, steps, logger_run):
         self.agent._last_log_step = steps

@@ -21,6 +21,7 @@ read back off ``self``. ``ctx.logger_run`` is valid only inside the session's
 
 from dataclasses import dataclass, field
 
+from jaxbl.core.replay_protocol import DeviceReplayBuffer
 from jaxbl.core.rollout import RolloutEngine
 from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.core.runtime_adapters import LoggerRun, NoOpLogger, make_progress
@@ -124,3 +125,5 @@ def off_policy_loop(agent, ctx):
         engine.learn_vectorized_env_checkpointing(ctx.pbar, log_interval=ctx.log_interval)
     else:
         engine.learn_vectorized_env(ctx.pbar, log_interval=ctx.log_interval)
+    if isinstance(agent.replay_buffer, DeviceReplayBuffer):
+        agent.replay_buffer.flush()

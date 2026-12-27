@@ -111,7 +111,7 @@ def parse_runner_args(
         "mini_batch",
         "train_freq",
         "gradient_steps",
-        "max_bulk_updates_per_pulse",
+        "max_updates_per_chunk",
         "update_freq",
         "sample_size",
         "epoch_num",

@@ -75,22 +75,22 @@ DQN·C51·QRDQN·IQN·FQF·SPR·BBF 및 HL-Gauss 변형에 적용한다.
 | `fraction_entropy`, `fraction_width_min/max`                                   | FQF fraction 분포의 entropy와 구간 폭 범위. 기존 `fqf_loss`, `tau` histogram도 유지한다.                                                          |
 | `total_loss`, `weighted_rprloss`                                               | SPR·BBF의 실제 `qloss + spr_weight * rprloss`와 가중 representation 항. Raw `rprloss`도 유지한다.                                                 |
 | `online_action_churn`, `target_action_churn`, `online_target_action_agreement` | SPR·BBF의 학습 전후 greedy action 변화율과 학습 후 online/target 일치율.                                                                          |
-| `action_churn_updates_spanned`                                                 | Churn 측정 전후 사이의 실제 optimizer update 수. Bulk chunk 크기에 따른 측정 구간 차이를 표시한다.                                                |
+| `action_churn_updates_spanned`                                                 | Churn 측정 전후 사이의 실제 optimizer update 수. Update chunk 크기에 따른 측정 구간 차이를 표시한다.                                              |
 
 XQC·FlashSAC의 categorical CE/KL/entropy/edge 통계는 `loss/criticN/`에 기록하고,
 support clipping은 `loss/`에 기록한다. 기존 `target_stds`는 target 분위수 내부 표준편차의
 평균이며 새 `target_std`와 다르다. 기존 FQF `targets`의 평균 방식도 유지한다.
 
-SPR·BBF의 action 지표는 로그가 필요한 마지막 update 또는 bulk chunk에서만 측정한다.
+SPR·BBF의 action 지표는 로그가 필요한 마지막 update chunk에서만 측정한다.
 동일한 replay 관측 최대 32개와 고정 진단 키를 사용하고 학습용 RNG는 소비하지 않는다.
-Logger가 없거나 로그 주기가 아니면 추가 forward를 실행하지 않는다. Churn은 해당 update 또는
+Logger가 없거나 로그 주기가 아니면 추가 forward를 실행하지 않는다. Churn은 해당
 chunk 전후의 변화이며 서로 다른 로그 시점의 action 변화율은 아니다.
 
 ## PER와 optimizer
 
 PER 활성화 시 learner가 replay에 전달하는 priority의 `loss/priority_mean/max/p95`와
 실제 loss에 적용한 weight의 `loss/is_weight_mean/min/max/ess`를 기록한다.
-Weight는 update마다 해당 minibatch의 최댓값으로 나누므로, 단일·bulk update와 replay 위치에 관계없이 최댓값이 1이다.
+Weight는 update마다 해당 minibatch의 최댓값으로 나누므로, chunk 크기와 replay 위치에 관계없이 최댓값이 1이다.
 APE-X는 이 지표를 기록하지 않으며, 버퍼 전체의 최소 priority를 기준으로 정규화한다.
 `ESS = sum(w)^2 / sum(w^2)`는 현재 배치의 weight 통계다. 버퍼 전체의 다양성을 뜻하지 않는다.
 `loss/unweighted_loss`는 importance weight를 적용하기 전의 동일한 critic loss다.
@@ -111,6 +111,6 @@ reset을 따른다. Experiment factory는 자동으로 계측한다. 직접 주�
 사용할 수 있으며, 계측이 필요하면 `track_optimizer`로 감싼다. 내부 optimizer state는
 `OptimizerMetricsState.inner_state`에 보관한다.
 
-DPG·QNET bulk 로그의 std, min/max, p95는 **update별 통계를 평균한 값**이다.
+DPG·QNET 로그의 std, min/max, p95는 **update별 통계를 평균한 값**이다.
 여러 배치의 원소를 합쳐 다시 구한 std나 p95가 아니다. Parameter reduction과 percentile에는
 계산 비용이 있으며 지표 추가가 학습 처리량을 유지한다고 보장하지 않는다.

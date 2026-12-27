@@ -26,7 +26,6 @@ from dataclasses import dataclass, field
 import jax
 import numpy as np
 
-from jaxbl.core.bulk_training import update_group_iters
 from jaxbl.core.env_protocols import (
     VectorizedEnv,
     batch_observation,
@@ -41,6 +40,7 @@ from jaxbl.core.rollout_stats import (
     device_episode_step,
 )
 from jaxbl.core.runtime_adapters import MetricLogger
+from jaxbl.core.update_schedule import update_group_iters
 
 
 @dataclass(frozen=True)
