@@ -2,7 +2,8 @@
 
 Runs a runner of ``experiments/cli`` unchanged and reports its steady-state throughput, peak
 device memory and compiles. Options add a check for implicit transfers, the call sites of the
-explicit ones and a profiled window of the training loop. From the repository root:
+explicit ones and a profiled window of the training loop. The report ends with known problems that
+its numbers show. From the repository root:
 
     uv run python .agents/skills/perf-audit/scripts/perf_audit.py qnet --algo DQN \
         --env CartPole-v1 --steps 5000 --learning_starts 1000 --log_interval 500 \
@@ -30,7 +31,7 @@ from argparse import ArgumentParser, ArgumentTypeError
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,14 @@ from experiments.cli import _common  # noqa: E402, F401
 from experiments.cli import _run  # noqa: E402
 import jax  # noqa: E402
 import jaxlib  # noqa: E402
+from audit_diagnostics import (  # noqa: E402
+    JSON_SCHEMA_VERSION,
+    annotate,
+    observation_bytes,
+    print_diagnostics,
+    print_timeline,
+)
+from audit_trace import WINDOW, compiled_matmuls, summarize  # noqa: E402
 from jax.profiler import ProfileData, TraceAnnotation  # noqa: E402
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family  # noqa: E402
 from jaxbl.core.rollout_stats import DeviceEpisodeReports, TrainingProgress  # noqa: E402
@@ -54,8 +63,6 @@ from jaxbl.core.sebulba import Actor  # noqa: E402
 # isort: on
 
 RUNNERS = ("qnet", "dpg", "pg", "impala", "apex_qnet", "apex_dpg")
-# Raised whenever a key of the report of ``--json`` changes its meaning or disappears.
-JSON_SCHEMA_VERSION = 1
 
 # Updating the aggregate also overwrites every direction, so it has to be restored first.
 _TRANSFER_GUARDS = (
@@ -73,199 +80,6 @@ _COMPILE_EVENTS = {
     _BACKEND_COMPILE_EVENT,
 }
 _CACHE_HIT_EVENT = "/jax/compilation_cache/cache_hits"
-
-# Spans the profiled window on the thread that trains.
-_WINDOW = "perf_audit.window"
-# Event names of jaxlib 0.12.2, the same on CPUs and GPUs: one event for each execution of a
-# compiled function, one for each JAX array that the host reads, including the wait for it, and
-# one for each call of a jitted function from Python.
-_DISPATCH = "CommonPjRtLoadedExecutable::ExecuteHelperOnSingleDevice"
-_HOST_READ = "np.asarray(jax.Array)"
-_JIT_CALL = "PjitFunction("
-_TOP = 8
-
-Span = tuple[float, float]
-
-
-# --- Trace summary ------------------------------------------------------------------------------
-
-
-@dataclass
-class Spans:
-    """Events of one kind: how many started in the window, and when they ran inside it."""
-
-    count: int = 0
-    bytes: int = 0
-    clipped: list[Span] = field(default_factory=list)
-
-    @property
-    def seconds(self) -> float:
-        return sum(end - start for start, end in self.clipped) / 1e9
-
-    @property
-    def covered_seconds(self) -> float:
-        """Time with at least one of the events; events that overlap count once."""
-        covered = 0.0
-        last_end = float("-inf")
-        for start, end in sorted(self.clipped):
-            covered += max(0.0, end - max(start, last_end))
-            last_end = max(last_end, end)
-        return covered / 1e9
-
-
-@dataclass(frozen=True)
-class TraceSummary:
-    """Totals of one profiled window."""
-
-    seconds: float
-    dispatches: Spans
-    host_reads: Spans
-    # Memory copies on the GPU by direction, and its kernels.
-    copies: dict[str, Spans]
-    kernels: Spans
-    # Calls of each jitted function from Python, and the device operations of its module.
-    jit_calls: dict[str, Spans]
-    modules: dict[str, Spans]
-    # Other events of the threads that call JAX. They nest, so their times overlap.
-    host_operations: dict[str, Spans]
-
-    def report(self) -> dict[str, Any]:
-        """The totals under the keys of the JSON report."""
-        gpu = None
-        if self.kernels.count or any(copy.count for copy in self.copies.values()):
-            gpu = {
-                "copies": {
-                    kind: {"count": copy.count, "bytes": copy.bytes, "seconds": copy.seconds}
-                    for kind, copy in self.copies.items()
-                },
-                "active_fraction": self.kernels.covered_seconds / self.seconds,
-                "kernels": self.kernels.count,
-            }
-        functions = [
-            {
-                "function": name,
-                "device_seconds": self.modules.get(name, Spans()).covered_seconds,
-                "calls": self.jit_calls.get(name, Spans()).count,
-                "host_seconds": self.jit_calls.get(name, Spans()).seconds,
-            }
-            for name in self.modules.keys() | self.jit_calls.keys()
-        ]
-        operations = [
-            {"operation": name, "count": spans.count, "seconds": spans.covered_seconds}
-            for name, spans in self.host_operations.items()
-        ]
-        return {
-            "seconds": self.seconds,
-            "gpu": gpu,
-            "dispatches": self.dispatches.count,
-            "host_reads": {
-                "count": self.host_reads.count,
-                "blocked_seconds": self.host_reads.seconds,
-            },
-            "top_functions": sorted(
-                functions, key=lambda item: (-item["device_seconds"], item["function"])
-            )[:_TOP],
-            "top_host_operations": sorted(
-                operations, key=lambda item: (-item["seconds"], item["operation"])
-            )[:_TOP],
-        }
-
-
-def summarize(data: ProfileData) -> TraceSummary:
-    """Reduce a trace to its window.
-
-    An event counts if it starts in the window. Its time counts as far as it overlaps the window,
-    so an event that crosses the start adds time without adding to the count.
-    """
-    # Raised inside jaxlib when the statistics of an event are read.
-    warnings.filterwarnings("ignore", "builtin type event_stats", DeprecationWarning)
-    host = [
-        list(line.events)
-        for plane in data.planes
-        if plane.name == "/host:CPU"
-        for line in plane.lines
-    ]
-    # A machine with a GPU has such a plane on the CPU backend too, without any lines.
-    device = [
-        event
-        for plane in data.planes
-        if plane.name.startswith("/device:GPU:")
-        for line in plane.lines
-        for event in line.events
-    ]
-    [(start, end)] = [
-        (event.start_ns, event.end_ns)
-        for events in host
-        for event in events
-        if event.name == _WINDOW
-    ]
-
-    def add(spans: Spans, event, size: int = 0) -> None:
-        if start <= event.start_ns < end:
-            spans.count += 1
-            spans.bytes += size
-        clipped = max(event.start_ns, start), min(event.end_ns, end)
-        if clipped[0] < clipped[1]:
-            spans.clipped.append(clipped)
-
-    dispatches, host_reads, kernels = Spans(), Spans(), Spans()
-    copies = {kind: Spans() for kind in ("H2D", "D2H", "D2D")}
-    jit_calls: dict[str, Spans] = defaultdict(Spans)
-    modules: dict[str, Spans] = defaultdict(Spans)
-    operations: dict[str, Spans] = defaultdict(Spans)
-
-    for event in device:
-        stats = dict(event.stats)
-        if "kernel_details" in stats:
-            add(kernels, event)
-            if "hlo_module" in stats:
-                add(modules[_function(stats["hlo_module"])], event)
-        elif "memcpy_details" in stats:
-            # Such as "kind_src:pinned kind_dst:device size:84 dest:0 async:1".
-            details = dict(item.split(":") for item in stats["memcpy_details"].split())
-            kind = event.name.removeprefix("Memcpy")
-            add(copies.setdefault(kind, Spans()), event, int(details["size"]))
-
-    for events in host:
-        calls_jax = any(
-            event.name.startswith(_JIT_CALL) or event.name in (_DISPATCH, _HOST_READ)
-            for event in events
-        )
-        # The end of the last call of each function: a call can nest an event of the same name.
-        last_call: dict[str, float] = {}
-        for event in sorted(events, key=lambda event: (event.start_ns, -event.end_ns)):
-            name = event.name
-            if event.end_ns < start or event.start_ns >= end or name == _WINDOW:
-                continue
-            if name.startswith(_JIT_CALL):
-                function = name.removeprefix(_JIT_CALL).removesuffix(")")
-                if event.start_ns >= last_call.get(function, start - 1):
-                    add(jit_calls[function], event)
-                    last_call[function] = event.end_ns
-            elif name == _DISPATCH:
-                add(dispatches, event)
-            elif name == _HOST_READ:
-                add(host_reads, event)
-            elif calls_jax:
-                add(operations[name], event)
-            elif "hlo_module" in (stats := dict(event.stats)):
-                # The CPU backend runs the operations of a module on threads of its own.
-                add(modules[_function(stats["hlo_module"])], event)
-
-    return TraceSummary(
-        seconds=(end - start) / 1e9,
-        dispatches=dispatches,
-        host_reads=host_reads,
-        copies=copies,
-        kernels=kernels,
-        jit_calls=jit_calls,
-        modules=modules,
-        host_operations=operations,
-    )
-
-
-def _function(module: str) -> str:
-    return module.removeprefix("jit_")
 
 
 # --- Call sites of explicit transfers -----------------------------------------------------------
@@ -408,6 +222,7 @@ class Options:
     strict_transfers: bool
     strict_compiles: bool
     trace_transfers: bool
+    check_precision: bool
     window: tuple[int, int] | None
     profile_dir: Path
 
@@ -446,6 +261,9 @@ class Audit:
         self._steady_start: Mark | None = None
         self._end: Mark | None = None
         self._memory: dict[str, int] | None = None
+        self._matmul_precision: dict[str, Any] | None = None
+        # Shapes by name, for one env.
+        self._observation_space: dict[str, list[int]] = {}
 
         # The profiler session and the annotation of the window, while it is open.
         self._recording: tuple[jax.profiler.ProfileSession, TraceAnnotation] | None = None
@@ -472,6 +290,7 @@ class Audit:
             learn = type(agent).learn
 
             def audited_learn(agent, *args, **kwargs):
+                self._observation_space = agent.observation_space
                 with self._guarded_transfers(), self._traced_transfers():
                     return learn(agent, *args, **kwargs)
 
@@ -614,6 +433,17 @@ class Audit:
         jax.config.update("jax_explain_cache_misses", self._explain_cache_misses)
         # None on CPUs.
         self._memory = jax.local_devices()[0].memory_stats()
+        requested = jax.config.values["jax_default_matmul_precision"]
+        if self._options.check_precision or requested is not None:
+            # The programs are gone once the run has returned.
+            self._matmul_precision = {
+                "requested": requested,
+                "compiled": compiled_matmuls(
+                    module
+                    for program in jax.local_devices()[0].client.live_executables()
+                    for module in program.hlo_modules()
+                ),
+            }
 
     def _open_window(self) -> None:
         jax.block_until_ready(jax.live_arrays())
@@ -625,7 +455,7 @@ class Audit:
         options.host_tracer_level = 1
         session = jax.profiler.ProfileSession(profiler_options=options).start()
         # An annotation that is created before the session starts is never recorded.
-        annotation = TraceAnnotation(_WINDOW)
+        annotation = TraceAnnotation(WINDOW)
         annotation.__enter__()
         self._recording = session, annotation
         self._window_marks = [before, self._mark()]
@@ -708,11 +538,16 @@ class Audit:
                 "limit_bytes": self._memory["bytes_limit"],
             }
         results = {
+            "env_info": {
+                "observation_space": self._observation_space,
+                "observation_bytes": observation_bytes(self._observation_space),
+            },
             "loop_seconds": end.time - begin.time,
             "steady_state": steady,
             "memory": memory,
             "profile": self._profile(),
             "explicit_transfers": self._explicit_transfers(begin, start, end),
+            "matmul_precision": self._matmul_precision,
         }
         return results, failures
 
@@ -745,6 +580,9 @@ class Audit:
         events = self._compile_events[start.compile_events : end.compile_events]
         compiled = [event for event in events if event.name == _BACKEND_COMPILE_EVENT]
         first = {event.function: event for event in reversed(compiled)}
+        seconds: dict[str, float] = defaultdict(float)
+        for event in events:
+            seconds[_jitted_name(event.function)] += event.seconds
         return {
             "count": len(compiled),
             "cache_hits": sum(event.name == _CACHE_HIT_EVENT for event in events),
@@ -753,6 +591,7 @@ class Audit:
                 {
                     "function": function,
                     "count": count,
+                    "seconds": seconds[_jitted_name(function)],
                     "first_env_steps": first[function].env_steps,
                     "first_update_steps": first[function].update_steps,
                 }
@@ -818,6 +657,11 @@ class Audit:
         }
 
 
+def _jitted_name(function: str) -> str:
+    """JAX traces ``f``, but lowers and compiles ``jit(f)``."""
+    return function.removeprefix("jit(").removesuffix(")")
+
+
 class AuditedBar:
     """The progress bar of a run that tells the audit about every iteration."""
 
@@ -851,6 +695,8 @@ def print_report(results: dict[str, Any]) -> None:
             f"  warmup       : {steady['warmup_seconds']:.2f} s, "
             f"{_describe_compiles(steady['warmup_compiles'])}"
         )
+        for item in steady["top_compile_functions"][:3]:
+            print(f"    {item['seconds']:8.2f} s  {item['function']} x{item['count']}")
         if steady["updates_per_second"] is None:
             print("  steady state : only the profiled window, which is slower; train longer")
         else:
@@ -877,6 +723,9 @@ def print_report(results: dict[str, Any]) -> None:
         _print_profile(results["profile"])
     if results["explicit_transfers"] is not None:
         _print_transfers(results["explicit_transfers"])
+    if results["matmul_precision"] is not None:
+        _print_matmuls(results["matmul_precision"])
+    print_diagnostics(results)
 
 
 def _print_profile(profile: dict[str, Any]) -> None:
@@ -896,6 +745,7 @@ def _print_profile(profile: dict[str, Any]) -> None:
         busy = gpu["active_fraction"]
         print(f"  GPU active   : {busy:.1%} of the window, idle {1 - busy:.1%}")
         print(f"  GPU kernels  : {_density(gpu['kernels'], profile)}")
+        print_timeline(gpu["timeline"], profile["update_steps"])
     elif jax.default_backend() == "cpu":
         print("  GPU          : the CPU backend has no copies, kernels or duty cycle to report")
     else:
@@ -931,6 +781,16 @@ def _print_transfers(transfers: dict[str, Any]) -> None:
         print(
             f"  {item['direction']:4} {item['calls']:8d} {item['arrays']:9d} "
             f"{item['bytes'] / 2**10:12.1f}  {item['site']}"
+        )
+
+
+def _print_matmuls(precision: dict[str, Any]) -> None:
+    requested = precision["requested"] or "JAX's default"
+    print(f"\nCompiled matrix products, requested precision {requested}")
+    for item in precision["compiled"]:
+        print(
+            f"  {item['count']:5d} x {item['operand_type']:<5} at {item['operand_precision']:<8} "
+            f"{item['function']}"
         )
 
 
@@ -983,6 +843,12 @@ def main(argv: list[str] | None = None) -> int:
         "calls and bytes, in the profiled window or else the steady state; slows every call down",
     )
     parser.add_argument(
+        "--check_precision",
+        action="store_true",
+        help="after training, list the operand types and precision of the compiled matrix "
+        "products; always on with --matmul_precision",
+    )
+    parser.add_argument(
         "--profile_steps",
         type=parse_window,
         metavar="START:END",
@@ -1006,6 +872,7 @@ def main(argv: list[str] | None = None) -> int:
             strict_transfers=args.strict_transfers,
             strict_compiles=args.strict_compiles,
             trace_transfers=args.trace_transfers,
+            check_precision=args.check_precision,
             window=args.profile_steps,
             profile_dir=args.profile_dir,
         )
@@ -1013,26 +880,27 @@ def main(argv: list[str] | None = None) -> int:
     audit.install()
     run(runner_argv)
     results, failures = audit.report()
-    print_report(results)
+    report = {
+        "schema_version": JSON_SCHEMA_VERSION,
+        "runner": args.runner,
+        "runner_args": runner_argv,
+        "strict_transfers": args.strict_transfers,
+        "strict_compiles": args.strict_compiles,
+        "environment": {
+            "backend": jax.default_backend(),
+            "device": jax.local_devices()[0].device_kind,
+            "jax": jax.__version__,
+            "jaxlib": jaxlib.__version__,
+            "python": platform.python_version(),
+        },
+        "failures": failures,
+        **results,
+    }
+    annotate(report)
+    print_report(report)
     for failure in failures:
         print(f"FAILED {failure}", file=sys.stderr)
     if args.json is not None:
-        report = {
-            "schema_version": JSON_SCHEMA_VERSION,
-            "runner": args.runner,
-            "runner_args": runner_argv,
-            "strict_transfers": args.strict_transfers,
-            "strict_compiles": args.strict_compiles,
-            "environment": {
-                "backend": jax.default_backend(),
-                "device": jax.local_devices()[0].device_kind,
-                "jax": jax.__version__,
-                "jaxlib": jaxlib.__version__,
-                "python": platform.python_version(),
-            },
-            "failures": failures,
-            **results,
-        }
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
         print(f"\nJSON report    : {args.json}")
