@@ -377,29 +377,69 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
 
     Observations and actions cross the process boundary in host memory, one transfer per
     direction and step. Training steps do not pass through here.
+
+    With ``env_info``, the metadata to expect, the process starts at the first use of the
+    environment, so a run that never evaluates starts one simulator. Without it, the process
+    starts at once.
     """
 
     env_info: EnvInfo
 
-    def __init__(self, *, jax_arrays=False, make_env=make_isaaclab_env, **options):
+    def __init__(
+        self,
+        *,
+        jax_arrays=False,
+        make_env=make_isaaclab_env,
+        env_info: EnvInfo | None = None,
+        **options,
+    ):
         self.jax_arrays = jax_arrays
+        self._make_env = make_env
+        self._options = options
+        self._process: Any = None
         self._in_flight = False
+        self._closed = False
+        self._expected = env_info
+        if env_info is None:
+            self._start()
+        else:
+            self.env_info = env_info
+
+    def _start(self) -> None:
         context = multiprocessing.get_context("spawn")
         self._connection, connection = context.Pipe()
         self._process = context.Process(
             target=_serve_evaluation,
-            args=(connection, make_env, options),
+            args=(connection, self._make_env, self._options),
             name="isaaclab-evaluation",
             daemon=True,
         )
         self._process.start()
         connection.close()
         try:
-            self.env_info, observation = self._receive()
+            env_info, observation = self._receive()
+            expected = self._expected or env_info
+            differing = {
+                key: (expected[key], env_info[key])
+                for key in ("env_id", "worker_num", "observation_space", "action_size")
+                if expected[key] != env_info[key]
+            }
+            if differing:
+                raise RuntimeError(
+                    "The evaluation environment differs from the training environment "
+                    f"(expected, actual): {differing}"
+                )
         except BaseException:
             self.close()
             raise
+        self.env_info = env_info
         self._obs: Observation = self._delivered(observation)
+
+    def _ensure_started(self) -> None:
+        if self._closed:
+            raise RuntimeError("The evaluation environment is closed")
+        if self._process is None:
+            self._start()
 
     def _receive(self):
         try:
@@ -414,6 +454,7 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
         return reply
 
     def _request(self, method: str, *arguments):
+        self._ensure_started()
         if self._in_flight:
             raise RuntimeError(f"{method}() called while a step is in flight")
         self._connection.send((method, arguments))
@@ -426,6 +467,7 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
         return self.env_info
 
     def current_obs(self) -> Observation:
+        self._ensure_started()
         return self._obs
 
     def reset(self, *, seed: int | None = None) -> tuple[Observation, dict[str, Any]]:
@@ -433,6 +475,7 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
         return self._obs, {}
 
     def step(self, action: Any) -> None:
+        self._ensure_started()
         if self._in_flight:
             raise RuntimeError("step() called before collecting the previous result")
         self._connection.send(("step", (np.asarray(jax.device_get(action)),)))
@@ -455,7 +498,7 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
         flush: bool = True,
     ) -> None:
         del active
-        if flush:
+        if flush and self._process is not None:
             for key, value, step in self._request("metrics", steps, namespace):
                 logger.log_metric(key, value, step)
 
@@ -468,6 +511,9 @@ class IsaacLabEvaluationEnv(VectorizedEnv):
         return np.zeros(terminateds.shape, dtype=bool)
 
     def close(self) -> None:
+        self._closed = True
+        if self._process is None:
+            return
         # The process ends when its connection closes; the simulator needs time to shut down.
         self._connection.close()
         self._process.join(timeout=30)

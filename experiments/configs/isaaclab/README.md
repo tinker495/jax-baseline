@@ -120,6 +120,12 @@ Other groups are refused unless you select one. `--env_share_actor_obs` matches 
 
 Evaluation runs in a second process with its own simulator and random generators, seeded with the training seed + 1. One process can hold only one simulation, and PhysX does not expose the contact solver state that an exact restore would need, so `--env_reuse_for_eval` is refused. The cost is the memory and startup time of a second simulator, and one host round trip per evaluation step. Training steps are not affected.
 
+The second simulator starts at the first evaluation and then stays until the run ends:
+
+- **Periodic evaluation** (`--eval_num` above 0) first evaluates at step 0, so a second simulator that does not fit into memory stops the run before training.
+- **`--eval_num 0 --skip_test`** never starts it. Such a run, for example a performance audit, uses one simulator.
+- **`--eval_num 0` alone** starts it only for the final test, so a failure to start appears after training.
+
 ## Differences from FlashSAC's Wrapper
 
 | Item                      | FlashSAC                                             | This repository                                |

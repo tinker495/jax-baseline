@@ -275,12 +275,16 @@ def get_env_builder(
         seed_env(env, seed)
         return GymLoggingWrapper(env, env_id=env_name, seed=seed, is_atari=env_type == "atari_env")
 
-    def make_eval_env(num_workers, seed):
+    def make_eval_env(num_workers, seed, training_info):
         if env_backend == "isaaclab":
             from env_builder.isaaclab_env import IsaacLabEvaluationEnv
 
+            # Only the seed differs, and knowing the rest lets the simulator start when needed.
+            runtime = {**training_info["runtime"], "seed": seed}
             return IsaacLabEvaluationEnv(
-                jax_arrays=jax_arrays, **isaaclab_options(num_workers, seed)
+                jax_arrays=jax_arrays,
+                env_info={**training_info, "runtime": runtime},
+                **isaaclab_options(num_workers, seed),
             )
         return env_builder(
             num_workers,
@@ -293,11 +297,12 @@ def get_env_builder(
         env = eval_env = None
         try:
             env = env_builder(num_workers, seed=seed)
-            eval_env = env if reuse_for_eval else make_eval_env(num_workers, eval_seed)
+            info = get_env_info(env, env_name)
+            eval_env = env if reuse_for_eval else make_eval_env(num_workers, eval_seed, info)
             return PreparedEnvSpec(
                 env=env,
                 eval_env=eval_env,
-                env_info=get_env_info(env, env_name),
+                env_info=info,
             )
         except Exception:
             _close_envs(env, eval_env)

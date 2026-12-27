@@ -439,6 +439,94 @@ def test_a_failed_start_is_reported(make_env, message):
         adapter.IsaacLabEvaluationEnv(make_env=make_env)
 
 
+# Requirement (#164 follow-up): a run that never evaluates does not pay for a second simulator, so
+# the process starts at the first use. What it reports must match what the training promised.
+
+
+def lazy_evaluation(make_env=make_fake_evaluation, **changes):
+    env_info = make_adapter().get_info() | changes
+    return adapter.IsaacLabEvaluationEnv(
+        make_env=make_env, env_info=env_info, env_id="Isaac-Fake-v0", worker_num=3, seed=1
+    )
+
+
+def test_an_unused_evaluation_never_starts_a_process(monkeypatch):
+    def refuse(*_):
+        raise AssertionError("a process was started")
+
+    monkeypatch.setattr(adapter.multiprocessing, "get_context", refuse)
+    env = lazy_evaluation()
+    rows = adapter._MetricRows()
+    assert isinstance(env, VectorizedEvalEnv)
+    assert env.get_info()["observation_space"] == {"unified_policy": [1]}
+    env.log_metrics(rows, 0)
+    env.close()
+    env.close()
+    assert rows.rows == []
+    with pytest.raises(RuntimeError, match="is closed"):
+        env.reset()
+
+
+@pytest.mark.parametrize(
+    ("use", "position"),
+    [
+        (lambda env: env.reset(seed=5), 0.0),
+        (lambda env: env.current_obs(), 0.0),
+        (lambda env: step(env, 1.0, 1.0, 1.0), 1.0),
+    ],
+    ids=["reset", "current_obs", "step"],
+)
+def test_the_first_use_starts_the_process_once(use, position):
+    env = lazy_evaluation()
+    try:
+        assert env._process is None
+        use(env)
+        process = env._process
+        assert process.is_alive()
+        assert current(env) == [position] * 3
+        step(env, 0.5, 0.5, 0.5)
+        assert current(env) == [position + 0.5] * 3
+        assert env._process is process
+    finally:
+        env.close()
+    assert process.exitcode == 0
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("env_id", "Isaac-Other-v0"),
+        ("worker_num", 4),
+        ("observation_space", {"unified_policy": [2]}),
+        ("action_size", [2]),
+    ],
+)
+def test_an_evaluation_unlike_the_training_is_refused(key, value):
+    env = lazy_evaluation(**{key: value})
+    with pytest.raises(RuntimeError, match=f"differs from the training environment.*{key}"):
+        env.reset()
+    assert env._process.exitcode == 0
+
+
+def test_a_failed_late_start_is_reported_and_not_retried():
+    env = lazy_evaluation(make_env=fail_to_start)
+    with pytest.raises(RuntimeError, match="no asset"):
+        env.reset()
+    with pytest.raises(RuntimeError, match="is closed"):
+        env.reset()
+
+
+def test_prepare_envs_starts_only_the_training_simulator(monkeypatch):
+    monkeypatch.setattr(adapter, "make_isaaclab_env", lambda **_: make_adapter())
+    builder, _ = get_env_builder("Isaac-Fake-v0", "isaaclab", jax_arrays=True)
+    prepared = builder.prepare_envs(num_workers=3, seed=4)
+    assert prepared.eval_env._process is None
+    # The repository's rule is training seed + 1; the training metadata keeps its own seed.
+    training, evaluation = prepared.env.get_info(), prepared.eval_env.get_info()
+    assert (training["runtime"]["seed"], evaluation["runtime"]["seed"]) == (0, 5)
+    assert training | {"runtime": None} == evaluation | {"runtime": None}
+
+
 def test_prepare_envs_separates_evaluation_and_cleans_up(monkeypatch):
     fakes = []
 
