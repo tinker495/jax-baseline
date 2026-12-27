@@ -49,13 +49,19 @@ def _event(names: dict, stats: dict, name: str, start_ms: float, end_ms: float, 
     )
 
 
-def _plane(name: str, events: list[tuple]) -> str:
+def _plane(name: str, events: list[tuple], threads: list[list[tuple]] = ()) -> str:
     names: dict[str, int] = {}
     stats: dict[str, int] = {}
-    # A line of its own for each event, since events may overlap.
+    # A line of its own for each event, since events may overlap, and one for each thread. Offsets
+    # are not negative, so time 0 of the tests is 100 ms into the trace.
     lines = "".join(
-        f"lines {{ id: {number} {_event(names, stats, *event[:3], **event[3])} }}"
-        for number, event in enumerate(events)
+        f"lines {{ id: {number} "
+        + " ".join(
+            _event(names, stats, event[0], 100 + event[1], 100 + event[2], **event[3])
+            for event in line
+        )
+        + " }"
+        for number, line in enumerate((*([event] for event in events), *threads))
     )
     metadata = "".join(
         f"{kind} {{ key: {number} value {{ id: {number} name: '{text}' }} }}"
@@ -195,6 +201,20 @@ def test_no_function_is_left_out_of_the_report():
     assert len(report["functions"]) == 10
     # What is printed keeps its meaning: the eight with the most device time.
     assert report["top_functions"] == report["functions"][:8]
+
+
+def test_a_call_that_crosses_the_start_of_the_window():
+    """The audit documents that time counts as far as it overlaps, and events that start inside."""
+    # A line is a thread. The outer call of f nests another one, which is the same work.
+    thread = [call("f", -10, 20), call("f", 5, 15), call("f", 30, 40), call("f", -30, -20)]
+    host = _plane("/host:CPU", [("perf_audit.window", 0, 100, {})], [thread])
+    data = ProfileData.from_serialized_xspace(ProfileData.text_proto_to_serialized_xspace(host))
+
+    [function] = audit_trace.summarize(data).report(1)["functions"]
+
+    # 0 to 20, and 30 to 40.
+    assert function["host_seconds"] == pytest.approx(0.030)
+    assert function["calls"] == 1
 
 
 @pytest.mark.parametrize(
@@ -1096,6 +1116,73 @@ def test_diagnose_completes_an_older_report_from_its_trace(tmp_path, capsys):
     assert [item["code"] for item in found] == ["high_d2d_per_update", "matmul_precision_noop"]
     assert found[0]["evidence"]["copies_per_update"] == 40
     assert found[1]["evidence"]["matmuls"] == 3
+
+
+@pytest.mark.parametrize("damage", ["garbage", "empty", "cut off", "directory"])
+def test_a_damaged_trace_does_not_cost_the_saved_numbers(tmp_path, capsys, damage):
+    """The trace is a supplement: without it, the report is as good as with a deleted one."""
+    trace = tmp_path / "host.xplane.pb"
+    whole = _with_program(trace_proto([kernel("gemm", 10, 90, UPDATE)]), HLO)
+    content = {"garbage": b"not a trace" * 50, "empty": b"", "cut off": whole[:-20]}
+    if damage == "directory":
+        trace.mkdir()
+    else:
+        trace.write_bytes(content[damage])
+    report = as_older(make_report(active=0.1, blocked=0.2))
+    report["runner_args"] += ["--matmul_precision", "bfloat16"]
+    report["profile"]["trace"] = str(trace)
+    path = str(write(tmp_path / "old.json", report))
+
+    assert compare_audits.main(["diagnose", path, "--json"]) == 0
+
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert [item["code"] for item in result["diagnostics"]] == ["host_bound_low_gpu_duty"]
+    assert "matmul_precision_noop" in result["diagnostics_not_checked"]
+    # A path that is no file counts as deleted.
+    assert ("warning: cannot read the profile" in output.err) == (damage != "directory")
+    assert compare_audits.main(["diff", path, path]) == 0
+
+
+def test_programs_of_a_trace_that_was_cut_off_are_not_taken_for_all(tmp_path):
+    """Missing products could be the reduced ones (#170)."""
+    path = tmp_path / "host.xplane.pb"
+    path.write_bytes(_with_program(trace_proto([kernel("a", 1, 2)]), HLO)[:-20])
+
+    with pytest.raises(ValueError, match="Truncated"):
+        list(audit_trace.traced_modules(path))
+
+
+def test_diff_shows_explicit_transfers_without_a_profile(tmp_path, capsys):
+    """--trace_transfers needs no profile, so its regressions must show without one."""
+    paths = []
+    for name, size in (("before", MIB), ("after", 2 * MIB)):
+        report = make_report(
+            sites=[site("a.py:1", "D2H", 1000, 2000, 1000 * size)], env_steps=4000, updates=1000
+        )
+        report["profile"] = None
+        paths.append(str(write(tmp_path / f"{name}.json", report)))
+
+    assert compare_audits.main(["diff", *paths, "--markdown"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert "| explicit D2H KiB/update | 1,024.0 | 2,048.0 | +100.0% |" in lines
+    assert "| explicit D2H KiB/env step | 256.0 | 512.0 | +100.0% |" in lines
+    assert "| explicit D2H arrays/update | 2.000 | 2.000 | +0.0% |" in lines
+    # Copies of the GPU were not measured.
+    assert not any(line.startswith("| D2H") for line in lines)
+
+
+def test_diff_tells_that_explicit_transfers_cover_different_parts_of_the_run():
+    """A whole loop includes the warmup, which transfers differently."""
+    before, after = make_report(), make_report()
+    after["explicit_transfers"]["scope"] = "whole training loop"
+    annotate(before)
+    annotate(after)
+
+    assert compare_audits.compare(before, after)["conditions"] == [
+        "explicit_transfers.scope: profiled window -> whole training loop"
+    ]
 
 
 def test_another_schema_is_refused(tmp_path):

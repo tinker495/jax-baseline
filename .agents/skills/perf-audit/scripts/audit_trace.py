@@ -242,7 +242,7 @@ def summarize(data: ProfileData) -> TraceSummary:
                 continue
             if name.startswith(_JIT_CALL):
                 function = name.removeprefix(_JIT_CALL).removesuffix(")")
-                if event.start_ns >= last_call.get(function, start - 1):
+                if event.start_ns >= last_call.get(function, float("-inf")):
                     add(jit_calls[function], event)
                     last_call[function] = event.end_ns
             elif name == _DISPATCH:
@@ -431,6 +431,8 @@ def _messages(message: memoryview, wanted: int) -> Iterator[memoryview]:
             position += 4
         elif wire_type == 2:
             size = varint()
+            if position + size > len(message):
+                raise ValueError("Truncated protobuf message")
             if number == wanted:
                 yield message[position : position + size]
             position += size

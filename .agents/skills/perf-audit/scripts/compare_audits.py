@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sys
 from argparse import ArgumentParser
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,16 +37,33 @@ def load(path: Path) -> dict[str, Any]:
     trace = None if profile is None else Path(profile["trace"])
     if trace is not None and trace.is_file():
         if "functions" not in profile:
-            summary = summarize(ProfileData.from_file(str(trace)))
-            profile.update(summary.report(profile["update_steps"]))
+            summary = _recover(
+                "profile",
+                trace,
+                lambda: summarize(ProfileData.from_file(str(trace))).report(
+                    profile["update_steps"]
+                ),
+            )
+            profile.update(summary or {})
         requested = _options(report["runner_args"]).get("--matmul_precision")
         if report.get("matmul_precision") is None and requested is not None:
-            report["matmul_precision"] = {
-                "requested": requested,
-                "compiled": compiled_matmuls(traced_modules(trace)),
-            }
+            products = _recover(
+                "matrix products", trace, lambda: compiled_matmuls(traced_modules(trace))
+            )
+            if products is not None:
+                report["matmul_precision"] = {"requested": requested, "compiled": products}
     annotate(report)
     return report
+
+
+def _recover(what: str, trace: Path, read: Callable[[], Any]) -> Any:
+    """What ``read`` finds in a trace, or None with a warning: the saved numbers still count."""
+    try:
+        return read()
+    # What the file system, jaxlib and the parser raise on a file that is damaged or cut off.
+    except (OSError, RuntimeError, ValueError, LookupError) as error:
+        print(f"warning: cannot read the {what} from {trace}: {error}", file=sys.stderr)
+        return None
 
 
 def _options(runner_args: list[str]) -> dict[str, str]:
@@ -77,6 +95,17 @@ _METRICS = (
         (f"{kind} {what}/{unit}", scale, ("profile", rate, f"{kind.lower()}_{key}"))
         for kind in ("H2D", "D2H", "D2D")
         for what, scale, key in (("copies", 1, "copies"), ("KiB", 2**10, "bytes"))
+        for unit, rate in (("env step", "per_env_step"), ("update", "per_update"))
+    ),
+    # Arrays that calls of device_put and device_get move, not copies that a GPU made.
+    *(
+        (
+            f"explicit {kind} {what}/{unit}",
+            scale,
+            ("explicit_transfers", rate, f"{kind.lower()}_{key}"),
+        )
+        for kind in ("H2D", "D2H", "D2D")
+        for what, scale, key in (("arrays", 1, "arrays"), ("KiB", 2**10, "bytes"))
         for unit, rate in (("env step", "per_env_step"), ("update", "per_update"))
     ),
     ("kernels/update", 1, ("profile", "per_update", "kernels")),
@@ -177,6 +206,9 @@ def _differing_conditions(before: dict[str, Any], after: dict[str, Any]) -> list
     pairs.append(
         ("trace_transfers", *(r["explicit_transfers"] is not None for r in (before, after)))
     )
+    scopes = [_value(report, ("explicit_transfers", "scope")) for report in (before, after)]
+    if None not in scopes:
+        pairs.append(("explicit_transfers.scope", *scopes))
     return [f"{key}: {old} -> {new}" for key, old, new in pairs if old != new]
 
 

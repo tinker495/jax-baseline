@@ -121,7 +121,7 @@ A run that raises, such as on an implicit transfer, writes no report.
 
 ## Diagnose and compare saved reports
 
-`scripts/compare_audits.py` reads JSON reports, needs no accelerator, and runs nothing. It completes a report from before the diagnostics from its `.xplane.pb` trace, if that is still where the report says; relative paths start at the working directory.
+`scripts/compare_audits.py` reads JSON reports, needs no accelerator, and runs nothing. It completes a report from before the diagnostics from its `.xplane.pb` trace, if that is still where the report says; relative paths start at the working directory. A trace that it cannot read costs a warning, and the report is diagnosed without it.
 
 ```bash
 uv run python .agents/skills/perf-audit/scripts/compare_audits.py diagnose runs/perf_audit/sac.json
@@ -130,6 +130,7 @@ uv run python .agents/skills/perf-audit/scripts/compare_audits.py diff runs/perf
 
 - `diagnose` prints the GPU timeline and the findings; `--json` prints the findings for other tools.
 - `diff` shows the change of throughput, memory, transfers, GPU timeline, and dispatches, and which findings are resolved, regressed, or still present. `--markdown` prints it for a pull request.
+- Rows that start with `explicit` count the arrays of `--trace_transfers`, also without a profile; the other transfer rows count the copies that the GPU made.
 - A finding that the other report could not check is listed as not comparable, not as resolved. Options and environments that differ are listed too.
 
 For throughput, compare two clean runs. For transfers and findings, compare two profiled ones.
