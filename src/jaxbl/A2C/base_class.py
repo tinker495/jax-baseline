@@ -87,6 +87,7 @@ def _device_rollout_step(state, transitions, rewards, terminateds, truncateds, a
 class Actor_Critic_Policy_Gradient_Family:
     _run_name = "A2C"
     _store_old_policy = False
+    joint_optimization = False
     actor: Callable
     _get_actions: Callable
     _train_step: Callable[..., tuple]
@@ -187,19 +188,33 @@ class Actor_Critic_Policy_Gradient_Family:
             (
                 self.actor_params,
                 self.critic_params,
-                self.actor_opt_state,
-                self.critic_opt_state,
+                self._optimizer_states,
                 self._action_key,
             ) = jax.device_put(
-                (
-                    self.actor_params,
-                    self.critic_params,
-                    self.actor_opt_state,
-                    self.critic_opt_state,
-                    self._action_key,
-                ),
+                (self.actor_params, self.critic_params, self._optimizer_states, self._action_key),
                 self.memory_device,
             )
+
+    @property
+    def _optimizer_states(self):
+        # Keep the learner's two argument slots. None has no device leaves.
+        if self.joint_optimization:
+            return self.joint_opt_state, None
+        return self.actor_opt_state, self.critic_opt_state
+
+    @_optimizer_states.setter
+    def _optimizer_states(self, states):
+        if self.joint_optimization:
+            self.joint_opt_state, _ = states
+        else:
+            self.actor_opt_state, self.critic_opt_state = states
+
+    def _init_optimizer_states(self, init):
+        if self.joint_optimization:
+            self.joint_opt_state = init((self.actor_params, self.critic_params))
+        else:
+            self.actor_opt_state = init(self.actor_params)
+            self.critic_opt_state = init(self.critic_params)
 
     def save_params(self, path):
         self.checkpoint_store.save(
@@ -436,8 +451,7 @@ class Actor_Critic_Policy_Gradient_Family:
         # Compiled because this runs inside learn(): eager init uploads its constants implicitly.
         init = jax.jit(self.optimizer.init)
         with jax.default_device(self.memory_device):
-            self.actor_opt_state = init(self.actor_params)
-            self.critic_opt_state = init(self.critic_params)
+            self._init_optimizer_states(init)
 
     def run_training_loop(self, ctx):
         with jax.default_device(self.memory_device):
