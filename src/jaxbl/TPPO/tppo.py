@@ -238,7 +238,7 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
             (actor_params, critic_params, actor_opt_state, critic_opt_state, key),
             None,
             length=self.epoch_num,
-            unroll=SCAN_UNROLL,
+            unroll=1,
         )
         actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
         if not diagnostics:
