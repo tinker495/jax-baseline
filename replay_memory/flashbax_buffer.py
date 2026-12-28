@@ -1,12 +1,13 @@
-"""Device-resident replay with per-worker observation rings and Flashbax priority trees."""
+"""Device-resident replay on Flashbax trajectory storage that keeps every observation once."""
 
 from math import prod
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
+import flashbax
 import jax
 import jax.numpy as jnp
 import numpy as np
-from flashbax.buffers import sum_tree
+from flashbax.buffers import prioritised_trajectory_buffer, sum_tree, trajectory_buffer
 
 from jaxbl.core.replay_protocol import LocalReplayNeed, SelfPredictionReplayNeed
 
@@ -14,27 +15,27 @@ from jaxbl.core.replay_protocol import LocalReplayNeed, SelfPredictionReplayNeed
 # this many bytes. The learner's update chunks have no influence on either.
 MAX_STAGED_STEPS = 64
 MAX_STAGED_BYTES = 64 * 2**20
+# Rows per count of the uniform sampler.
+BLOCK = 256
 
 
-class _Ring(NamedTuple):
-    # A worker's live rows are contiguous, ending just before write. Only the last
-    # pending rows still need rewards. All cursors and lengths are per worker.
-    write: jax.Array
-    ready: jax.Array
-    pending: jax.Array
-    size: jax.Array
-    actions: jax.Array
-    rewards: jax.Array
-    terminated: jax.Array
-    ends: jax.Array
-    observations: dict[str, jax.Array]
-    obs_index: jax.Array
-    obs_write: jax.Array
-    sum_tree_state: sum_tree.SumTreeState | None
+class _State(NamedTuple):
+    """Row ``worker * times + step % times`` of the buffer is also its leaf in the sum tree."""
+
+    buf: Any  # Flashbax state
+    live: jax.Array  # the one record of the rows that can start a sample, padded to whole blocks
+    block_counts: jax.Array  # live rows per block
+    terminal: Any  # ring of the observations after episode ends, with the row and step of each
+    term_write: jax.Array
+    steps: jax.Array  # added per worker
+    last_nxtobs: Any  # of the newest step, to notice when the next one does not continue it
+    last_open: jax.Array  # whether the newest step was stored and ended no episode
 
 
-def _set_priorities(tree, indexes, priorities, valid):
+def _set_priorities(tree, indexes, priorities):
     """Set leaves of the sum tree and rewrite their ancestors as exact sums of their children.
+
+    Indexes from the capacity on are padding.
 
     Flashbax propagates priority *deltas* up the sum tree in float32, so internal sums drift
     from their leaves. A root above the true total lets sampling land on empty
@@ -42,6 +43,7 @@ def _set_priorities(tree, indexes, priorities, valid):
     path instead keeps all internal nodes equal to the sum of their children. It also runs
     without a loop: a GPU synchronizes with the host at every iteration of one.
     """
+    valid = indexes < tree.capacity
     first_leaf = 2**tree.tree_depth - 1
     nodes = tree.nodes.at[jnp.where(valid, indexes + first_leaf, tree.nodes.size)].set(
         priorities, mode="drop"
@@ -84,13 +86,24 @@ def _stratified_indexes(tree, key, batch_size):
 class FlashbaxReplayBuffer:
     """Replay on a device that takes its transitions from the host or from the same device.
 
-    Each worker supplies a sequential trajectory. Consecutive active rows share
-    an observation slot, so obs[t+1] must equal nxtobs[t] unless row t is marked
-    terminated or truncated. Mark any discontinuity on the row before the jump.
+    Rows of a Flashbax trajectory buffer hold one observation. The next one is in the worker's
+    next row or, at an episode end, in a small ring of terminal observations. Sampling computes
+    n-step returns. The contract:
 
-    Batched insertion: ``add`` only copies host transitions into a staging block. Reading
-    ``state`` first inserts the staged steps in their order, so a reader always sees every
-    transition added before it. Device transitions are inserted at once and never staged.
+    - A step continues the worker's episode if its ``obs`` is the last step's ``nxtobs``. Any other
+      step, a new training session's or one that ``store_mask`` excludes, cuts the episode as a
+      truncation would. At most every other step of a worker is excluded: the reset-only one.
+    - Flashbax stores whole steps of all workers, so ``buffer_size`` is rounded up to
+      ``max(2, ceil(buffer_size / worker_size))`` complete starts per worker. The floor of two, at
+      least ``2 * worker_size`` starts in all, keeps reset-only steps from emptying a ready replay.
+    - As in every Flashbax trajectory buffer, only complete windows are sampled: the first after
+      ``(prediction_depth or n_step) + 1`` steps per worker.
+    - The terminal ring has ``max(256, buffer_size // 64)`` slots, or more for many workers. When
+      very short episodes fill it, the starts that need the oldest of them leave the replay.
+
+    ``add`` only copies host transitions into a staging block. Reading ``state`` first inserts the
+    staged steps in their order, so a reader always sees every transition added before it. Device
+    transitions are inserted at once and never staged.
     """
 
     def __init__(self, need: LocalReplayNeed):
@@ -100,82 +113,74 @@ class FlashbaxReplayBuffer:
             raise ValueError("observation_space must be a non-empty dict")
         if not 0 <= need.gamma <= 1:
             raise ValueError("gamma must be between zero and one")
-        if need.priority is not None and (
-            not 0 <= need.priority.alpha <= 1 or need.priority.eps < 0
-        ):
+        priority = need.priority
+        if priority is not None and not (0 <= priority.alpha <= 1 and priority.eps >= 0):
             raise ValueError("priority alpha must be in [0, 1] and eps must be nonnegative")
-        if need.device is None:
-            try:
-                self.device = jax.devices("gpu")[0]
-            except (RuntimeError, IndexError) as error:
-                raise RuntimeError("GPU replay requires an available JAX GPU device") from error
-        else:
-            self.device = need.device
-        self.max_size = need.buffer_size
-        self.worker_size = need.worker_size
+        self.device = jax.devices("gpu")[0] if need.device is None else need.device
+        self.max_size, self.worker_size = need.buffer_size, need.worker_size
+        self.gamma, self.priority, self.seed = need.gamma, priority, need.seed
         self.prediction_depth = (
             need.prediction_depth if isinstance(need, SelfPredictionReplayNeed) else None
         )
-        self.n_step = need.n_step if self.prediction_depth is None else 1
-        self.gamma = need.gamma
-        self.priority = need.priority
-        self.observation_space = need.observation_space
-        self.action_shape = (
-            (need.action_shape_or_n,)
-            if isinstance(need.action_shape_or_n, int)
-            else tuple(need.action_shape_or_n)
+        self.depth = self.prediction_depth or need.n_step
+        self.window = self.depth + 1
+        # The newest ``depth`` steps are incomplete, so they come on top of the capacity. With two
+        # complete ones per worker and the terminal observations that they can need, a replay with
+        # a reset-only step after every other one always has a start left.
+        self._times = max(2, -(-self.max_size // self.worker_size)) + self.depth
+        self._terminal_slots = max(256, self.max_size // 64, (self.window + 2) * self.worker_size)
+        layout = dict(
+            add_batch_size=self.worker_size,
+            max_length_time_axis=self._times,
+            min_length_time_axis=self.window,
+            sample_batch_size=1,
+            sample_sequence_length=self.window,
+            period=1,
         )
-        self.seed = need.seed
+        if priority is None:
+            self.buffer = flashbax.make_trajectory_buffer(**layout)
+        else:
+            self.buffer = flashbax.make_prioritised_trajectory_buffer(
+                **layout, priority_exponent=priority.alpha, device=self.device.platform
+            )
+
+        def spec(shape, dtype=jnp.float32):
+            return jax.ShapeDtypeStruct((self.worker_size, *shape), dtype)
+
+        observations = {
+            key: spec(shape, jnp.uint8 if len(shape) >= 3 else jnp.float32)
+            for key, shape in need.observation_space.items()
+        }
+        action = need.action_shape_or_n
+        batch = {
+            "obses": observations,
+            "actions": spec((action,) if isinstance(action, int) else action),
+            "rewards": spec(()),
+            "nxtobses": observations,
+            "terminateds": spec((), bool),
+        }
+        self._input_specs = (batch, spec((), bool), spec((), bool))
         # Masks of an add that omits them: nothing truncated, every worker active. Device
         # transitions take the device pair, so that a device rollout uploads nothing.
-        self._host_masks = (
-            np.zeros(self.worker_size, dtype=bool),
-            np.ones(self.worker_size, dtype=bool),
-        )
+        self._host_masks = np.zeros(self.worker_size, bool), np.ones(self.worker_size, bool)
         self._device_masks = jax.device_put(self._host_masks, self.device)
-        # Keep room for the incomplete n-step tail in addition to the requested starts.
-        self._times = (self.max_size + self.worker_size - 1) // self.worker_size + self.n_step - 1
-        # The terminal side table shares the observation allocation with ordinary rows.
-        # Reserve one slot per 128 rows, at least enough for all ends in one
-        # staging block, plus the latest successor. More ends borrow from the
-        # oldest rows, so even an all-terminal workload retains half the ring.
-        side = min(self._times, max(MAX_STAGED_STEPS, (self._times + 127) // 128))
-        self._obs_times = self._times + side + 1
-        observation_specs = {
-            key: jax.ShapeDtypeStruct(
-                (self.worker_size, *shape),
-                jnp.uint8 if len(shape) >= 3 else jnp.float32,
-            )
-            for key, shape in self.observation_space.items()
-        }
-        self._input_specs = (
-            {
-                "obses": observation_specs,
-                "actions": jax.ShapeDtypeStruct(
-                    (self.worker_size, *self.action_shape), jnp.float32
-                ),
-                "rewards": jax.ShapeDtypeStruct((self.worker_size, 1), jnp.float32),
-                "nxtobses": observation_specs,
-                "terminateds": jax.ShapeDtypeStruct((self.worker_size, 1), jnp.float32),
-            },
-            jax.ShapeDtypeStruct((self.worker_size,), bool),
-            jax.ShapeDtypeStruct((self.worker_size,), bool),
-        )
         step_bytes = sum(
-            prod(spec.shape) * np.dtype(spec.dtype).itemsize
-            for spec in jax.tree.leaves(self._input_specs)
+            prod(leaf.shape) * leaf.dtype.itemsize for leaf in jax.tree.leaves(self._input_specs)
         )
-        # Keep the existing host staging sizes and transfer cadence for each horizon.
-        steps = min(max(MAX_STAGED_BYTES // (step_bytes * self.n_step), 1), MAX_STAGED_STEPS)
-        # Insertions run programs of three lengths; a tail is padded up to one of them. Powers
-        # of two make every length divide the block.
-        self._staging_steps = 2 ** int(np.log2(steps))
-        self._insert_sizes = sorted({1, max(self._staging_steps // 8, 1), self._staging_steps})
+        # An insertion must keep the last step's row, which it may end, and write no slot twice.
+        steps = min(
+            max(MAX_STAGED_BYTES // step_bytes, 1),
+            MAX_STAGED_STEPS,
+            self._times - 1,
+            self._terminal_slots // self.worker_size - 1,
+        )
+        # Powers of two add up to any number of staged steps, without padding.
+        self._insert_sizes = [2**power for power in reversed(range(steps.bit_length()))]
+        self._staging_steps = self._insert_sizes[0]
         self._insert_ready = False
-        self._add_compiled = jax.jit(self._add, donate_argnums=(0, 1))
-        self._insert_compiled = jax.jit(self._insert, donate_argnums=(0, 1))
+        self._add_compiled = jax.jit(self._add, donate_argnums=0)
         self._sample_compiled = jax.jit(self._sample, static_argnums=(2, 3))
-        self._update_compiled = jax.jit(self._update_priorities, donate_argnums=(0,))
+        self._update_compiled = jax.jit(self._update_priorities, donate_argnums=0)
         self.clear()
 
     @property
@@ -188,68 +193,50 @@ class FlashbaxReplayBuffer:
     def state(self, state):
         self._state = state
 
-    def _init_state(self):
-        workers = (self.worker_size,)
-        rows = (self._times, self.worker_size)
-        observations = {
-            key: jnp.zeros((self._obs_times, *spec.shape), spec.dtype)
-            for key, spec in self._input_specs[0]["obses"].items()
-        }
-        tree = None
-        if self.priority is not None:
-            tree = jax.tree.map(lambda x: x.astype(jnp.float32), sum_tree.init(prod(rows)))
-        return _Ring(
-            write=jnp.zeros(workers, jnp.int32),
-            ready=jnp.zeros(workers, jnp.int32),
-            pending=jnp.zeros(workers, jnp.int32),
-            size=jnp.zeros((), jnp.int32),
-            actions=jnp.zeros((*rows, *self.action_shape), jnp.float32),
-            rewards=jnp.zeros(rows, jnp.float32),
-            terminated=jnp.zeros(rows, bool),
-            ends=jnp.zeros(rows, bool),
-            observations=observations,
-            obs_index=jnp.zeros(rows, jnp.int32),
-            obs_write=jnp.zeros(workers, jnp.int32),
-            sum_tree_state=tree,
+    def _init(self):
+        step, flags, _ = jax.tree.map(
+            lambda spec: jnp.zeros(spec.shape, spec.dtype), self._input_specs
+        )
+        last_nxtobs = step.pop("nxtobses")
+        row, flag = jax.tree.map(lambda value: value[0], (step, flags))
+        index = jnp.zeros((), jnp.int32)
+        blocks = -(-self.worker_size * self._times // BLOCK)
+        return _State(
+            buf=self.buffer.init({**row, "ends": flag, "term_slot": index, "valid": flag}),
+            live=jnp.zeros(blocks * BLOCK, bool),
+            block_counts=jnp.zeros(blocks, jnp.int32),
+            terminal=jax.tree.map(
+                lambda value: jnp.broadcast_to(value, (self._terminal_slots, *value.shape)),
+                {"obses": row["obses"], "row": index, "step": index - 1},
+            ),
+            term_write=index,
+            steps=index,
+            last_nxtobs=last_nxtobs,
+            last_open=flags,
         )
 
     def clear(self):
-        self._staged_steps = 0
-        self._staging = None
-        # The fused rollout protocol passes a separate staging carry. Incomplete
-        # rows now live in the ring itself and need no separate allocation.
-        self._pending = ()
+        self._staged_steps, self._staging = 0, None
+        self._pending = ()  # part of the replay protocol, but no return is unfinished in here
         with jax.default_device(self.device):
-            self._state, self._key = jax.device_put(
-                (jax.jit(self._init_state)(), jax.random.PRNGKey(self.seed)), self.device
-            )
+            # Flashbax starts some scalars weakly typed, but every compiled call returns strong
+            # types: without the cast, the programs compiled for the first state compile again.
+            state = jax.tree.map(lambda value: value.astype(value.dtype), jax.jit(self._init)())
+            key = jax.random.PRNGKey(self.seed)
+        # Compiled calls return arrays committed to the device. Starting committed keeps the
+        # first add and sample from changing the signature of every later call.
+        self._state, self._key = jax.device_put((state, key), self.device)
         self._sample_ready = False
 
     def __len__(self):
-        """Explicit host query; add/sample never poll the device's write pointer."""
-        return int(jax.device_get(self.state.size))
+        """Transitions that can be sampled. A host query: add/sample never wait for the device."""
+        return int(jax.device_get(self.state.block_counts).sum())
 
-    def add(
-        self,
-        obs_t,
-        action,
-        reward,
-        nxtobs_t,
-        terminated,
-        truncated=False,
-        store_mask=None,
-    ):
-        """Append one transition per active worker.
-
-        The worker's next active obs_t must equal this nxtobs_t unless terminated
-        or truncated is set. A false store_mask entry pauses the stream without
-        ending the episode.
-        """
+    def add(self, obs_t, action, reward, nxtobs_t, terminated, truncated=False, store_mask=None):
         inputs = self._inputs(obs_t, action, reward, nxtobs_t, terminated, truncated, store_mask)
         if any(isinstance(value, jax.Array) for value in jax.tree.leaves(inputs)):
-            self.state, self._pending = self._add_compiled(
-                self.state, self._pending, *jax.device_put(inputs, self.device)
-            )
+            inputs = jax.device_put(inputs, self.device)
+            self.state, self._pending = self._add_compiled(self.state, self._pending, *inputs)
             return
         if self._staging is None:
             self._staging = jax.tree.map(
@@ -270,36 +257,27 @@ class FlashbaxReplayBuffer:
             return
         # The transfers may still read the block after this call, so it is never written again.
         self._staged_steps, self._staging = 0, None
+
         if not self._insert_ready:
-            self._compile_insertions(block)
+            # Later pulses may need any length, so all of them are compiled at the first one.
+            sharding = self._state.steps.sharding
+            for size in self._insert_sizes:
+                steps = jax.tree.map(
+                    lambda spec: jax.ShapeDtypeStruct(
+                        (size, *spec.shape), spec.dtype, sharding=sharding
+                    ),
+                    self._input_specs,
+                )
+                self._add_compiled.lower(self._state, self._pending, *steps).compile()
+            self._insert_ready = True
         start = 0
-        while start < staged:
-            size = self._insert_size(staged - start)
-            self._state, self._pending = self._insert_compiled(
-                self._state, self._pending, *self._put_steps(block, start, size, staged - start)
-            )
-            start += size
-
-    def _insert_size(self, steps):
-        """The shortest program that holds all steps, unless it would be mostly padding."""
-        fitting = next((size for size in self._insert_sizes if size >= steps), None)
-        if fitting is not None and fitting <= 4 * steps:
-            return fitting
-        return max(size for size in self._insert_sizes if size <= steps)
-
-    def _put_steps(self, block, start, size, steps):
-        """Device copy of ``size`` steps from ``start``; those past ``steps`` are padding."""
-        batch, truncated, active = jax.tree.map(lambda value: value[start : start + size], block)
-        active = active & (np.arange(size) < steps)[:, None]
-        return jax.device_put((batch, truncated, active), self.device)
-
-    def _compile_insertions(self, block):
-        """Compile every insertion length at the first one: later pulses may need any of them."""
         for size in self._insert_sizes:
-            self._insert_compiled.lower(
-                self._state, self._pending, *self._put_steps(block, 0, size, 0)
-            ).compile()
-        self._insert_ready = True
+            if staged & size:
+                steps = jax.tree.map(lambda value: value[start : start + size], block)
+                self._state, self._pending = self._add_compiled(
+                    self._state, self._pending, *jax.device_put(steps, self.device)
+                )
+                start += size
 
     def prepare_add(self, obs_t, action, reward, nxtobs_t, terminated, truncated):
         """Inputs of ``_add`` on the replay's device; those that already are there do not move."""
@@ -307,14 +285,8 @@ class FlashbaxReplayBuffer:
         return jax.device_put(inputs, self.device)
 
     def _inputs(self, obs_t, action, reward, nxtobs_t, terminated, truncated, store_mask):
-        if (
-            not isinstance(obs_t, dict)
-            or not isinstance(nxtobs_t, dict)
-            or obs_t.keys() != self.observation_space.keys()
-            or nxtobs_t.keys() != obs_t.keys()
-        ):
+        if not obs_t.keys() == nxtobs_t.keys() == self._input_specs[0]["obses"].keys():
             raise ValueError("Observation keys must match observation_space")
-
         batch = {
             "obses": dict(obs_t),
             "actions": action,
@@ -322,10 +294,8 @@ class FlashbaxReplayBuffer:
             "nxtobses": dict(nxtobs_t),
             "terminateds": terminated,
         }
-        on_device = any(
-            isinstance(value, jax.Array)
-            for value in jax.tree.leaves((batch, truncated, store_mask))
-        )
+        values = jax.tree.leaves((batch, truncated, store_mask))
+        on_device = any(isinstance(value, jax.Array) for value in values)
         not_truncated, all_active = self._device_masks if on_device else self._host_masks
         # Dtype casts and reshapes are left to the staging copy or to the compiled add.
         inputs = (
@@ -341,128 +311,114 @@ class FlashbaxReplayBuffer:
         return inputs
 
     def _add(self, state, pending, batch, truncated, active):
+        """Insert a vector step, or a block of them (time first) as if added one by one."""
         batch, truncated, active = jax.tree.map(
-            lambda value, spec: jnp.asarray(value, spec.dtype).reshape(spec.shape),
+            lambda value, spec: jnp.asarray(value, spec.dtype).reshape((-1, *spec.shape)),
             (batch, truncated, active),
             self._input_specs,
         )
-        return self._insert(
-            state, pending, *jax.tree.map(lambda value: value[None], (batch, truncated, active))
+        count, slots = len(active), self._terminal_slots
+        reported = active & (batch["terminateds"] | truncated)
+        # From here on, the last step of the previous insertion comes first: this one may end it.
+        nxtobs = jax.tree.map(
+            lambda last, new: jnp.concatenate((last[None], new)),
+            state.last_nxtobs,
+            batch.pop("nxtobses"),
         )
-
-    def _insert(self, state, pending, batch, truncated, active):
-        """Append a time-major block, skipping inactive workers and staging padding.
-
-        Within and across blocks, a worker's next active observation overwrites
-        its previous successor slot. They must match unless the previous row
-        marked a termination or truncation, which reserves a separate slot.
-        """
-        workers = jnp.arange(self.worker_size)
-        terminated = batch["terminateds"][..., 0].astype(bool)
-        ends = active & (terminated | truncated)
-        ranks = jnp.cumsum(active, axis=0, dtype=jnp.int32)
-        added = ranks[-1]
-        write = (state.write + added) % self._times
-
-        # An end completes every pending start through that row. Otherwise only
-        # the final n-1 rows of the open episode can still be incomplete.
-        last_end = jnp.max(jnp.where(ends, ranks, 0), axis=0)
-        tail = jnp.minimum(
-            self.n_step - 1, added + jnp.where(last_end > 0, -last_end, state.pending)
+        still_open = jnp.concatenate((state.last_open[None], active & ~reported))
+        same = jax.tree.map(
+            lambda obs, last: jnp.all((obs == last[:-1]).reshape(*active.shape, -1), axis=-1),
+            batch["obses"],
+            nxtobs,
         )
-        # Interleave terminal entries in the same circular allocation. Each row
-        # points to its first observation; +1 is always the true successor. Only
-        # ends advance by two, leaving their successor intact across the reset.
-        end_counts = jnp.cumsum(ends, axis=0, dtype=jnp.int32)
-        offsets = ranks - 1 + end_counts - ends
-        advance = added + end_counts[-1]
-        positions = (state.obs_write + offsets) % self._obs_times
-        capacity = (self.max_size + self.worker_size - 1 - workers) // self.worker_size
-        completed = state.pending + added - tail
-        if self.max_size < self.worker_size:
-            # Even a worker outside the first max_size lanes can be the only
-            # active one. Prefer newly completed rows to older ones on overflow.
-            ticks = jnp.arange(1, len(active) + 1)[:, None]
-            last = jnp.max(jnp.where(active, ticks, 0), axis=0)
-            age_order = jnp.where(completed > 0, last, jnp.where(state.ready > 0, 0, -1))
-            _, lanes = jax.lax.top_k(age_order, self.max_size)
-            capacity = jnp.zeros_like(state.ready).at[lanes].set(1)
-        ready = jnp.minimum(capacity, state.ready + completed)
-        if self._obs_times < 2 * self._times + 1:
-            lost = self._evicted(state, workers, len(active), advance)
-            ready = jnp.minimum(ready, state.ready + completed - lost)
-
-        # A block can itself wrap. Give each scatter destination just one writer.
-        keep = active & (ranks > added - ready - tail)
-        times = jnp.where(keep, (state.write + ranks - 1) % self._times, self._times)
-        starts = jnp.where(keep, positions, self._obs_times)
-        successors = jnp.where(
-            keep & (ends | (ranks == added)), (positions + 1) % self._obs_times, self._obs_times
+        continued = jnp.all(jnp.stack([active, *jax.tree.leaves(same)]), axis=0)
+        # Each step ends the one before it if it does not continue it, and then maybe itself. Slots
+        # follow this order of arrival, so that they do not depend on how steps form blocks.
+        arrivals = jnp.stack((still_open[:-1] & ~continued, reported), axis=1)
+        ranks = jnp.cumsum(arrivals, dtype=jnp.int32).reshape(arrivals.shape) - 1
+        # Rows that end no episode point past the terminal ring, which drops what they write.
+        arrivals = jnp.where(arrivals, (state.term_write + ranks) % slots, slots)
+        term_slot = jnp.minimum(
+            jnp.pad(arrivals[:, 0], ((0, 1), (0, 0)), constant_values=slots),
+            jnp.pad(arrivals[:, 1], ((1, 0), (0, 0)), constant_values=slots),
         )
+        ends = term_slot < slots
 
-        def store_observations(storage, obs, nxt):
-            storage = storage.at[starts, workers].set(obs, mode="drop")
-            return storage.at[successors, workers].set(nxt, mode="drop")
+        rows = {**batch, "ends": ends[1:], "term_slot": term_slot[1:], "valid": active}
+        buf = trajectory_buffer.add(
+            state.buf, jax.tree.map(lambda value: value.swapaxes(0, 1), rows)
+        )
+        experience, last = dict(buf.experience), (state.steps - 1) % self._times
+        experience["ends"] = experience["ends"].at[:, last].max(ends[0])
+        experience["term_slot"] = experience["term_slot"].at[:, last].min(term_slot[0])
 
-        tree = state.sum_tree_state
-        if tree is not None:
-            tree = self._advance_priorities(state, write - tail, completed, ready, active.shape[0])
-        return (
-            _Ring(
-                write=write,
-                ready=ready,
-                pending=tail,
-                size=jnp.sum(ready, dtype=jnp.int32),
-                actions=state.actions.at[times, workers].set(batch["actions"], mode="drop"),
-                rewards=state.rewards.at[times, workers].set(batch["rewards"][..., 0], mode="drop"),
-                terminated=state.terminated.at[times, workers].set(terminated, mode="drop"),
-                ends=state.ends.at[times, workers].set(ends, mode="drop"),
-                observations=jax.tree.map(
-                    store_observations, state.observations, batch["obses"], batch["nxtobses"]
+        step = jnp.broadcast_to(state.steps - 1 + jnp.arange(count + 1)[:, None], ends.shape)
+        row = jnp.arange(self.worker_size) * self._times + step % self._times
+        lost = {
+            key: state.terminal[key].at[term_slot].get(mode="fill", fill_value=-1)
+            for key in ("row", "step")
+        }
+        terminal = jax.tree.map(
+            lambda ring, value: ring.at[term_slot].set(value, mode="drop"),
+            state.terminal,
+            {"obses": nxtobs, "row": row, "step": step},
+        )
+        state = state._replace(
+            buf=buf.replace(experience=experience),
+            terminal=terminal,
+            term_write=(state.term_write + jnp.sum(ends, dtype=jnp.int32)) % slots,
+            steps=state.steps + count,
+            # Not a plain copy of the input: CUDA graphs fail to copy from arrays that torch and
+            # JAX allocate in turns. A step that nothing can continue leaves zeros.
+            last_nxtobs=jax.tree.map(
+                lambda value: jnp.where(
+                    jnp.expand_dims(still_open[-1], range(1, value.ndim - 1)), value[-1], 0
                 ),
-                obs_index=state.obs_index.at[times, workers].set(positions, mode="drop"),
-                obs_write=(state.obs_write + advance) % self._obs_times,
-                sum_tree_state=tree,
+                nxtobs,
             ),
-            pending,
+            last_open=still_open[-1],
         )
+        return self._update_live(state, count, lost), pending
 
-    def _evicted(self, state, workers, steps, advance):
-        """Count starts whose observations the shared terminal table will overwrite.
-
-        At most two slots per incoming row can expire. Inspect only this prefix,
-        even for a replay with millions of rows. Reserve the final slot for the
-        newest successor so that a completed start never loses its bootstrap.
-        """
-        length = state.ready + state.pending
-        prefix = jnp.arange(min(2 * steps, self._times))[:, None]
-        oldest = (state.write - length + prefix) % self._times
-        ages = (state.obs_write - state.obs_index[oldest, workers]) % self._obs_times
-        return jnp.sum(
-            (prefix < length) & (ages + advance >= self._obs_times), axis=0, dtype=jnp.int32
+    def _update_live(self, state, count, lost):
+        """Follow ``count`` new steps and the ``lost`` terminal observations in what is live."""
+        fresh, overwritten = prioritised_trajectory_buffer._calculate_new_item_indices(
+            state.steps - count, count, 1, self._times, self.window, self.worker_size
         )
+        # The starts whose window reaches a lost end. Ends are lost in order, so those before
+        # an earlier end of the same worker are gone already.
+        step = lost["step"][..., None] - jnp.arange(self.depth)
+        row = lost["row"][..., None] // self._times * self._times + step % self._times
+        stored = step >= jnp.maximum(state.steps - self._times, 0)
+        orphaned = jnp.where(stored, row, state.live.size).reshape(-1)
+        # Flashbax's own padding can lie inside of ours.
+        capacity = self.worker_size * self._times
+        fresh = jnp.where(fresh < capacity, fresh, state.live.size)
+        overwritten = jnp.where(overwritten < capacity, overwritten, state.live.size)
 
-    def _advance_priorities(self, state, stop, completed, ready, steps):
-        """Give newly complete starts max priority and remove evicted leaves."""
-        tree = state.sum_tree_state
-        workers = jnp.arange(self.worker_size)
-        # A single end can complete n starts. Two observation writes per step
-        # bound the number evicted from the shared allocation.
-        offsets = jnp.arange(min(self._times, 2 * steps + self.n_step - 1))[:, None]
-        oldest = state.write - state.pending - state.ready
-        removed = (oldest + offsets) % self._times
-        expired = (offsets < state.ready) & ((stop - 1 - removed) % self._times >= ready)
-        newest = (stop - 1 - offsets) % self._times
-        inserted = offsets < jnp.minimum(completed, ready)
-        indexes = jnp.concatenate((removed, newest)) * self.worker_size + workers
-        valid = jnp.concatenate((expired, inserted))
-        priorities = jnp.concatenate(
-            (
-                jnp.zeros_like(removed, dtype=jnp.float32),
-                jnp.full(newest.shape, tree.max_recorded_priority),
-            )
-        )
-        return _set_priorities(tree, indexes.ravel(), priorities.ravel(), valid.ravel())
+        # An overwritten row can be fresh again, and a fresh one orphaned.
+        valid = state.buf.experience["valid"].reshape(-1)
+        live = state.live.at[overwritten].set(False, mode="drop")
+        live = live.at[fresh].set(valid.at[fresh].get(mode="fill", fill_value=False), mode="drop")
+        live = live.at[orphaned].set(False, mode="drop")
+
+        blocks, counts = live.reshape(-1, BLOCK), state.block_counts
+        rows = jnp.concatenate((overwritten, fresh, orphaned))
+        if rows.size < len(blocks):
+            touched = rows // BLOCK
+            sums = jnp.sum(blocks.at[touched].get(mode="fill", fill_value=False), axis=1)
+            counts = counts.at[touched].set(sums, mode="drop")
+        else:
+            counts = jnp.sum(blocks, axis=1)
+
+        buf = state.buf
+        if self.priority is not None:
+            # Only fresh ones of these rows are live now. Repeated rows repeat their priority.
+            tree = buf.sum_tree_state
+            started = live.at[rows].get(mode="fill", fill_value=False)
+            tree = _set_priorities(tree, rows, tree.max_recorded_priority * started)
+            buf = buf.replace(running_index=state.steps, sum_tree_state=tree)
+        return state._replace(buf=buf, live=live, block_counts=counts)
 
     def sample(self, batch_size: int, beta=0.4):
         if batch_size < 1:
@@ -474,13 +430,11 @@ class FlashbaxReplayBuffer:
     def require_sampleable(self, beta):
         """Raise for an invalid ``beta`` or an empty replay, before any compiled sampling.
 
-        The replay never empties again, so the device is asked for its size only once.
+        The replay never empties again (see ``_times``), so its size is downloaded only once.
         """
         if self.priority is not None and not 0 <= beta <= 1:
             raise ValueError("beta must be in [0, 1]")
-        if self._sample_ready:
-            return
-        if len(self) == 0:
+        if not self._sample_ready and len(self) == 0:
             raise ValueError("Cannot sample from empty replay")
         self._sample_ready = True
 
@@ -488,77 +442,80 @@ class FlashbaxReplayBuffer:
         """The batch that the next ``sample`` of this size draws, without drawing it."""
         return self._sample_compiled(self.state, self._key, batch_size, beta)[1]
 
-    def _uniform_indexes(self, state, key, batch_size):
-        """Draw uniformly over ready starts, including unevenly active workers."""
-        _, item_key = jax.random.split(key)
-        ranks = jax.random.randint(item_key, (batch_size,), 0, state.size)
-        cumulative = jnp.cumsum(state.ready)
-        workers = jnp.searchsorted(cumulative, ranks, side="right", method="scan_unrolled")
-        available = cumulative[workers] - ranks
-        starts = (state.write[workers] - state.pending[workers] - available) % self._times
-        return starts, workers
-
     def _sample(self, state, key, batch_size, beta):
         key, sample_key = jax.random.split(key)
-        extra = {}
         if self.priority is None:
-            starts, workers = self._uniform_indexes(state, sample_key, batch_size)
-        else:
-            tree = state.sum_tree_state
-            indexes = _stratified_indexes(tree, sample_key, batch_size)
-            priorities = sum_tree.get_batch(tree, indexes)
-            if self.priority.eps == 0:
-                # No probability distribution exists if every live leaf is zero.
-                # Fall back to uniform draws over complete starts with unit weights.
-                times, lanes = self._uniform_indexes(state, sample_key, batch_size)
-                indexes = jnp.where(tree.nodes[0] > 0, indexes, times * self.worker_size + lanes)
-                priorities = jnp.where(tree.nodes[0] > 0, priorities, 1)
-            extra = {"indexes": indexes, "weights": (jnp.min(priorities) / priorities) ** beta}
-            starts, workers = divmod(indexes, self.worker_size)
+            return key, self._read(state, self._uniform_rows(state, sample_key, batch_size))
+        tree = state.buf.sum_tree_state
+        rows = _stratified_indexes(tree, sample_key, batch_size)
+        priorities = sum_tree.get_batch(tree, rows)
+        if self.priority.eps == 0:
+            # All priorities can become zero, which prefers no row.
+            empty = tree.nodes[0] <= 0
+            rows = jnp.where(empty, self._uniform_rows(state, sample_key, batch_size), rows)
+            priorities = jnp.where(empty, 1, priorities)
+        weights = (jnp.min(priorities) / priorities) ** beta
+        return key, {**self._read(state, rows), "weights": weights, "indexes": rows}
 
-        depth = self.prediction_depth or self.n_step
-        offsets = jnp.arange(depth)
-        times = (starts[:, None] + offsets) % self._times
-        ends = state.ends[times, workers[:, None]]
-        # The first end is included; later rows belong to another episode.
-        steps = jnp.min(jnp.where(ends, offsets + 1, depth), axis=1)
-        positions = state.obs_index[starts, workers]
-        if self.prediction_depth is not None:
-            available = (state.write[workers] - starts - 1) % self._times + 1
-            steps = jnp.minimum(steps, available)
-            return key, {**self._sample_sequence(state, starts, workers, positions, steps), **extra}
+    def _uniform_rows(self, state, key, batch_size):
+        """Uniform live rows: the block that holds each random rank, then the row within it.
 
-        rewards = state.rewards[times, workers[:, None]]
-        rewards = jnp.sum(
-            jnp.where(offsets < steps[:, None], rewards * self.gamma**offsets, 0), axis=1
+        Neither step loops: a GPU would synchronize with the host at every iteration.
+        """
+        ends = jnp.cumsum(state.block_counts)
+        ranks = jax.random.randint(key, (batch_size,), 0, ends[-1])
+        blocks = jnp.searchsorted(ends, ranks, side="right", method="scan_unrolled")
+        ranks = ranks - (ends - state.block_counts)[blocks]
+        live = jnp.cumsum(state.live.reshape(-1, BLOCK)[blocks], axis=1)
+        return blocks * BLOCK + jnp.argmax(live > ranks[:, None], axis=1)
+
+    def _read(self, state, rows):
+        """Transitions that start at these rows, or sequences of them for self-prediction."""
+        stored = dict(state.buf.experience)
+        # N-step returns need only the first observation and the last one of a window.
+        obses = stored["obses"] if self.prediction_depth is not None else stored.pop("obses")
+        windows = prioritised_trajectory_buffer._get_sample_trajectories(
+            rows, self._times, 1, self.window, state.buf.replace(experience=stored)
         )
-        last = (starts + steps - 1) % self._times
-        terminated = state.terminated[last, workers].astype(jnp.float32)
-        return key, {
-            "obses": jax.tree.map(lambda x: x[positions, workers], state.observations),
-            "actions": state.actions[starts, workers],
-            "rewards": rewards[:, None],
-            "nxtobses": jax.tree.map(
-                lambda x: x[(positions + steps) % self._obs_times, workers], state.observations
-            ),
-            "terminateds": terminated[:, None],
-            **extra,
-        }
+        samples, offsets = jnp.arange(len(rows)), jnp.arange(self.window)
+        ends = windows["ends"][:, : self.depth]
+        ended = jnp.any(ends, axis=1)
+        steps = jnp.where(ended, jnp.argmax(ends, axis=1) + 1, self.depth)
+        last = steps - 1
+        filled = offsets < steps[:, None]
+        slots = windows["term_slot"][samples, last]
 
-    def _sample_sequence(self, state, starts, workers, positions, steps):
-        # Repeat the last transition for padding. Even on timeout the last
-        # observation is the real successor, never the next episode's reset.
-        offsets = jnp.arange(self.prediction_depth)
-        times = (starts[:, None] + jnp.minimum(offsets, steps[:, None] - 1)) % self._times
-        obs_steps = jnp.minimum(jnp.arange(self.prediction_depth + 1), steps[:, None])
-        obs_indexes = (positions[:, None] + obs_steps) % self._obs_times
-        workers = workers[:, None]
+        def observe(rows):
+            return jax.tree.map(lambda obs: obs[rows // self._times, rows % self._times], obses)
+
+        def select(mask, value, other):
+            return jnp.where(jnp.expand_dims(mask, range(mask.ndim, value.ndim)), value, other)
+
+        following = rows // self._times * self._times + (rows + steps) % self._times
+        successors = jax.tree.map(
+            lambda ring, obs: select(ended, ring[slots], obs),
+            state.terminal["obses"],
+            observe(following),
+        )
+        if self.prediction_depth is not None:
+            # Past an episode end, the last transition repeats.
+            repeated = samples[:, None], jnp.minimum(offsets[:-1], last[:, None])
+            return {
+                "obses": jax.tree.map(
+                    lambda obs, successor: select(filled, obs, successor[:, None]),
+                    windows["obses"],
+                    successors,
+                ),
+                **{key: windows[key][repeated] for key in ("actions", "rewards", "terminateds")},
+                "filled": filled[:, :-1],
+            }
+        returns = jnp.sum(jnp.where(filled, windows["rewards"] * self.gamma**offsets, 0), axis=1)
         return {
-            "obses": jax.tree.map(lambda x: x[obs_indexes, workers], state.observations),
-            "actions": state.actions[times, workers],
-            "rewards": state.rewards[times, workers],
-            "terminateds": state.terminated[times, workers],
-            "filled": offsets < steps[:, None],
+            "obses": observe(rows),
+            "actions": windows["actions"][:, 0],
+            "rewards": returns[:, None],
+            "nxtobses": successors,
+            "terminateds": windows["terminateds"][samples, last].astype(jnp.float32)[:, None],
         }
 
     def update_priorities(self, indexes, priorities):
@@ -566,24 +523,17 @@ class FlashbaxReplayBuffer:
             raise ValueError("Priority updates require prioritized replay")
         if prod(np.shape(indexes)) != prod(np.shape(priorities)) or not prod(np.shape(indexes)):
             raise ValueError("Priority indexes and values must have matching non-empty shapes")
-        self.state = self._update_compiled(
-            self.state, *jax.device_put((indexes, priorities), self.device)
-        )
+        indexes, priorities = jax.device_put((indexes, priorities), self.device)
+        self.state = self._update_compiled(self.state, indexes, priorities)
 
     def _update_priorities(self, state, indexes, priorities):
         assert self.priority is not None
-        indexes = indexes.reshape(-1).astype(jnp.int32)
+        tree, rows = state.buf.sum_tree_state, indexes.reshape(-1).astype(jnp.int32)
         priorities = jnp.abs(priorities.reshape(-1).astype(jnp.float32)) + self.priority.eps
-        # A delayed priority must not revive an evicted or incomplete start.
-        times, workers = divmod(indexes, self.worker_size)
-        stop = state.write[workers] - state.pending[workers]
-        live = (stop - 1 - times) % self._times < state.ready[workers]
-        return state._replace(
-            sum_tree_state=_set_priorities(
-                state.sum_tree_state,
-                indexes,
-                # Zero stays zero, also with an exponent of zero.
-                jnp.where(priorities == 0, 0, priorities**self.priority.alpha),
-                live & (indexes >= 0) & (times < self._times),
-            )
-        )
+        # Zero stays zero, also with an exponent of zero.
+        priorities = jnp.where(priorities == 0, 0, priorities**self.priority.alpha)
+        # Newer steps may have replaced or excluded the rows since they were sampled.
+        live = (rows >= 0) & state.live.at[rows].get(mode="fill", fill_value=False)
+        rows = jnp.where(live, rows, tree.capacity)
+        tree = _set_priorities(tree, rows, priorities)
+        return state._replace(buf=state.buf.replace(sum_tree_state=tree))
