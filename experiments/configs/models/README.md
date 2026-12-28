@@ -79,6 +79,61 @@ An integer `visual_projection` uses the model's single `activation` name (defaul
 
 Haiku and the spatial encoders in SPR and BBF reject this option. XQC also rejects it because its unit-norm update skips dense layers inside the image encoder.
 
+## Initialization
+
+Without `init`, every builder keeps its own initial weights: mostly uniform kernels with random biases. `init` in a model JSON replaces them by the role of each layer. It is resolved once, when the parameters are created, and does not change their shapes or the compiled training step.
+
+```json
+{
+  "type": "mlp",
+  "layers": [512],
+  "init": "orthogonal"
+}
+```
+
+With a projection after the CNN, this is the network of CleanRL for Atari PPO. Use it for both `actor_model` and `critic_model`:
+
+```json
+{
+  "type": "mlp",
+  "layers": [],
+  "visual_projection": { "units": 512, "activation": "relu" },
+  "init": "orthogonal"
+}
+```
+
+A preset is the name of a kernel initializer with the scales of a reference implementation. Both presets set the biases to zero.
+
+| Preset         | `conv_scale` | `hidden_scale` | `policy_scale` | `value_scale` | Reference                    |
+| -------------- | ------------ | -------------- | -------------- | ------------- | ---------------------------- |
+| `orthogonal`   | √2           | √2             | 0.01           | 1             | CleanRL PPO                  |
+| `lecun_normal` | 1            | 1              | 1              | 1             | Flax defaults, as in SBX TQC |
+
+To change a preset, write an object. `kernel` is required, and the other keys default to the values of its preset. Scales multiply the kernel and must be positive.
+
+```json
+{
+  "type": "mlp",
+  "layers": [256, 256],
+  "init": {
+    "kernel": "orthogonal",
+    "bias": "zeros",
+    "hidden_scale": 1.0,
+    "value_scale": 0.5
+  }
+}
+```
+
+- `conv_scale`: every convolution. As with `embedding_mode`, the encoder of shared `unified_` images, with its `visual_projection`, takes the `init` of `actor_model`.
+- `hidden_scale`: every dense layer that is not a head, including `visual_projection`, the encoders of TD7, the embeddings of IQN and FQF, and the projections of SPR and BBF.
+- `policy_scale`: the action logits, or the mean and the standard deviation of a policy, and the head of FQF that proposes the quantile fractions.
+- `value_scale`: the values, quantiles, or category logits of a critic or Q-network, including both streams of a dueling network. In TQC and QRDQN it replaces the default bound, which shrinks with the number of quantiles.
+- `bias`: `zeros`, or `default` for the biases that the builder uses without `init`. The standard deviation head of SAC, TQC, and CrossQ keeps its bias of 10 in both cases, because that bias sets the initial exploration.
+
+A model ignores the scales of roles that it does not have, so an actor and a critic can share a file. The noise of noisy layers and all normalization layers keep their initial values.
+
+`init` works with Flax for `mlp` and `simba`. It is an error for SIMBAv2, FlashSAC, and XQC, which normalize their kernels to unit norm so that a scale would have no effect, and for the Haiku builders.
+
 ## Paths, Input, and Output
 
 `exp` resolves every relative model path against **the directory that contains the YAML file**. The same rule applies to overrides such as `--set actor_model=...`. When you run `pg`, `dpg`, `qnet`, `impala`, `apex_dpg`, or `apex_qnet` directly, paths are resolved against the current directory.

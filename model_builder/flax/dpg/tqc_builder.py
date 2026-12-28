@@ -5,7 +5,7 @@ import numpy as np
 
 from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.dpg.gaussian_blocks import Actor
-from model_builder.flax.initializers import clip_factorized_uniform
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.layers import Dense, SimbaV2Head, network_body
 from model_builder.flax.Module import PreProcess, critic_ensemble
 from model_builder.model_config import DEFAULT_MLP, ModelConfig, ResidualConfig
@@ -31,14 +31,17 @@ class Critic(nn.Module):
             return SimbaV2Head(
                 self.network.blocks[-1], self.support_n, compute_dtype=self.network.compute_dtype
             )(features)
-        return self.layer(self.support_n, kernel_init=clip_factorized_uniform(3 / self.support_n))(
-            features
-        )
+        return self.layer(
+            self.support_n,
+            **layer_init(
+                self.network.init, "value", kernel_init=clip_factorized_uniform(3 / self.support_n)
+            )
+        )(features)
 
 
 def model_builder_maker(observation_space, action_size, support_n, policy_kwargs, critic_num=2):
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
-        policy_kwargs, allowed_types=("mlp", "simba", "simbav2")
+        policy_kwargs, allowed_types=("mlp", "simba", "simbav2"), supports_init=True
     )
 
     def model_builder(key=None, print_model=False):

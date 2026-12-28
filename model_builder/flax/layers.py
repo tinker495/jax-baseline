@@ -1,13 +1,14 @@
 from collections.abc import Callable
+from typing import Any
 
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
 from flax.linen.dtypes import promote_dtype
 
-from model_builder.flax.initializers import clip_factorized_uniform
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.precision import dot_general_in
-from model_builder.model_config import ACTIVATIONS, MLPConfig, ModelConfig
+from model_builder.model_config import ACTIVATIONS, InitConfig, MLPConfig, ModelConfig
 
 SIGMA_INIT = 0.5
 
@@ -19,6 +20,18 @@ LOG_STD_MEAN = (LOG_STD_MAX + LOG_STD_MIN) / 2.0
 
 def avgl1norm(x: jnp.ndarray, epsilon: float = 1e-6) -> jnp.ndarray:
     return x / (jnp.abs(x).mean(axis=-1, keepdims=True) + epsilon)
+
+
+def log_std_init(init: InitConfig | None) -> dict[str, Any]:
+    """Initializers of the head for the log standard deviation of a squashed Gaussian policy.
+
+    Its bias is the initial standard deviation, not noise to remove: at 0, the policy would start
+    with a standard deviation of exp(-9) and not explore. So an ``init`` changes only the kernel.
+    """
+    return {
+        **layer_init(init, "policy", kernel_init=clip_factorized_uniform(3)),
+        "bias_init": lambda key, shape, dtype: jnp.full(shape, 10.0, dtype=dtype),
+    }
 
 
 class Dense(nn.Dense):
@@ -298,19 +311,23 @@ def network_body(
     """
     compute_dtype = network.compute_dtype
     dot_general = dot_general_in(compute_dtype)
+    init = layer_init(network.init, "hidden")
     if isinstance(network, MLPConfig):
         for hidden in network.layers:
             features = ACTIVATIONS[hidden.activation](
-                layer(hidden.units, dot_general=dot_general)(features)
+                layer(hidden.units, dot_general=dot_general, **init)(features)
             )
         return features
     if network.kind == "simba":
-        features = layer(network.blocks[0], dot_general=dot_general)(features)
+        features = layer(network.blocks[0], dot_general=dot_general, **init)(features)
         for width in network.blocks:
             if features.shape[-1] != width:
-                features = layer(width, dot_general=dot_general)(features)
+                features = layer(width, dot_general=dot_general, **init)(features)
             features = ResidualBlock(
-                width, activation=ACTIVATIONS[network.activation], compute_dtype=compute_dtype
+                width,
+                activation=ACTIVATIONS[network.activation],
+                compute_dtype=compute_dtype,
+                **init,
             )(features)
         return nn.LayerNorm()(features)
     if network.kind == "simbav2":

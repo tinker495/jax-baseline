@@ -34,6 +34,7 @@ def qnet_model_kwargs(
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
     allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
     allow_visual_projection: bool = True,
+    supports_init: bool = False,
 ) -> dict:
     options = {} if policy_kwargs is None else dict(policy_kwargs)
     if {"node", "hidden_n", "embedding_mode", "visual_projection"} & options.keys():
@@ -44,6 +45,7 @@ def qnet_model_kwargs(
             default,
             allowed_embeddings=allowed_embeddings,
             allow_visual_projection=allow_visual_projection,
+            allow_init=supports_init,
         ),
         options.pop("compute_dtype", None),
         allowed_compute_dtypes,
@@ -116,8 +118,12 @@ def split_actor_critic_kwargs(
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
     allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
     allow_visual_projection: bool = True,
+    supports_init: bool = False,
 ) -> tuple[dict, dict]:
-    """Resolve independent actor/critic descriptions at the builder boundary."""
+    """Resolve independent actor/critic descriptions at the builder boundary.
+
+    Builders that apply ``init`` to their layers opt in with ``supports_init``. The others reject it.
+    """
     options = {} if policy_kwargs is None else dict(policy_kwargs)
     if set(options) & {
         "node",
@@ -134,6 +140,7 @@ def split_actor_critic_kwargs(
         allowed_types=allowed_types,
         allowed_embeddings=allowed_embeddings,
         allow_visual_projection=allow_visual_projection,
+        allow_init=supports_init,
     )
     critic = resolve_model_config(
         options.pop("critic_model", None),
@@ -141,6 +148,7 @@ def split_actor_critic_kwargs(
         allowed_types=allowed_types,
         allowed_embeddings=allowed_embeddings,
         allow_visual_projection=allow_visual_projection,
+        allow_init=supports_init,
     )
     compute_dtype = options.pop("compute_dtype", None)
     actor = _with_compute_dtype(actor, compute_dtype, allowed_compute_dtypes)

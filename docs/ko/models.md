@@ -117,6 +117,74 @@ Atari PPO에서 `actor_model`과 `critic_model`을 모두
 Haiku와 공간 차원을 유지하는 SPR 및 BBF는 이 옵션을 지원하지 않습니다.
 XQC는 이미지 인코더 내부의 밀집층에 단위 노름 제약을 적용할 수 없어 이 옵션을 허용하지 않습니다.
 
+## 초기화
+
+`init`이 없으면 각 빌더가 정한 초기 가중치를 그대로 사용합니다. 대부분 균등 분포 커널과
+무작위 편향입니다. 모델 JSON에 `init`을 지정하면 층의 역할에 따라 초깃값을 바꿉니다.
+파라미터를 만들 때 한 번만 적용하며, 파라미터의 형태와 컴파일된 학습 단계는 바뀌지 않습니다.
+
+```json
+{
+  "type": "mlp",
+  "layers": [512],
+  "init": "orthogonal"
+}
+```
+
+CNN 출력 투영층과 함께 쓰면 CleanRL의 Atari PPO 네트워크가 됩니다.
+`actor_model`과 `critic_model`에 모두 사용합니다.
+
+```json
+{
+  "type": "mlp",
+  "layers": [],
+  "visual_projection": { "units": 512, "activation": "relu" },
+  "init": "orthogonal"
+}
+```
+
+프리셋은 커널 초기화 함수의 이름이며, 참조 구현의 스케일을 함께 지정합니다.
+두 프리셋 모두 편향을 0으로 설정합니다.
+
+| 프리셋         | `conv_scale` | `hidden_scale` | `policy_scale` | `value_scale` | 참조                  |
+| -------------- | ------------ | -------------- | -------------- | ------------- | --------------------- |
+| `orthogonal`   | √2           | √2             | 0.01           | 1             | CleanRL PPO           |
+| `lecun_normal` | 1            | 1              | 1              | 1             | Flax 기본값 (SBX TQC) |
+
+프리셋의 일부를 바꾸려면 객체로 작성합니다. `kernel`은 필수이고, 나머지 키의 기본값은
+해당 프리셋의 값입니다. 스케일은 커널에 곱하는 값이며 양수여야 합니다.
+
+```json
+{
+  "type": "mlp",
+  "layers": [256, 256],
+  "init": {
+    "kernel": "orthogonal",
+    "bias": "zeros",
+    "hidden_scale": 1.0,
+    "value_scale": 0.5
+  }
+}
+```
+
+- `conv_scale`: 모든 합성곱 층. `embedding_mode`와 마찬가지로 공유 `unified_` 이미지의
+  인코더와 그 `visual_projection`에는 `actor_model`의 `init`을 적용합니다.
+- `hidden_scale`: 출력 헤드가 아닌 모든 dense 층. `visual_projection`, TD7의 인코더, IQN과 FQF의 임베딩,
+  SPR과 BBF의 투영 층을 포함합니다.
+- `policy_scale`: 행동 로짓 또는 정책의 평균과 표준편차 헤드, 그리고 분위수 비율을 제안하는
+  FQF의 헤드.
+- `value_scale`: critic이나 Q-네트워크의 가치, 분위수, 범주 로짓 헤드. dueling 네트워크의
+  두 갈래를 모두 포함합니다. TQC와 QRDQN에서는 분위수 개수에 따라 작아지는 기본 범위를 대체합니다.
+- `bias`: `zeros` 또는 `default`. `default`는 `init`이 없을 때 빌더가 사용하는 편향입니다.
+  SAC, TQC, CrossQ의 표준편차 헤드는 두 경우 모두 편향 10을 유지합니다.
+  이 편향이 초기 탐색의 크기를 정하기 때문입니다.
+
+모델에 없는 역할의 스케일은 무시하므로 actor와 critic이 같은 파일을 사용할 수 있습니다.
+noisy 층의 노이즈와 모든 정규화 층은 원래 초깃값을 유지합니다.
+
+`init`은 Flax의 `mlp`와 `simba`에서 사용할 수 있습니다. SIMBAv2, FlashSAC, XQC는 커널을
+단위 노름으로 정규화해 스케일이 효과가 없으므로 오류로 처리하며, Haiku 빌더에서도 오류입니다.
+
 ## 경로와 입출력
 
 `exp`는 모든 모델 상대 경로를 **YAML 파일이 있는 디렉터리** 기준으로 해석합니다.

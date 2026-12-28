@@ -4,7 +4,7 @@ import flax.linen as nn
 import jax.numpy as jnp
 
 from model_builder.flax.apply import get_apply_fn_flax_module
-from model_builder.flax.initializers import clip_factorized_uniform
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.layers import Dense, NoisyDense, network_body
 from model_builder.flax.Module import PreProcess
 from model_builder.model_config import MLPConfig
@@ -31,11 +31,19 @@ class Model(nn.Module):
     def __call__(self, feature: jnp.ndarray) -> jnp.ndarray:
         if not self.dueling:
             q_net = network_body(feature, self.network, self.layer)
-            return self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(0.01))(q_net)
+            return self.layer(
+                self.action_size[0],
+                **layer_init(self.network.init, "value", kernel_init=clip_factorized_uniform(0.01)),
+            )(q_net)
         v = network_body(feature, self.network, self.layer)
-        v = self.layer(1, kernel_init=clip_factorized_uniform(0.01))(v)
+        v = self.layer(
+            1, **layer_init(self.network.init, "value", kernel_init=clip_factorized_uniform(0.01))
+        )(v)
         a = network_body(feature, self.network, self.layer)
-        a = self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(0.01))(a)
+        a = self.layer(
+            self.action_size[0],
+            **layer_init(self.network.init, "value", kernel_init=clip_factorized_uniform(0.01)),
+        )(a)
         return v + a - jnp.mean(a, axis=1, keepdims=True)
 
 
@@ -46,9 +54,12 @@ def make_qnet_builder(
     dueling_model,
     param_noise,
     policy_kwargs,
+    *,
+    supports_init: bool = False,
     **head_kwargs
 ):
-    policy_kwargs = qnet_model_kwargs(policy_kwargs)
+    """``supports_init`` declares that ``model_cls`` applies the ``init`` of its network."""
+    policy_kwargs = qnet_model_kwargs(policy_kwargs, supports_init=supports_init)
 
     def model_builder(key=None, print_model=False):
         class Merged(nn.Module):
@@ -90,5 +101,11 @@ def make_qnet_builder(
 
 def model_builder_maker(observation_space, action_space, dueling_model, param_noise, policy_kwargs):
     return make_qnet_builder(
-        observation_space, Model, action_space, dueling_model, param_noise, policy_kwargs
+        observation_space,
+        Model,
+        action_space,
+        dueling_model,
+        param_noise,
+        policy_kwargs,
+        supports_init=True,
     )

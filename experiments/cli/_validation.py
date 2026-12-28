@@ -196,6 +196,7 @@ def parse_runner_args(
                     else ("normal", "resnet"),
                     allow_visual_projection=args.model_lib == "flax"
                     and builder not in ("spr", "bbf", "xqc"),
+                    allow_init=args.model_lib == "flax" and builder != "xqc",
                 )
                 if builder == "td7" and isinstance(model, MLPConfig) and not model.layers:
                     raise ValueError("TD7 models require at least one hidden layer")

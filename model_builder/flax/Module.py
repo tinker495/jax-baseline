@@ -1,7 +1,6 @@
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
-import flax
 import flax.linen as nn
 import jax.numpy as jnp
 from flax.linen.module import (  # pylint: disable=g-multiple-import
@@ -13,15 +12,23 @@ from flax.linen.normalization import _canonicalize_axes, _compute_stats, _normal
 from jax import lax
 from jax.nn import initializers
 
+from model_builder.flax.initializers import layer_init
 from model_builder.flax.layers import Dense
 from model_builder.flax.precision import conv_general_dilated_in, dot_general_in
-from model_builder.model_config import ACTIVATIONS, LayerConfig, MLPConfig, ModelConfig
+from model_builder.model_config import (
+    ACTIVATIONS,
+    InitConfig,
+    LayerConfig,
+    MLPConfig,
+    ModelConfig,
+)
 from model_builder.utils import observation_role_keys
 
 
 class ResBlock(nn.Module):
     filters: int
     compute_dtype: str = "float32"
+    init_config: InitConfig | None = None
 
     @nn.compact
     def __call__(self, inputs):
@@ -30,7 +37,7 @@ class ResBlock(nn.Module):
             kernel_size=(3, 3),
             strides=(1, 1),
             padding="SAME",
-            kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            **layer_init(self.init_config, "conv", kernel_init=initializers.orthogonal(1.0)),
             conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(inputs)
         x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x)
@@ -40,7 +47,7 @@ class ResBlock(nn.Module):
             kernel_size=(3, 3),
             strides=(1, 1),
             padding="SAME",
-            kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            **layer_init(self.init_config, "conv", kernel_init=initializers.orthogonal(1.0)),
             conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(x)
         x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x)
@@ -51,6 +58,7 @@ class ResBlock(nn.Module):
 class ImpalaBlock(nn.Module):
     filters: int
     compute_dtype: str = "float32"
+    init_config: InitConfig | None = None
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
@@ -59,12 +67,12 @@ class ImpalaBlock(nn.Module):
             kernel_size=3,
             strides=1,
             padding="SAME",
-            kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            **layer_init(self.init_config, "conv", kernel_init=initializers.orthogonal(1.0)),
             conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(x)
         x = nn.max_pool(x, window_shape=(3, 3), strides=(2, 2), padding="SAME")
-        x = ResBlock(self.filters, compute_dtype=self.compute_dtype)(x)
-        x = ResBlock(self.filters, compute_dtype=self.compute_dtype)(x)
+        x = ResBlock(self.filters, self.compute_dtype, self.init_config)(x)
+        x = ResBlock(self.filters, self.compute_dtype, self.init_config)(x)
         return x
 
 
@@ -78,15 +86,21 @@ def visual_embedding(
     multiple: int = 1,
     compute_dtype: str = "float32",
     visual_projection: LayerConfig | None = None,
+    init_config: InitConfig | None = None,
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
     """Image encoder that convolves in ``compute_dtype`` and returns float32 features."""
+    conv_init = layer_init(init_config, "conv", kernel_init=initializers.orthogonal(1.0))
     output_layers = [flatten_fn] if flatten else []
     if visual_projection is not None:
         if not flatten:
             raise ValueError("visual_projection requires flattened image features")
         output_layers.extend(
             [
-                Dense(visual_projection.units, dot_general=dot_general_in(compute_dtype)),
+                Dense(
+                    visual_projection.units,
+                    dot_general=dot_general_in(compute_dtype),
+                    **layer_init(init_config, "hidden"),
+                ),
                 ACTIVATIONS[visual_projection.activation],
             ]
         )
@@ -94,9 +108,9 @@ def visual_embedding(
     if mode == "resnet":
         net = nn.Sequential(
             [
-                ImpalaBlock(16 * multiple, compute_dtype=compute_dtype),
-                ImpalaBlock(32 * multiple, compute_dtype=compute_dtype),
-                ImpalaBlock(32 * multiple, compute_dtype=compute_dtype),
+                ImpalaBlock(16 * multiple, compute_dtype, init_config),
+                ImpalaBlock(32 * multiple, compute_dtype, init_config),
+                ImpalaBlock(32 * multiple, compute_dtype, init_config),
                 *output_layers,
             ]
         )
@@ -109,7 +123,7 @@ def visual_embedding(
                     kernel_size=[8, 8],
                     strides=[4, 4],
                     padding="VALID",
-                    kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    **conv_init,
                     conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
@@ -118,7 +132,7 @@ def visual_embedding(
                     kernel_size=[4, 4],
                     strides=[2, 2],
                     padding="VALID",
-                    kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    **conv_init,
                     conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
@@ -127,7 +141,7 @@ def visual_embedding(
                     kernel_size=[3, 3],
                     strides=[1, 1],
                     padding="VALID",
-                    kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    **conv_init,
                     conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
@@ -149,6 +163,7 @@ class PreProcess(nn.Module):
     role: Literal["actor", "critic"] = "actor"
     compute_dtype: str = "float32"
     visual_projection: LayerConfig | None = None
+    init_config: InitConfig | None = None
 
     @classmethod
     def from_network(cls, states_size, network: ModelConfig, **kwargs):
@@ -157,6 +172,7 @@ class PreProcess(nn.Module):
             embedding_mode=network.embedding_mode,
             compute_dtype=network.compute_dtype,
             visual_projection=network.visual_projection if isinstance(network, MLPConfig) else None,
+            init_config=network.init,
             **kwargs,
         )
 
@@ -170,6 +186,7 @@ class PreProcess(nn.Module):
                     multiple=self.multiple,
                     visual_projection=self.visual_projection,
                     compute_dtype=self.compute_dtype,
+                    init_config=self.init_config,
                 )
                 if len(st) == 3
                 else lambda x: x

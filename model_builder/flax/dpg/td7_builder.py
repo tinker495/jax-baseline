@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from model_builder.flax.apply import get_apply_fn_flax_module
-from model_builder.flax.initializers import clip_factorized_uniform
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.layers import Dense, SimbaV2Head, avgl1norm, network_body
 from model_builder.flax.Module import PreProcess, critic_ensemble
 from model_builder.flax.precision import dot_general_in
@@ -38,13 +38,14 @@ class Encoder(nn.Module):
             else self.network.blocks[0]
         )
         dot_general = dot_general_in(self.network.compute_dtype)
+        init = layer_init(self.network.init, "hidden")
         encoded = nn.Sequential(
             [
-                Dense(width, dot_general=dot_general),
+                Dense(width, dot_general=dot_general, **init),
                 jax.nn.elu,
-                Dense(width, dot_general=dot_general),
+                Dense(width, dot_general=dot_general, **init),
                 jax.nn.elu,
-                Dense(width, dot_general=dot_general),
+                Dense(width, dot_general=dot_general, **init),
             ]
         )(features)
         return avgl1norm(encoded) if self.normalize else encoded
@@ -72,11 +73,18 @@ class Actor(nn.Module):
             if isinstance(self.network, MLPConfig)
             else self.network.blocks[0]
         )
-        base = self.layer(width, dot_general=dot_general_in(self.network.compute_dtype))(features)
+        base = self.layer(
+            width,
+            dot_general=dot_general_in(self.network.compute_dtype),
+            **layer_init(self.network.init, "hidden"),
+        )(features)
         base = avgl1norm(base)
         encoded = network_body(jnp.concatenate([base, zs], axis=1), self.network, self.layer)
         return jax.nn.tanh(
-            self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(encoded)
+            self.layer(
+                self.action_size[0],
+                **layer_init(self.network.init, "policy", kernel_init=clip_factorized_uniform(3)),
+            )(encoded)
         )
 
 
@@ -104,10 +112,16 @@ class Critic(nn.Module):
             if isinstance(self.network, MLPConfig)
             else self.network.blocks[0]
         )
-        base = self.layer(width, dot_general=dot_general_in(self.network.compute_dtype))(concat)
+        base = self.layer(
+            width,
+            dot_general=dot_general_in(self.network.compute_dtype),
+            **layer_init(self.network.init, "hidden"),
+        )(concat)
         base = avgl1norm(base)
         encoded = network_body(jnp.concatenate([base, zs, zsa], axis=1), self.network, self.layer)
-        return self.layer(1, kernel_init=clip_factorized_uniform(3))(encoded)
+        return self.layer(
+            1, **layer_init(self.network.init, "value", kernel_init=clip_factorized_uniform(3))
+        )(encoded)
 
 
 def model_builder_maker(observation_space, action_size, policy_kwargs):
@@ -115,6 +129,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
         policy_kwargs,
         critic_default=MLPConfig((LayerConfig(256, "elu"),) * 2),
         allowed_types=("mlp", "simba", "simbav2"),
+        supports_init=True,
     )
     for options in (actor_kwargs, critic_kwargs):
         if isinstance(options["network"], MLPConfig) and not options["network"].layers:
