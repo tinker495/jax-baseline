@@ -2,9 +2,10 @@
 
 Owns replay sampling, SIMBA/reward normalization, PER priority updates, and metric
 logging. Algorithm subclasses only provide `_train_state` and the pure update
-`_train_step`; the base class compiles chunks of it (`_train_chunk`) for minibatches that a
-host replay sampled together. With a device replay, one compiled call
-(`_update_from_replay`) draws, trains on and reprioritises a minibatch per update. The
+`_train_step`. One compiled call runs a whole chunk of updates. With a host replay (the base
+class's `_train_chunk`) it records the queued rewards, normalizes the minibatches that were
+sampled together and trains on them. With a device replay (`_update_from_replay`) it draws,
+trains on and reprioritises a minibatch per update. The
 host owns the update schedule: every update runs a compiled variant specialised on static
 flags (actor update, reset, diagnostics), and diagnostics are computed only for pulses
 whose report will be logged. Every variant but the reset is compiled before the
@@ -18,8 +19,8 @@ import jax.numpy as jnp
 
 from jaxbl.core.replay_batching import (
     host_priority_values,
-    prepare_replay_batch,
     resize_batch,
+    split_batch,
     update_from_replay,
     zeros_like_outputs,
 )
@@ -50,6 +51,18 @@ class DPGTrainReport:
         return self.metrics["loss/qloss"]
 
 
+def changed_leaves(new, old_leaves):
+    """``new`` with None in place of every leaf that an update passed through untouched.
+
+    An array that a compiled call returns is always a new one: an untouched leaf would cost a
+    copy, and an untouched actor a download to the CPU acting mirror.
+    """
+    leaves, treedef = jax.tree.flatten(new)
+    return treedef.unflatten(
+        [None if leaf is old else leaf for leaf, old in zip(leaves, old_leaves, strict=True)]
+    )
+
+
 class DPGTrainingLifecycle:
     """Replay-driven local DPG training lifecycle."""
 
@@ -77,10 +90,11 @@ class DPGTrainingLifecycle:
                 carry, train, agent=agent, obs_stats=obs_stats, reward_stats=reward_stats
             )
 
-        carry, (_, metrics, counts) = agent._planned_updates(
+        old_leaves = jax.tree.leaves(learner)
+        (learner, *replay_carry), (_, metrics, counts) = agent._planned_updates(
             (learner, replay_state, replay_key), None, plan, update
         )
-        return *carry, (metrics, counts)
+        return changed_leaves(learner, old_leaves), *replay_carry, (metrics, counts)
 
     def _record_device_step(
         self,
@@ -184,12 +198,10 @@ class DPGTrainingLifecycle:
             self._chunk_flags(agent.train_steps_count, chunk_size, diagnostics)
         )
         agent.train_steps_count += chunk_size
-        (
-            (agent._train_state, agent._train_key, agent._update_count),
-            replay.state,
-            replay._key,
-            outputs,
-        ) = self._compiled_replay_update(*self._replay_inputs(), plan)
+        changes, replay.state, replay._key, outputs = self._compiled_replay_update(
+            *self._replay_inputs(), plan
+        )
+        agent._adopt_updates(changes, chunk_size)
         return DPGTrainReport(*outputs)
 
     def _train_one_chunk(self, chunk_size, diagnostics):
@@ -201,8 +213,7 @@ class DPGTrainingLifecycle:
         data = self._sample_batch(chunk_size * self.agent.batch_size)
         if not self._updates_compiled:
             self._compile_updates(data)
-        data = self._prepare_batch(data, chunk_size)
-        report = self.agent._train_chunk(data, plan)
+        report = self.agent._train_chunk(split_batch(data, chunk_size), plan)
         self._update_priorities(data, report)
         return report
 
@@ -225,14 +236,18 @@ class DPGTrainingLifecycle:
     def _compile_updates(self, data):
         """Rehearse the updates on a host replay sample."""
         agent = self.agent
+        if agent.reward_normalizer is not None:
+            # Records the queued rewards, so that the rehearsals below find none, and compiles the
+            # program that a longer queue than usual needs later.
+            agent.reward_normalizer.flush()
         with rehearsal(agent):
             for diagnostics in (False, True):
                 for chunk_size in update_chunk_sizes(agent):
-                    batch = self._prepare_batch(
+                    batches = split_batch(
                         resize_batch(data, chunk_size * agent.batch_size), chunk_size
                     )
                     for flags in self._reachable_flags(chunk_size, diagnostics):
-                        report = agent._train_chunk(batch, agent._update_plan(flags))
+                        report = agent._train_chunk(batches, agent._update_plan(flags))
                 agent._aggregate_train_reports([report, report])
         self._updates_compiled = True
 
@@ -256,12 +271,11 @@ class DPGTrainingLifecycle:
 
     def _replay_inputs(self):
         agent = self.agent
-        obs_rms = agent._policy_update_obs_rms() if agent.obs_rms_norm else None
         return (
-            (agent._train_state, agent._train_key, agent._update_count),
+            agent._learner,
             agent.replay_buffer.state,
             agent.replay_buffer._key,
-            None if obs_rms is None else obs_rms.stats,
+            agent._obs_stats(),
             None if agent.reward_normalizer is None else agent.reward_normalizer.stats,
         )
 
@@ -272,15 +286,6 @@ class DPGTrainingLifecycle:
                 self.agent.prioritized_replay_beta0,
             )
         return self.agent.replay_buffer.sample(batch_size)
-
-    def _prepare_batch(self, data, chunk_size):
-        return prepare_replay_batch(
-            data,
-            chunk_size=chunk_size,
-            batch_size=self.agent.batch_size,
-            obs_rms=self.agent._policy_update_obs_rms() if self.agent.obs_rms_norm else None,
-            rewards=self.agent.reward_normalizer,
-        )
 
     def _update_priorities(self, data, report):
         if not self.agent.prioritized_replay:

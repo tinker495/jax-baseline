@@ -17,6 +17,7 @@ from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.eval import evaluate_policy, record_and_test
 from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
 from jaxbl.core.normalization import RewardNormalizer, RunningMeanStd
+from jaxbl.core.replay_batching import learner_batches
 from jaxbl.core.replay_protocol import (
     DeviceReplayBuffer,
     LocalReplayNeed,
@@ -29,9 +30,9 @@ from jaxbl.core.rollout import ActionSelection, CheckpointTrainPulse, RolloutSpe
 from jaxbl.core.rollout_stats import EpisodeTracker
 from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.core.training_session import TrainingSession, off_policy_loop
-from jaxbl.core.update_schedule import SCAN_UNROLL
+from jaxbl.core.update_schedule import SCAN_UNROLL, steps_per_update_group
 from jaxbl.DDPG.metrics import stochastic_actor_metrics
-from jaxbl.DDPG.training import DPGTrainingLifecycle, DPGTrainReport
+from jaxbl.DDPG.training import DPGTrainingLifecycle, DPGTrainReport, changed_leaves
 from jaxbl.math.metrics import MetricTotals, reduce_metrics
 from jaxbl.optim import (
     OptimizerFactory,
@@ -221,7 +222,9 @@ class Deterministic_Policy_Gradient_Family:
             )
         self._compiled_actions = jax.jit(self._get_actions)
         self._compiled_eval_actions = jax.jit(self._get_eval_actions)
-        self._compiled_updates = jax.jit(self._planned_updates, static_argnums=2)
+        self._compiled_sample_update = jax.jit(self._update_from_sample, static_argnums=4)
+        # A host rollout queues this many reward rows between two regular pulses.
+        self._reward_rows = steps_per_update_group(self.worker_size, self.train_freq)
 
         self.eval_snapshot = None
         if self.obs_rms_norm:
@@ -308,6 +311,8 @@ class Deterministic_Policy_Gradient_Family:
 
     def _restore_checkpoint_state(self, state: CheckpointState):
         self.load_checkpoint_params(jax.device_put(state.params, self.memory_device))
+        # Fresh optimizer states are not committed to a device yet; see __init__.
+        self._train_state = jax.device_put(self._train_state, self.memory_device)
         self.train_steps_count = int(np.asarray(state.train_steps_count).item())
         self._update_count = jax.device_put(np.int32(self.train_steps_count), self.memory_device)
         self._ckpt_update_residual = float(np.asarray(state.ckpt_residual).item())
@@ -519,21 +524,29 @@ class Deterministic_Policy_Gradient_Family:
         for pattern, repeats in plan:
             size = len(pattern) * repeats
             segment = jax.tree.map(
-                lambda value, start=start, size=size, repeats=repeats, pattern=pattern: value[
-                    start : start + size
-                ].reshape(repeats, len(pattern), *value.shape[1:]),
-                batches,
+                lambda value, start=start, size=size: value[start : start + size], batches
             )
-            carry, output = jax.lax.scan(
-                partial(self._update_group, pattern=pattern, update=update),
-                carry,
-                segment,
-                length=repeats,
-                unroll=min(repeats, max(1, SCAN_UNROLL // len(pattern))),
-            )
-            outputs.append(
-                jax.tree.map(lambda value, size=size: value.reshape(size, *value.shape[2:]), output)
-            )
+            group = partial(self._update_group, pattern=pattern, update=update)
+            if repeats == 1:
+                # No loop: it would hide which leaves the updates pass through.
+                carry, output = group(carry, segment)
+            else:
+                carry, output = jax.lax.scan(
+                    group,
+                    carry,
+                    jax.tree.map(
+                        lambda value, groups=(repeats, len(pattern)): value.reshape(
+                            *groups, *value.shape[1:]
+                        ),
+                        segment,
+                    ),
+                    length=repeats,
+                    unroll=min(repeats, max(1, SCAN_UNROLL // len(pattern))),
+                )
+                output = jax.tree.map(
+                    lambda value, size=size: value.reshape(size, *value.shape[2:]), output
+                )
+            outputs.append(output)
             start += size
         priorities, metrics, metric_counts = jax.tree.map(
             lambda *values: jnp.concatenate(values), *outputs
@@ -542,21 +555,55 @@ class Deterministic_Policy_Gradient_Family:
             priorities = priorities.reshape(-1)
         return carry, (priorities, *reduce_metrics(metrics, metric_counts))
 
-    def _train_chunk(self, data, plan):
-        # The lifecycle already placed the batch on device; `indexes` only feeds the
-        # host-side priority write-back.
-        batch = {name: value for name, value in data.items() if name != "indexes"}
-        (
-            (self._train_state, self._train_key, self._update_count),
-            (
-                priorities,
-                metrics,
-                metric_counts,
-            ),
-        ) = self._compiled_updates(
-            (self._train_state, self._train_key, self._update_count), batch, plan
+    @property
+    def _learner(self):
+        """Device state that every compiled update takes: training state, PRNG key, update count."""
+        return self._train_state, self._train_key, self._update_count
+
+    def _adopt_updates(self, changes, updates):
+        """Take over what the last ``updates`` updates changed; other leaves keep their arrays."""
+        self._train_state, self._train_key, self._update_count = jax.tree.map(
+            lambda old, new: old if new is None else new, self._learner, changes
         )
-        return DPGTrainReport(metrics, metric_counts, priorities)
+
+    def _obs_stats(self):
+        return self._policy_update_obs_rms().stats if self.obs_rms_norm else None
+
+    def _update_from_sample(self, learner, reward_state, inputs, obs_stats, plan):
+        batches, pending_rewards = inputs
+        reward_stats = None
+        if self.reward_normalizer is not None:
+            reward_state = self.reward_normalizer.fold(reward_state, pending_rewards)
+            reward_stats = self.reward_normalizer.stats_of(reward_state)
+        batches = learner_batches(
+            batches,
+            agent=self,
+            chunk_size=len(batches["rewards"]),
+            obs_stats=obs_stats,
+            reward_stats=reward_stats,
+        )
+        old_leaves = jax.tree.leaves(learner)
+        learner, outputs = self._planned_updates(learner, batches, plan)
+        return changed_leaves(learner, old_leaves), reward_state, outputs
+
+    def _train_chunk(self, batches, plan):
+        """Train on host ``(chunk, batch, ...)`` arrays with one upload and one compiled call."""
+        normalizer = self.reward_normalizer
+        inputs = (
+            batches,
+            None if normalizer is None else normalizer.take_pending(self._reward_rows),
+        )
+        changes, reward_state, (priorities, metrics, counts) = self._compiled_sample_update(
+            self._learner,
+            None if normalizer is None else normalizer.rollout_state,
+            jax.device_put(inputs),
+            self._obs_stats(),
+            plan,
+        )
+        self._adopt_updates(changes, len(batches["rewards"]))
+        if normalizer is not None:
+            normalizer.rollout_state = reward_state
+        return DPGTrainReport(metrics, counts, priorities)
 
     def _aggregate_train_reports(self, reports):
         if len(reports) == 1:
@@ -599,9 +646,9 @@ class Deterministic_Policy_Gradient_Family:
     def _host_policy_actions(self, obs, eval, steps):
         """Act on the CPU backend from a mirror of the acting parameters.
 
-        The mirror is refreshed only when the parameters change (after an update or on a
-        snapshot switch), and the action carries move to the CPU once, so each step costs
-        one host-side compiled call. The PRNG stream is unchanged; CPU float32 matmuls
+        The mirror is refreshed only when an acting array is replaced (by an update that changed
+        it, a load or a snapshot switch), and the action carries move to the CPU once, so each
+        step costs one host-side compiled call. The PRNG stream is unchanged; CPU float32 matmuls
         differ slightly from the accelerator's default precision.
         """
         state = self._select_action_state(eval, steps)

@@ -193,7 +193,8 @@ def _host_record_row(expected, rewards, terminated, truncated, active):
     return np.stack([np.broadcast_to(np.asarray(value, np.float32), expected) for value in values])
 
 
-# Host steps queued before one upload; the statistics are read at most once per update or log.
+# Host steps queued at most. Learners fold the last few of them into their own compiled update;
+# more than that, and any other read of the statistics, goes through one program of this length.
 _PENDING_ROWS = 256
 
 
@@ -237,7 +238,7 @@ class RewardNormalizer:
         self.discounted_returns = jnp.zeros(int(worker_size), dtype=jnp.float32)
         self._all_active = jnp.ones(int(worker_size), dtype=bool)
         self._pending_rows = []
-        self._record_rows = jax.jit(self._scan_record_rows)
+        self._fold = jax.jit(self.fold)
 
     def record(self, rewards, terminated, truncated, active=None):
         if isinstance(rewards, jax.Array):
@@ -250,35 +251,56 @@ class RewardNormalizer:
             _check_record_shapes(self._all_active.shape, values)
             self.rollout_state = self.record_state(self.rollout_state, jax.device_put(values))
             return
-        # Host rollouts queue steps on the host and apply them in one upload and one compiled
-        # scan when the statistics are next read (one upload + call per step cost 0.3 ms).
-        self._pending_rows.append(
-            _host_record_row(self._all_active.shape, rewards, terminated, truncated, active)
-        )
+        # Host rollouts queue steps on the host until the statistics are next needed: one upload
+        # and one compiled call per step cost 0.3 ms.
+        row = _host_record_row(self._all_active.shape, rewards, terminated, truncated, active)
         if len(self._pending_rows) == _PENDING_ROWS:
-            self._flush()
+            # Not when the queue fills up: a learner may be about to fold all of it.
+            self.flush()
+        self._pending_rows.append(row)
 
-    def _flush(self):
-        if not self._pending_rows:
-            return
-        rows, self._pending_rows = self._pending_rows, []
-        padded = np.zeros((_PENDING_ROWS, *rows[0].shape), np.float32)
-        padded[: len(rows)] = rows
-        self.rollout_state = self._record_rows(
-            self.rollout_state, *jax.device_put((padded, np.arange(_PENDING_ROWS) < len(rows)))
-        )
+    def flush(self):
+        """Apply the queued host steps."""
+        if self._pending_rows:
+            pending = jax.device_put(self.take_pending(_PENDING_ROWS))
+            self.rollout_state = self._fold(self.rollout_state, pending)
 
-    def _scan_record_rows(self, state, rows, valid):
+    def take_pending(self, size):
+        """Dequeue the host steps as ``(rows, valid)`` of a fixed length, for :meth:`fold`.
+
+        The length is ``size``, or the longest queue if that is shorter. Steps older than the
+        last ``size`` are applied here.
+        """
+        size = min(size, _PENDING_ROWS)
+        overflow = len(self._pending_rows) - size
+        if overflow > 0:
+            newest = self._pending_rows[overflow:]
+            del self._pending_rows[overflow:]
+            self.flush()
+            self._pending_rows = newest
+        steps, self._pending_rows = self._pending_rows, []
+        rows = np.zeros((size, 4, *self._all_active.shape), np.float32)
+        if steps:
+            rows[: len(steps)] = steps
+        return rows, np.arange(size) < len(steps)
+
+    def fold(self, state, pending):
+        """Pure: record the steps of :meth:`take_pending` into ``state`` one by one.
+
+        The scan is not unrolled: XLA would fuse several steps into one kernel and round them
+        differently, so that the statistics would depend on the queue length.
+        """
+
         def step(state, row_valid):
             row, keep = row_valid
             new = self.record_state(state, row)
             return jax.tree.map(lambda n, o: jnp.where(keep, n, o), new, state), None
 
-        return jax.lax.scan(step, state, (rows, valid))[0]
+        return jax.lax.scan(step, state, pending)[0]
 
     @property
     def rollout_state(self):
-        self._flush()
+        self.flush()
         return (
             self.discounted_returns,
             self.rms.means["return"],
@@ -296,8 +318,13 @@ class RewardNormalizer:
 
     @property
     def stats(self):
-        self._flush()
-        return self.rms.vars["return"]
+        return self.stats_of(self.rollout_state)
+
+    @staticmethod
+    def stats_of(state):
+        """Pure: the part of ``rollout_state`` that :meth:`apply` reads."""
+        _, _, variance, _ = state
+        return variance
 
     @staticmethod
     def apply(rewards, stats):
@@ -312,15 +339,15 @@ class RewardNormalizer:
         return _normalize_rewards(jax.device_put(rewards), self.stats)
 
     def to_state(self):
-        self._flush()
+        self.flush()
         return self.rms.to_state()
 
     def reset(self):
-        self._flush()
+        self.flush()
         self.discounted_returns = _zeros_like(self.discounted_returns)
 
     def restore(self, state):
-        self._flush()
+        self.flush()
         self.rms = RunningMeanStd.from_state(state)
         self.reset()
 
@@ -392,10 +419,10 @@ class FlashSACRewardNormalizer(RewardNormalizer):
     def record_state(self, state, inputs):
         return _record_flashsac_returns(*state, inputs, gamma=self.gamma)
 
-    @property
-    def stats(self):
-        self._flush()
-        return self.rms.vars["return"], self.max_abs_return
+    @staticmethod
+    def stats_of(state):
+        _, _, variance, _, maximum = state
+        return variance, maximum
 
     def apply(self, rewards, stats):
         """Bound, not static: ``normalized_G_max`` is part of the compiled function."""
