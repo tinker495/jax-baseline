@@ -50,6 +50,18 @@ class DPGTrainReport:
         return self.metrics["loss/qloss"]
 
 
+def changed_leaves(new, old_leaves):
+    """``new`` with None in place of every leaf that an update passed through untouched.
+
+    An array that a compiled call returns is always a new one: an untouched leaf would cost a
+    copy, and an untouched actor a download to the CPU acting mirror.
+    """
+    leaves, treedef = jax.tree.flatten(new)
+    return treedef.unflatten(
+        [None if leaf is old else leaf for leaf, old in zip(leaves, old_leaves, strict=True)]
+    )
+
+
 class DPGTrainingLifecycle:
     """Replay-driven local DPG training lifecycle."""
 
@@ -77,10 +89,11 @@ class DPGTrainingLifecycle:
                 carry, train, agent=agent, obs_stats=obs_stats, reward_stats=reward_stats
             )
 
-        carry, (_, metrics, counts) = agent._planned_updates(
+        old_leaves = jax.tree.leaves(learner)
+        (learner, *replay_carry), (_, metrics, counts) = agent._planned_updates(
             (learner, replay_state, replay_key), None, plan, update
         )
-        return *carry, (metrics, counts)
+        return changed_leaves(learner, old_leaves), *replay_carry, (metrics, counts)
 
     def _record_device_step(
         self,
@@ -184,12 +197,10 @@ class DPGTrainingLifecycle:
             self._chunk_flags(agent.train_steps_count, chunk_size, diagnostics)
         )
         agent.train_steps_count += chunk_size
-        (
-            (agent._train_state, agent._train_key, agent._update_count),
-            replay.state,
-            replay._key,
-            outputs,
-        ) = self._compiled_replay_update(*self._replay_inputs(), plan)
+        changes, replay.state, replay._key, outputs = self._compiled_replay_update(
+            *self._replay_inputs(), plan
+        )
+        agent._adopt_updates(changes, chunk_size)
         return DPGTrainReport(*outputs)
 
     def _train_one_chunk(self, chunk_size, diagnostics):
@@ -258,7 +269,7 @@ class DPGTrainingLifecycle:
         agent = self.agent
         obs_rms = agent._policy_update_obs_rms() if agent.obs_rms_norm else None
         return (
-            (agent._train_state, agent._train_key, agent._update_count),
+            agent._learner,
             agent.replay_buffer.state,
             agent.replay_buffer._key,
             None if obs_rms is None else obs_rms.stats,
