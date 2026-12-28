@@ -13,6 +13,7 @@ import pytest
 
 from experiments.optimizers import make_optimizer_factory
 from jaxbl.A2C import base_class
+from jaxbl.core.epoch_buffer import encode_transition_flags
 from jaxbl.math.returns import normalize_advantage
 from jaxbl.PPO.ppo import PPO
 from jaxbl.SPO.spo import SPO
@@ -60,8 +61,7 @@ def _inputs(agent):
         actions[None],
         rng.standard_normal((1, size), dtype=np.float32),
         {"unified_obs": obs[None, 1:]},
-        np.zeros((1, size), dtype=bool),
-        np.zeros((1, size), dtype=bool),
+        encode_transition_flags(*np.zeros((2, 1, size), dtype=bool), True),
         jax.tree.map(lambda x: x[None], policy),
     )
     state = (agent.actor_params, agent.critic_params, agent.actor_opt_state, agent.critic_opt_state)
@@ -74,7 +74,7 @@ def test_learner_stablehlo_size(monkeypatch, algorithm):
     # loops duplicates the actor and critic gradients across all ten epochs.
     agent = _learner(monkeypatch, algorithm, "continuous", 2048, 64)
     state, key, rollout = _inputs(agent)
-    lowered = agent._train_step.lower(*state, key, *rollout, diagnostics=False)
+    lowered = agent._train_step.lower(*state, key, jnp.int32(0), *rollout, diagnostics=False)
     ir = lowered.as_text(dialect="stablehlo")
     ops = ir.count("stablehlo.")
     dots = ir.count("stablehlo.dot_general")
@@ -91,13 +91,13 @@ def _reference(agent, state, key, rollout):
     @jax.jit
     def update(state, batch, loss_key):
         actor, critic, actor_opt, critic_opt = state
-        obs, actions, old_value, target, *policy, adv = batch
+        obs, actions, old_value, target, *policy, adv, valid = batch
         actor_grad, _ = jax.grad(agent._actor_loss, has_aux=True)(
-            actor, obs, actions, *policy, normalize_advantage(adv), loss_key
+            actor, obs, actions, *policy, normalize_advantage(adv, valid), loss_key, valid
         )
         # Vector observations have no shared encoder parameters.
         loss, critic_grad = jax.value_and_grad(agent._critic_loss)(
-            critic, actor, obs, old_value, target, loss_key
+            critic, actor, obs, old_value, target, loss_key, valid
         )
 
         def step(params, opt_state, grad):
@@ -121,7 +121,7 @@ def _reference(agent, state, key, rollout):
             losses.append(loss)
         epoch_losses.append(jnp.mean(jnp.stack(losses)))
     metrics = {"loss/critic_loss": jnp.mean(jnp.stack(epoch_losses))}
-    return (*state, key, metrics), batches, keys
+    return (*state, key, jnp.int32(0), metrics), batches, keys
 
 
 @pytest.mark.parametrize("algorithm", [PPO, SPO, TPPO])
@@ -138,11 +138,13 @@ def test_epoch_scan_matches_reference(monkeypatch, algorithm, action_type):
 
     def observe(actor, obs, *args):
         rows = obs["unified_obs"][:, 0] * agent.batch_size
-        jax.debug.callback(seen.append, (rows, args[-1]), ordered=True)
+        jax.debug.callback(seen.append, (rows, args[-2]), ordered=True)
         return actor_loss(actor, obs, *args)
 
     monkeypatch.setattr(agent, "_actor_loss", observe)
-    actual = jax.device_get(agent._train_step(*state, key, *rollout, diagnostics=False))
+    actual = jax.device_get(
+        agent._train_step(*state, key, jnp.int32(0), *rollout, diagnostics=False)
+    )
     jax.effects_barrier()
     count = agent.epoch_num * (agent.batch_size // agent.minibatch_size)
     assert len(seen) == agent._optimizer_updates_per_train_step() == count
