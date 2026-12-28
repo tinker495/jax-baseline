@@ -550,9 +550,29 @@ def test_pulse_records_normalizes_and_trains_in_order(name, options, replay):
     assert_close(agent._train_state, learner, rtol=2e-3, atol=2e-4)
 
 
+def compiled_calls(directory, run):
+    """The functions that ``run`` calls compiled, in order; eager operations count as well."""
+    with jax.profiler.trace(directory):
+        run()
+    [trace] = directory.rglob("*.xplane.pb")
+    events = [
+        event
+        for plane in jax.profiler.ProfileData.from_file(str(trace)).planes
+        for line in plane.lines
+        for event in line.events
+        if event.name.startswith("PjitFunction(")
+    ]
+    # JAX records every call as a pair of nested events.
+    calls, end = [], 0.0
+    for event in sorted(events, key=lambda event: event.start_ns):
+        if event.start_ns >= end:
+            calls.append(event.name.removeprefix("PjitFunction(").removesuffix(")"))
+            end = event.start_ns + event.duration_ns
+    return calls
+
+
 # Author: ksjung (tinker495). Specifies the compilation boundary of AGENTS.md: recording a reward
 # costs no compiled call, and an update takes exactly one, with every kind of batch preparation.
-# The profiler lists each compiled call, and each eager operation, as a ``PjitFunction``.
 @pytest.mark.parametrize(
     "name, options",
     [
@@ -571,24 +591,41 @@ def test_an_update_is_one_compiled_call(tmp_path, name, options):
         agent.train_step(index, 1)
 
     step(1)
-    with jax.profiler.trace(tmp_path):
+
+    def steps():
         for index in range(2, 8):
             step(index)
-    [trace] = tmp_path.rglob("*.xplane.pb")
-    events = [
-        event
-        for plane in jax.profiler.ProfileData.from_file(str(trace)).planes
-        for line in plane.lines
-        for event in line.events
-        if event.name.startswith("PjitFunction(")
-    ]
-    # JAX records every call as a pair of nested events.
-    calls, end = [], 0.0
-    for event in sorted(events, key=lambda event: event.start_ns):
-        if event.start_ns >= end:
-            calls.append(event.name)
-            end = event.start_ns + event.duration_ns
-    assert calls == ["PjitFunction(_update_from_sample)"] * 6
+
+    assert compiled_calls(tmp_path, steps) == ["_update_from_sample"] * 6
+
+
+# Author: ksjung (tinker495). Specifies the bound of the reward queue: a regular pulse of up to 256
+# steps, a full queue included, is recorded inside its one update call, and only a longer queue takes
+# a second call first. The statistics equal those of recording every step on its own.
+@pytest.mark.parametrize(
+    "rows, expected",
+    [
+        (255, ["_update_from_sample"]),
+        (256, ["_update_from_sample"]),
+        (257, ["fold", "_update_from_sample"]),
+    ],
+)
+def test_a_full_reward_queue_still_fits_into_the_update(tmp_path, rows, expected):
+    agent = make_agent("FlashSAC", compiled=False, train_freq=256, gamma=0.99)
+    first, *steps = recorded_steps(np.random.default_rng(rows), 1 + rows, 1)
+    agent.reward_normalizer.record(*first)
+    agent.train_step(1, 1)
+
+    def pulse():
+        for step in steps:
+            agent.reward_normalizer.record(*step)
+        agent.train_step(2, 1)
+
+    assert compiled_calls(tmp_path, pulse) == expected
+    single = FlashSACRewardNormalizer(1, 0.99)
+    for step in [first, *steps]:
+        single.record(*map(jnp.asarray, step))
+    assert_same(agent.reward_normalizer.rollout_state, single.rollout_state)
 
 
 # Author: ksjung (tinker495). Specifies that every program is compiled before the first update:
@@ -612,11 +649,14 @@ def test_no_program_compiles_after_the_first_update(replay, loaded):
     agent.reward_normalizer.record(1.0, False, False)
     agent.train_step(1, 1, logger)
     jax.monitoring.register_event_duration_secs_listener(listen)
-    for index in range(2, 9):
-        for _ in range(index):
-            agent.reward_normalizer.record(1.0, False, True)
-        agent.train_step(index, 1, logger if index % 3 else None)
-    seen = len(compiles)
-    jax.jit(lambda value: value * 3 + seen)(np.float32(1))
+    try:
+        for index in range(2, 9):
+            for _ in range(index):
+                agent.reward_normalizer.record(1.0, False, True)
+            agent.train_step(index, 1, logger if index % 3 else None)
+        seen = len(compiles)
+        jax.jit(lambda value: value * 3 + seen)(np.float32(1))
+    finally:
+        jax.monitoring.unregister_event_duration_listener(listen)
     assert len(compiles) > seen, "the listener must see compiles"
     assert seen == 0

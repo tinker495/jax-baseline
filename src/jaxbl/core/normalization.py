@@ -253,11 +253,11 @@ class RewardNormalizer:
             return
         # Host rollouts queue steps on the host until the statistics are next needed: one upload
         # and one compiled call per step cost 0.3 ms.
-        self._pending_rows.append(
-            _host_record_row(self._all_active.shape, rewards, terminated, truncated, active)
-        )
+        row = _host_record_row(self._all_active.shape, rewards, terminated, truncated, active)
         if len(self._pending_rows) == _PENDING_ROWS:
+            # Not when the queue fills up: a learner may be about to fold all of it.
             self.flush()
+        self._pending_rows.append(row)
 
     def flush(self):
         """Apply the queued host steps."""
