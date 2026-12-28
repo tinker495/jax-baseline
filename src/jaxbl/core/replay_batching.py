@@ -41,6 +41,20 @@ def _prepare_batch(
     return batch
 
 
+def learner_batches(data, *, agent, chunk_size, obs_stats, reward_stats, flat=False):
+    """Pure: the minibatches that a chunk of updates reads, for use inside its compiled call."""
+    return _prepare_batch(
+        {name: value for name, value in data.items() if name != "indexes"},
+        obs_stats,
+        reward_stats,
+        chunk_size=chunk_size,
+        batch_size=agent.batch_size,
+        flat=flat,
+        obs_apply=None if obs_stats is None else agent.obs_rms.apply,
+        reward_apply=None if reward_stats is None else agent.reward_normalizer.apply,
+    )
+
+
 def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
     """One update on a device replay: draw a minibatch, train, write its priorities back.
 
@@ -53,15 +67,13 @@ def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
     replay_key, data = replay._sample(
         replay_state, replay_key, agent.batch_size, agent.prioritized_replay_beta0
     )
-    batch = _prepare_batch(
-        {name: value for name, value in data.items() if name != "indexes"},
-        obs_stats,
-        reward_stats,
+    batch = learner_batches(
+        data,
+        agent=agent,
         chunk_size=1,
-        batch_size=agent.batch_size,
+        obs_stats=obs_stats,
+        reward_stats=reward_stats,
         flat=True,
-        obs_apply=None if obs_stats is None else agent.obs_rms.apply,
-        reward_apply=None if reward_stats is None else agent.reward_normalizer.apply,
     )
     learner, priorities, outputs = update(learner, batch)
     if agent.prioritized_replay:
@@ -76,24 +88,23 @@ def zeros_like_outputs(outputs, sharding):
     )
 
 
-def prepare_replay_batch(data, *, chunk_size, batch_size, flat=False, obs_rms=None, rewards=None):
+def prepare_replay_batch(data, *, chunk_size, batch_size, flat=False, rewards=None):
     """Host replay sample -> learner batch with one explicit transfer and one compiled call.
 
     PER weights are divided by the largest weight of their update's minibatch. A sample
     (``chunk_size`` updates of ``batch_size``) becomes ``(chunk, batch, ...)``, or stays flat for
-    learners that slice the chunk themselves (``flat``). Observations and rewards are
-    normalized with the current device statistics. ``indexes`` stays on the host for the
-    priority write-back.
+    learners that slice the chunk themselves (``flat``). Rewards are normalized with the
+    current device statistics. ``indexes`` stays on the host for the priority write-back.
     """
     batch = jax.device_put({name: value for name, value in data.items() if name != "indexes"})
     batch = _prepare_batch(
         batch,
-        None if obs_rms is None else obs_rms.stats,
+        None,
         None if rewards is None else rewards.stats,
         chunk_size=chunk_size,
         batch_size=batch_size,
         flat=flat,
-        obs_apply=None if obs_rms is None else obs_rms.apply,
+        obs_apply=None,
         reward_apply=None if rewards is None else rewards.apply,
     )
     if "indexes" in data:

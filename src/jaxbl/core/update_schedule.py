@@ -29,6 +29,11 @@ def update_group_size(agent):
     return agent.gradient_steps * update_group_iters(agent.worker_size, agent.train_freq)
 
 
+def steps_per_update_group(worker_size, train_freq):
+    """Vector steps from one regular pulse to the next, when every worker is active."""
+    return math.ceil(train_freq * update_group_iters(worker_size, train_freq) / worker_size)
+
+
 def update_chunk_size(agent):
     """Updates in one full chunk: whole groups and whole actor periods, at most the chunk cap.
 

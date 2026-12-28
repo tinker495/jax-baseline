@@ -31,7 +31,7 @@ from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.core.training_session import TrainingSession, off_policy_loop
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.DDPG.metrics import stochastic_actor_metrics
-from jaxbl.DDPG.training import DPGTrainingLifecycle, DPGTrainReport, changed_leaves
+from jaxbl.DDPG.training import DPGTrainingLifecycle, DPGTrainReport
 from jaxbl.math.metrics import MetricTotals, reduce_metrics
 from jaxbl.optim import (
     OptimizerFactory,
@@ -221,7 +221,6 @@ class Deterministic_Policy_Gradient_Family:
             )
         self._compiled_actions = jax.jit(self._get_actions)
         self._compiled_eval_actions = jax.jit(self._get_eval_actions)
-        self._compiled_updates = jax.jit(self._update_from_batches, static_argnums=2)
 
         self.eval_snapshot = None
         if self.obs_rms_norm:
@@ -552,11 +551,6 @@ class Deterministic_Policy_Gradient_Family:
             priorities = priorities.reshape(-1)
         return carry, (priorities, *reduce_metrics(metrics, metric_counts))
 
-    def _update_from_batches(self, learner, batches, plan):
-        old_leaves = jax.tree.leaves(learner)
-        learner, outputs = self._planned_updates(learner, batches, plan)
-        return changed_leaves(learner, old_leaves), outputs
-
     @property
     def _learner(self):
         """Device state that every compiled update takes: training state, PRNG key, update count."""
@@ -567,16 +561,6 @@ class Deterministic_Policy_Gradient_Family:
         self._train_state, self._train_key, self._update_count = jax.tree.map(
             lambda old, new: old if new is None else new, self._learner, changes
         )
-
-    def _train_chunk(self, data, plan):
-        # The lifecycle already placed the batch on device; `indexes` only feeds the
-        # host-side priority write-back.
-        batch = {name: value for name, value in data.items() if name != "indexes"}
-        changes, (priorities, metrics, metric_counts) = self._compiled_updates(
-            self._learner, batch, plan
-        )
-        self._adopt_updates(changes, sum(len(pattern) * repeats for pattern, repeats in plan))
-        return DPGTrainReport(metrics, metric_counts, priorities)
 
     def _aggregate_train_reports(self, reports):
         if len(reports) == 1:

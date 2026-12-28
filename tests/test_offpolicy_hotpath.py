@@ -2,10 +2,12 @@
 
 Author: ksjung (tinker495)
 Why: issue #167 found that critic-only updates copied the unchanged actor and downloaded it to the
-CPU acting mirror again.
+CPU acting mirror again. Issue #168 found that recording one reward scanned 256 rows and that every
+update of a host replay took a second compiled call to prepare its batch.
 What: each test names the behavior that it specifies. Expected values come from the published update
-schedules (delayed policy updates of TD3, periodic fixed encoders of TD7) and from plain sequential
-applications of an algorithm's own pure update rule, never from the output of the compiled path.
+schedules (delayed policy updates of TD3, periodic fixed encoders of TD7), from NumPy versions of the
+normalization formulas and from plain sequential applications of an algorithm's own pure update rule,
+never from the output of the compiled path.
 """
 
 from __future__ import annotations
@@ -13,13 +15,16 @@ from __future__ import annotations
 from dataclasses import replace
 from importlib import import_module
 from types import SimpleNamespace
+from unittest import mock
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from experiments.optimizers import make_optimizer_factory
 from jaxbl.core.env_protocols import PreparedEnvSpec, make_env_info
+from jaxbl.core.normalization import FlashSACRewardNormalizer, RewardNormalizer
 from jaxbl.DDPG import base_class
 from jaxbl.DDPG.base_class import UpdateFlags
 from model_builder.model_config import LayerConfig, MLPConfig, ResidualConfig
@@ -126,14 +131,16 @@ def make_agent(name, *, compiled=True, replay=ScriptedReplay, **options):
         "learning_starts": 0,
         "learning_rate": 1e-2,
         "seed": 5,
-        "memory_backend": "cpu",
+        "memory_backend": "gpu" if replay is device_replay else "cpu",
         "use_checkpointing": False,
-        "optimizer_factory": make_optimizer_factory("adam", eps=1e-8),
+        # The epsilon keeps rounding noise in gradients that are zero from becoming whole steps.
+        "optimizer_factory": make_optimizer_factory("adam", eps=1e-3),
         "replay_factory": replay,
     }
     if name == "TD7":
         defaults["prioritized_replay"] = replay is ScriptedReplay
-    agent = cls(Builder(), maker, **{**defaults, **options})
+    with mock.patch.object(base_class, "select_replay_device", lambda *_, **__: CPU):
+        agent = cls(Builder(), maker, **{**defaults, **options})
     agent.prepare_run(1000)
     agent.training_lifecycle._updates_compiled = compiled
     return agent
@@ -339,3 +346,277 @@ def test_pulses_equal_sequential_updates(name, pulses):
     assert_close(agent._train_state, state)
     assert_same(agent._train_key, key)
     assert int(agent._update_count) == agent.train_steps_count == 4
+
+
+def reference_returns(gamma, steps, workers):
+    """Discounted returns per recorded step, for normalizers that clear them after an episode end."""
+    returns, seen = np.zeros(workers), []
+    for reward, terminated, truncated, active in steps:
+        returns = np.where(active, gamma * returns + reward, returns)
+        seen += list(returns[active])
+        returns = np.where(active & (terminated | truncated), 0, returns)
+    return returns, np.array(seen)
+
+
+def reference_flashsac(gamma, steps, workers):
+    """FlashSAC's published rule: a done drops the old return, and 1e-4 joins the variance weight."""
+    returns, mean, variance, count, maximum = np.zeros(workers), 0.0, 1.0, 0.0, 0.0
+    for reward, terminated, truncated, active in steps:
+        keep = 1.0 - (terminated | truncated)
+        returns = np.where(active, gamma * keep * returns + reward, returns)
+        batch = returns[active]
+        if not batch.size:
+            continue
+        total, delta = count + batch.size, batch.mean() - mean
+        variance = (
+            variance * (count + 1e-4)
+            + batch.var() * batch.size
+            + delta**2 * count * batch.size / total
+        ) / total
+        mean += delta * batch.size / total
+        count, maximum = total, max(maximum, np.abs(batch).max())
+    return returns, mean, variance, count, maximum
+
+
+def recorded_steps(rng, steps, workers):
+    """Rewards, episode ends and, for vector environments, inactive autoreset rows."""
+    done = rng.random((2, steps, workers)) < 0.1
+    active = rng.random((steps, workers)) > (0.2 if workers > 1 else 0)
+    if workers > 1 and steps > 2:
+        active[2] = False
+    return [
+        (reward, *flags, row)
+        for reward, flags, row in zip(
+            rng.normal(1, 2, (steps, workers)).astype(np.float32), done.swapaxes(0, 1), active
+        )
+    ]
+
+
+def record_in_updates(normalizer, steps, size):
+    """Record as a learner does: fold what is queued after every ``size`` steps."""
+    fold = jax.jit(normalizer.fold)
+    for start in range(0, len(steps), size):
+        for step in steps[start : start + size]:
+            normalizer.record(*step)
+        pending = normalizer.take_pending(size)
+        assert pending[0].shape[0] == size
+        normalizer.rollout_state = fold(normalizer.rollout_state, pending)
+
+
+# Author: ksjung (tinker495). Specifies the reward statistics for every way that a learner reads them:
+# after each step, after 32, after a pulse with a partly filled queue (steps not divisible by the
+# size) and through the long queue only (0). The reference computes float64 returns step by step;
+# the moments of the base normalizer equal those of all returns pooled with its 1e-4 prior count.
+@pytest.mark.parametrize("size", [1, 32, 0])
+@pytest.mark.parametrize("workers", [1, 4])
+def test_reward_statistics_match_the_formulas(workers, size):
+    gamma, steps = 0.97, recorded_steps(np.random.default_rng(workers), 300, workers)
+    base = RewardNormalizer(workers, gamma)
+    flash = FlashSACRewardNormalizer(workers, gamma, normalized_G_max=5.0)
+    for normalizer in (base, flash):
+        if size:
+            record_in_updates(normalizer, steps, size)
+        else:
+            for step in steps:
+                normalizer.record(*step)
+
+    returns, seen = reference_returns(gamma, steps, workers)
+    prior, total = 1e-4, len(seen) + 1e-4
+    mean = seen.sum() / total
+    variance = (prior * (1 + mean**2) + ((seen - mean) ** 2).sum()) / total
+    assert_close(base.rollout_state, (returns, mean, variance, total), rtol=1e-3, atol=1e-4)
+    np.testing.assert_allclose(base.normalize(np.float32(3)), 3 / np.sqrt(variance), rtol=1e-3)
+
+    expected = reference_flashsac(gamma, steps, workers)
+    assert_close(flash.rollout_state, expected, rtol=1e-3, atol=1e-4)
+    scale = max(np.sqrt(expected[2]), expected[4] / 5.0)
+    np.testing.assert_allclose(flash.normalize(np.float32(3)), 3 / scale, rtol=1e-3)
+
+
+# Author: ksjung (tinker495). Specifies #168's bitwise criterion: the statistics do not depend on how
+# many steps a learner folds at once, whichever program records them. The reference records every
+# step on its own, as a rollout with device rewards does.
+@pytest.mark.parametrize("workers", [1, 4, 64])
+@pytest.mark.parametrize("cls", [RewardNormalizer, FlashSACRewardNormalizer])
+def test_reward_statistics_do_not_depend_on_the_queue_length(cls, workers):
+    steps = recorded_steps(np.random.default_rng(7), 300, workers)
+    single = cls(workers, 0.99)
+    for step in steps:
+        single.record(*map(jnp.asarray, step))
+    for size in (1, 8, 32):
+        folded = cls(workers, 0.99)
+        record_in_updates(folded, steps, size)
+        assert_same(folded.rollout_state, single.rollout_state)
+    queued = cls(workers, 0.99)
+    for step in steps:
+        queued.record(*step)
+    assert_same(queued.rollout_state, single.rollout_state)
+
+
+# Author: ksjung (tinker495). Specifies that G_max is the largest absolute return ever seen and takes
+# over the divisor once it exceeds normalized_G_max standard deviations.
+def test_flashsac_divisor_is_clipped_by_the_largest_return():
+    normalizer = FlashSACRewardNormalizer(1, 0.0, normalized_G_max=2.0)
+    steps = [
+        (np.float32([value]), *np.zeros((2, 1), bool), np.ones(1, bool)) for value in [0.0] * 99
+    ]
+    record_in_updates(normalizer, [*steps, (np.float32([-10.0]), *steps[0][1:])], 1)
+    # Ninety-nine zeros and one -10 have a standard deviation just below 1; 10 / 2 is larger.
+    np.testing.assert_allclose(normalizer.scale, 5.0, rtol=1e-6)
+
+
+# Author: ksjung (tinker495). Specifies that steps which do not fit into the learner's fixed length
+# are recorded before the others, and that a padded or empty queue records nothing else.
+def test_a_longer_queue_keeps_its_order_and_padding_is_inert():
+    steps = recorded_steps(np.random.default_rng(3), 40, 2)
+    normalizer = FlashSACRewardNormalizer(2, 0.9)
+    for step in steps:
+        normalizer.record(*step)
+    rows, valid = normalizer.take_pending(16)
+    assert valid.all()
+    assert_same(rows[:, 0], np.stack([step[0] for step in steps[-16:]]))
+    state = normalizer.fold(normalizer.rollout_state, (rows, valid))
+    assert_close(state, reference_flashsac(0.9, steps, 2), rtol=1e-3, atol=1e-4)
+    empty = normalizer.take_pending(16)
+    assert not empty[1].any()
+    assert_same(normalizer.fold(state, empty), state)
+
+
+# Author: ksjung (tinker495). Specifies that one pulse records the queued rewards, normalizes the
+# minibatches with the statistics that include them, and trains, exactly as these steps do one after
+# another. Five rewards are queued where a regular pulse has four, so one takes the longer route.
+@pytest.mark.parametrize("replay", [ScriptedReplay, device_replay])
+@pytest.mark.parametrize(
+    "name, options",
+    [
+        ("FlashSAC", {}),
+        ("XQC", {"prioritized_replay": True}),
+        ("TD3", {"prioritized_replay": True, "obs_rms_norm": True, "reward_normalization": True}),
+        ("SAC", {"obs_rms_norm": True}),
+    ],
+)
+def test_pulse_records_normalizes_and_trains_in_order(name, options, replay):
+    agent = make_agent(name, replay=replay, gradient_steps=4, train_freq=4, gamma=0.9, **options)
+    buffer, rewards = agent.replay_buffer, [1.0, -2.0, 0.5, 3.0, 1.5]
+    if agent.obs_rms_norm:
+        seen = np.random.default_rng(1).normal(2, 3, (50, 3)).astype(np.float32)
+        agent.obs_rms.update({"unified_obs": seen})
+        agent._snapshot_action_normalizer()
+    none, every = np.zeros(1, bool), np.ones(1, bool)
+    if agent.reward_normalizer is not None:
+        for reward in rewards:
+            agent.reward_normalizer.record(np.float32([reward]), none, none)
+    steps = [(np.array([reward]), none, none, every) for reward in rewards]
+    if name == "FlashSAC":
+        _, _, variance, _, maximum = reference_flashsac(0.9, steps, 1)
+        scale = max(np.sqrt(variance), maximum / 5.0)
+    else:
+        returns = np.append(reference_returns(0.9, steps, 1)[1], 0)
+        # The prior: mean 0, variance 1, weight 1e-4.
+        weight = np.array([1.0] * 5 + [1e-4])
+        mean = np.average(returns, weights=weight)
+        scale = np.sqrt((weight @ (returns - mean) ** 2 + 1e-4) / weight.sum())
+
+    # A device replay draws one minibatch per update; its new priorities steer the next draw.
+    state, replay_key = getattr(buffer, "state", None), getattr(buffer, "_key", None)
+    learner, key = agent._train_state, agent._train_key
+    if replay is device_replay:
+        state = jax.tree.map(jnp.copy, state)  # the pulse consumes the replay's own arrays
+    agent.train_step(1, 4)
+
+    update = jax.jit(agent._train_step, static_argnums=3)
+    period, offset = agent._actor_schedule
+    for step in range(1, 5):
+        if replay is device_replay:
+            replay_key, data = buffer._sample(state, replay_key, BATCH, 0.4)
+        else:
+            [sample] = buffer.samples
+            data = jax.tree.map(lambda v, step=step: v[(step - 1) * BATCH : step * BATCH], sample)
+        batch = {field: value for field, value in data.items() if field != "indexes"}
+        if "weights" in batch:
+            batch["weights"] = batch["weights"] / batch["weights"].max()
+        if agent.obs_rms_norm:
+            # Fifty observations outweigh the 1e-4 prior by far; the tolerance covers it.
+            for field in ("obses", "nxtobses"):
+                value = np.asarray(batch[field]["unified_obs"])
+                batch[field] = {"unified_obs": (value - seen.mean(0)) / seen.std(0)}
+        if agent.reward_normalizer is not None:
+            batch["rewards"] = np.asarray(batch["rewards"]) / np.float32(scale)
+        key, update_key = jax.random.split(key)
+        flags = UpdateFlags(actor=(step - offset) % period == 0, reset=False, diagnostics=False)
+        learner, (priorities, *_) = update(learner, update_key, np.int32(step), flags, **batch)
+        if agent.prioritized_replay and replay is device_replay:
+            state = buffer._update_priorities(state, data["indexes"], priorities)
+    assert_close(agent._train_state, learner, rtol=2e-3, atol=2e-4)
+
+
+# Author: ksjung (tinker495). Specifies the compilation boundary of AGENTS.md: recording a reward
+# costs no compiled call, and an update takes exactly one, with every kind of batch preparation.
+# The profiler lists each compiled call, and each eager operation, as a ``PjitFunction``.
+@pytest.mark.parametrize(
+    "name, options",
+    [
+        ("FlashSAC", {}),
+        ("XQC", {}),
+        ("SAC", {}),
+        ("TD3", {"prioritized_replay": True, "obs_rms_norm": True, "reward_normalization": True}),
+    ],
+)
+def test_an_update_is_one_compiled_call(tmp_path, name, options):
+    agent = make_agent(name, compiled=False, **options)
+
+    def step(index):
+        if agent.reward_normalizer is not None:
+            agent.reward_normalizer.record(1.0, False, False)
+        agent.train_step(index, 1)
+
+    step(1)
+    with jax.profiler.trace(tmp_path):
+        for index in range(2, 8):
+            step(index)
+    [trace] = tmp_path.rglob("*.xplane.pb")
+    events = [
+        event
+        for plane in jax.profiler.ProfileData.from_file(str(trace)).planes
+        for line in plane.lines
+        for event in line.events
+        if event.name.startswith("PjitFunction(")
+    ]
+    # JAX records every call as a pair of nested events.
+    calls, end = [], 0.0
+    for event in sorted(events, key=lambda event: event.start_ns):
+        if event.start_ns >= end:
+            calls.append(event.name)
+            end = event.start_ns + event.duration_ns
+    assert calls == ["PjitFunction(_update_from_sample)"] * 6
+
+
+# Author: ksjung (tinker495). Specifies that every program is compiled before the first update:
+# nothing compiles later, whatever the phase of the actor schedule, the length of the reward queue
+# or whether the pulse is logged, for a fresh agent as for one that continues from a checkpoint
+# whose next update leaves the actor alone.
+@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize("replay", [ScriptedReplay, device_replay])
+def test_no_program_compiles_after_the_first_update(replay, loaded):
+    compiles = []
+
+    def listen(event, *_, **__):
+        if event == "/jax/core/compile/backend_compile_duration":
+            compiles.append(event)
+
+    agent = make_agent("FlashSAC", compiled=False, replay=replay, log_interval=1)
+    logger = SimpleNamespace(log_metric=lambda *_: None)
+    if loaded:
+        agent.train_steps_count = 1
+        agent._restore_checkpoint_state(jax.device_get(agent._build_checkpoint_state()))
+    agent.reward_normalizer.record(1.0, False, False)
+    agent.train_step(1, 1, logger)
+    jax.monitoring.register_event_duration_secs_listener(listen)
+    for index in range(2, 9):
+        for _ in range(index):
+            agent.reward_normalizer.record(1.0, False, True)
+        agent.train_step(index, 1, logger if index % 3 else None)
+    seen = len(compiles)
+    jax.jit(lambda value: value * 3 + seen)(np.float32(1))
+    assert len(compiles) > seen, "the listener must see compiles"
+    assert seen == 0
