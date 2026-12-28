@@ -17,6 +17,7 @@ from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.initializers import clip_factorized_uniform
 from model_builder.flax.layers import Dense, NoisyDense, network_body
 from model_builder.flax.Module import PreProcess
+from model_builder.flax.precision import conv_general_dilated_in, dot_general_in
 from model_builder.model_config import DEFAULT_MLP, MLPConfig
 from model_builder.utils import (
     dummy_observation,
@@ -30,12 +31,18 @@ class Projection(nn.Module):
     node: int = 512
     hidden_n: int = 2
     layer: type[Dense] = Dense
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, feature: jnp.ndarray) -> jnp.ndarray:
         feature = jnp.reshape(feature, (feature.shape[0], -1))
         projection = nn.Sequential(
-            [self.layer(self.node) if i % 2 == 0 else jax.nn.relu for i in range(2 * self.hidden_n)]
+            [
+                self.layer(self.node, dot_general=dot_general_in(self.compute_dtype))
+                if i % 2 == 0
+                else jax.nn.relu
+                for i in range(2 * self.hidden_n)
+            ]
         )(feature)
         projection = self.layer(self.embed_size)(projection)
         return projection
@@ -44,7 +51,7 @@ class Projection(nn.Module):
 class Transition(nn.Module):
     node: int = 64
     hidden_n: int = 2
-    layer: Callable[[int], nn.Module] = lambda ch: nn.Sequential(
+    layer: Callable[[int, str], nn.Module] = lambda ch, compute_dtype: nn.Sequential(
         [
             nn.Conv(
                 ch,
@@ -52,24 +59,29 @@ class Transition(nn.Module):
                 strides=[1, 1],
                 padding="SAME",
                 kernel_init=nn.initializers.orthogonal(scale=1.0),
+                conv_general_dilated=conv_general_dilated_in(compute_dtype),
             ),
             nn.GroupNorm(num_groups=4),
             nn.relu,
         ]
     )
-    last: Callable[[int], nn.Module] = lambda ch: nn.Conv(
+    last: Callable[[int, str], nn.Module] = lambda ch, compute_dtype: nn.Conv(
         ch,
         kernel_size=[3, 3],
         strides=[1, 1],
         padding="SAME",
         kernel_init=nn.initializers.orthogonal(scale=1.0),
+        conv_general_dilated=conv_general_dilated_in(compute_dtype),
     )
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, feature: jnp.ndarray, action: jnp.ndarray) -> jnp.ndarray:
         concat = jnp.concatenate([feature, action], axis=-1)
-        x = nn.Sequential([self.layer(self.node) for _ in range(self.hidden_n)])(concat)
-        feature = self.last(feature.shape[-1])(x)
+        x = nn.Sequential(
+            [self.layer(self.node, self.compute_dtype) for _ in range(self.hidden_n)]
+        )(concat)
+        feature = self.last(feature.shape[-1], self.compute_dtype)(x)
         return feature
 
 
@@ -77,11 +89,17 @@ class Prediction(nn.Module):
     node: int = 128
     hidden_n: int = 1
     layer: type[Dense] = Dense
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, feature: jnp.ndarray) -> jnp.ndarray:
         x = nn.Sequential(
-            [self.layer(self.node) if i % 2 == 0 else jax.nn.relu for i in range(2 * self.hidden_n)]
+            [
+                self.layer(self.node, dot_general=dot_general_in(self.compute_dtype))
+                if i % 2 == 0
+                else jax.nn.relu
+                for i in range(2 * self.hidden_n)
+            ]
         )(feature)
         feature = self.layer(feature.shape[-1])(x)
         return feature
@@ -142,6 +160,7 @@ def make_spr_style_builder_maker(
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=policy_kwargs["network"].embedding_mode,
+                    compute_dtype=policy_kwargs["network"].compute_dtype,
                     flatten=False,
                     multiple=preproc_multiple,
                 )
@@ -152,9 +171,10 @@ def make_spr_style_builder_maker(
                     categorial_bar_n=categorial_bar_n,
                     **policy_kwargs,
                 )
-                self.tran = Transition()
-                self.proj = Projection()
-                self.pred = Prediction()
+                compute_dtype = policy_kwargs["network"].compute_dtype
+                self.tran = Transition(compute_dtype=compute_dtype)
+                self.proj = Projection(compute_dtype=compute_dtype)
+                self.pred = Prediction(compute_dtype=compute_dtype)
 
             def __call__(self, x, action):
                 feature = self.preprocess(x)

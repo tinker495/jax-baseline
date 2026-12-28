@@ -18,6 +18,12 @@ ACTIVATIONS = {
     "identity": lambda x: x,
 }
 EMBEDDING_MODES = ("normal", "resnet")
+COMPUTE_DTYPES = ("float32", "bfloat16")
+
+
+def _validate_compute_dtype(value: object) -> None:
+    if not isinstance(value, str) or value not in COMPUTE_DTYPES:
+        raise ValueError(f"Unknown compute dtype: {value!r}; use {COMPUTE_DTYPES}")
 
 
 @dataclass(frozen=True)
@@ -36,6 +42,8 @@ class LayerConfig:
 class MLPConfig:
     layers: tuple[LayerConfig, ...] = (LayerConfig(256),) * 2
     embedding_mode: str = "normal"
+    # Dtype of the hidden layers. A run option, not a part of the architecture in the model JSON.
+    compute_dtype: str = "float32"
 
     def __post_init__(self):
         if not isinstance(self.layers, tuple) or any(
@@ -44,6 +52,7 @@ class MLPConfig:
             raise ValueError("MLP layers must be a tuple of LayerConfig values")
         if not isinstance(self.embedding_mode, str) or self.embedding_mode not in EMBEDDING_MODES:
             raise ValueError(f"Unknown embedding mode: {self.embedding_mode!r}")
+        _validate_compute_dtype(self.compute_dtype)
 
 
 @dataclass(frozen=True)
@@ -52,6 +61,8 @@ class ResidualConfig:
     blocks: tuple[int, ...] = (256, 256)
     activation: str = "relu"
     embedding_mode: str = "normal"
+    # As in MLPConfig.
+    compute_dtype: str = "float32"
 
     def __post_init__(self):
         if self.kind not in ("simba", "simbav2", "flashsac"):
@@ -66,6 +77,7 @@ class ResidualConfig:
             raise ValueError(f"Unknown activation: {self.activation!r}; use {sorted(ACTIVATIONS)}")
         if not isinstance(self.embedding_mode, str) or self.embedding_mode not in EMBEDDING_MODES:
             raise ValueError(f"Unknown embedding mode: {self.embedding_mode!r}")
+        _validate_compute_dtype(self.compute_dtype)
 
 
 ModelConfig = MLPConfig | ResidualConfig

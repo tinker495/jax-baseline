@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from jaxbl.math.param_updates import project_unit_norm_params
 from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.Module import PreProcess, critic_ensemble
+from model_builder.flax.precision import dot_general_in
 from model_builder.model_config import ACTIVATIONS, ResidualConfig
 from model_builder.utils import (
     dummy_observation,
@@ -43,11 +44,13 @@ class Encoder(nn.Module):
 
     @nn.compact
     def __call__(self, feature: jax.Array, training: bool) -> jax.Array:
+        dot_general = dot_general_in(self.network.compute_dtype)
         feature = UnitBatchNorm(name="input_norm")(feature, training)
         feature = nn.Dense(
             self.network.blocks[0],
             use_bias=False,
             kernel_init=nn.initializers.orthogonal(),
+            dot_general=dot_general,
             name="embed",
         )(feature)
         for block, width in enumerate(self.network.blocks):
@@ -56,6 +59,7 @@ class Encoder(nn.Module):
                     width,
                     use_bias=False,
                     kernel_init=nn.initializers.orthogonal(),
+                    dot_general=dot_general,
                     name=f"block_{block}_project",
                 )(feature)
             residual = feature
@@ -63,6 +67,7 @@ class Encoder(nn.Module):
                 width * 4,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(),
+                dot_general=dot_general,
                 name=f"block_{block}_expand",
             )(feature)
             feature = UnitBatchNorm(name=f"block_{block}_norm1")(feature, training)
@@ -71,6 +76,7 @@ class Encoder(nn.Module):
                 width,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(),
+                dot_general=dot_general,
                 name=f"block_{block}_contract",
             )(feature)
             feature = UnitBatchNorm(name=f"block_{block}_norm2")(feature, training)
@@ -146,6 +152,7 @@ def model_builder_maker(
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
+                    compute_dtype=actor_kwargs["network"].compute_dtype,
                     role="actor",
                 )
                 self.act = Actor(action_size[0], **actor_kwargs)
@@ -161,6 +168,7 @@ def model_builder_maker(
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
+                    compute_dtype=critic_kwargs["network"].compute_dtype,
                     role="critic",
                 )
                 self.critics = critic_ensemble(Critic, 2, n_atoms=n_atoms, **critic_kwargs)

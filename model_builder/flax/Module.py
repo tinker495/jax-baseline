@@ -13,11 +13,13 @@ from flax.linen.normalization import _canonicalize_axes, _compute_stats, _normal
 from jax import lax
 from jax.nn import initializers
 
+from model_builder.flax.precision import conv_general_dilated_in
 from model_builder.utils import observation_role_keys
 
 
 class ResBlock(nn.Module):
     filters: int
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, inputs):
@@ -27,6 +29,7 @@ class ResBlock(nn.Module):
             strides=(1, 1),
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(inputs)
         x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x)
         x = nn.relu(x)
@@ -36,6 +39,7 @@ class ResBlock(nn.Module):
             strides=(1, 1),
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(x)
         x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x)
         x = nn.relu(x)
@@ -44,6 +48,7 @@ class ResBlock(nn.Module):
 
 class ImpalaBlock(nn.Module):
     filters: int
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
@@ -53,10 +58,11 @@ class ImpalaBlock(nn.Module):
             strides=1,
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(x)
         x = nn.max_pool(x, window_shape=(3, 3), strides=(2, 2), padding="SAME")
-        x = ResBlock(self.filters)(x)
-        x = ResBlock(self.filters)(x)
+        x = ResBlock(self.filters, compute_dtype=self.compute_dtype)(x)
+        x = ResBlock(self.filters, compute_dtype=self.compute_dtype)(x)
         return x
 
 
@@ -65,14 +71,18 @@ def flatten_fn(x: jnp.ndarray) -> jnp.ndarray:
 
 
 def visual_embedding(
-    mode: str = "normal", flatten: bool = True, multiple: int = 1
+    mode: str = "normal",
+    flatten: bool = True,
+    multiple: int = 1,
+    compute_dtype: str = "float32",
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
+    """Image encoder that convolves in ``compute_dtype`` and returns float32 features."""
     if mode == "resnet":
         net = nn.Sequential(
             [
-                ImpalaBlock(16 * multiple),
-                ImpalaBlock(32 * multiple),
-                ImpalaBlock(32 * multiple),
+                ImpalaBlock(16 * multiple, compute_dtype=compute_dtype),
+                ImpalaBlock(32 * multiple, compute_dtype=compute_dtype),
+                ImpalaBlock(32 * multiple, compute_dtype=compute_dtype),
                 flatten_fn if flatten else lambda x: x,
             ]
         )
@@ -86,6 +96,7 @@ def visual_embedding(
                     strides=[4, 4],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
                 nn.Conv(
@@ -94,6 +105,7 @@ def visual_embedding(
                     strides=[2, 2],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
                 nn.Conv(
@@ -102,6 +114,7 @@ def visual_embedding(
                     strides=[1, 1],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
                 flatten_fn if flatten else lambda x: x,
@@ -120,12 +133,18 @@ class PreProcess(nn.Module):
     pre_postprocess: Callable = lambda x: x  # Identity function
     multiple: int = 1
     role: Literal["actor", "critic"] = "actor"
+    compute_dtype: str = "float32"
 
     def setup(self):
         self.observation_keys = observation_role_keys(self.states_size, self.role)
         self.embedding = {
             key: (
-                visual_embedding(self.embedding_mode, self.flatten, multiple=self.multiple)
+                visual_embedding(
+                    self.embedding_mode,
+                    self.flatten,
+                    multiple=self.multiple,
+                    compute_dtype=self.compute_dtype,
+                )
                 if len(st) == 3
                 else lambda x: x
             )

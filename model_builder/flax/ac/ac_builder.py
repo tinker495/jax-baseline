@@ -59,6 +59,7 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
+                    compute_dtype=actor_kwargs["network"].compute_dtype,
                     role="actor",
                     name="PreProcess_0",
                 )
@@ -77,6 +78,7 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
                     PreProcess(
                         observation_space,
                         embedding_mode=critic_kwargs["network"].embedding_mode,
+                        compute_dtype=critic_kwargs["network"].compute_dtype,
                         role="critic",
                     )(x, shared_features)
                 )

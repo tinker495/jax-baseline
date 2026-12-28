@@ -5,6 +5,7 @@ import numpy as np
 
 from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.Module import PreProcess, critic_ensemble
+from model_builder.flax.precision import dot_general_in
 from model_builder.model_config import ACTIVATIONS, LayerConfig, MLPConfig
 from model_builder.utils import (
     dummy_observation,
@@ -30,6 +31,7 @@ class Actor(nn.Module):
                 layer.units,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(jnp.sqrt(2.0)),
+                dot_general=dot_general_in(self.network.compute_dtype),
             )(feature)
             feature = self.normalize(feature, training)
             feature = ACTIVATIONS[layer.activation](feature)
@@ -63,6 +65,7 @@ class Critic(nn.Module):
                 layer.units,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(jnp.sqrt(2.0)),
+                dot_general=dot_general_in(self.network.compute_dtype),
             )(feature)
             feature = self.normalize(feature, training)
             feature = ACTIVATIONS[layer.activation](feature)
@@ -85,6 +88,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
+                    compute_dtype=actor_kwargs["network"].compute_dtype,
                     role="actor",
                 )
                 self.act = Actor(action_size, **actor_kwargs)
@@ -100,6 +104,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
+                    compute_dtype=critic_kwargs["network"].compute_dtype,
                     role="critic",
                 )
                 self.critics = critic_ensemble(Critic, 2, **critic_kwargs)

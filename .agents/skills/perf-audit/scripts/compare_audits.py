@@ -21,8 +21,15 @@ from audit_diagnostics import (
     annotate,
     print_diagnostics,
     print_timeline,
+    reduced_compute_dtype,
+    runner_options,
 )
-from audit_trace import compiled_matmuls, summarize, traced_modules
+from audit_trace import (
+    compiled_convolutions,
+    compiled_matmuls,
+    summarize,
+    traced_modules,
+)
 from jax.profiler import ProfileData
 
 
@@ -45,13 +52,16 @@ def load(path: Path) -> dict[str, Any]:
                 ),
             )
             profile.update(summary or {})
-        requested = _options(report["runner_args"]).get("--matmul_precision")
-        if report.get("matmul_precision") is None and requested is not None:
-            products = _recover(
-                "matrix products", trace, lambda: compiled_matmuls(traced_modules(trace))
-            )
-            if products is not None:
-                report["matmul_precision"] = {"requested": requested, "compiled": products}
+        requested = runner_options(report["runner_args"]).get("--matmul_precision")
+        reduced = requested is not None or reduced_compute_dtype(report["runner_args"])
+        if report.get("matmul_precision") is None and reduced:
+            modules = _recover("matrix products", trace, lambda: list(traced_modules(trace)))
+            if modules is not None:
+                report["matmul_precision"] = {
+                    "requested": requested,
+                    "compiled": compiled_matmuls(modules),
+                    "convolutions": compiled_convolutions(modules),
+                }
     annotate(report)
     return report
 
@@ -64,20 +74,6 @@ def _recover(what: str, trace: Path, read: Callable[[], Any]) -> Any:
     except (OSError, RuntimeError, ValueError, LookupError) as error:
         print(f"warning: cannot read the {what} from {trace}: {error}", file=sys.stderr)
         return None
-
-
-def _options(runner_args: list[str]) -> dict[str, str]:
-    """The options of a run and their values. As in argparse, the last one of a name counts."""
-    options: dict[str, str] = {}
-    name = ""
-    for argument in runner_args:
-        if argument.startswith("--"):
-            name, separator, value = argument.partition("=")
-            options[name] = value if separator else "set"
-        else:
-            earlier = options.get(name, "set")
-            options[name] = argument if earlier == "set" else f"{earlier} {argument}"
-    return options
 
 
 # --- diff ---------------------------------------------------------------------------------------
@@ -196,7 +192,7 @@ def _differing_conditions(before: dict[str, Any], after: dict[str, Any]) -> list
     pairs = [
         (key, before[key], after[key]) for key in ("runner", "strict_transfers", "strict_compiles")
     ]
-    options = [_options(report["runner_args"]) for report in (before, after)]
+    options = [runner_options(report["runner_args"]) for report in (before, after)]
     pairs += [(key, *(each.get(key) for each in options)) for key in options[0] | options[1]]
     pairs += [
         (f"environment.{key}", before["environment"].get(key), after["environment"].get(key))

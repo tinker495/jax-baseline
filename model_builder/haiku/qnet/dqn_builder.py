@@ -45,7 +45,9 @@ def make_qnet_builder(
     policy_kwargs,
     **head_kwargs
 ):
-    policy_kwargs = qnet_model_kwargs(policy_kwargs, allowed_embeddings=("normal",))
+    policy_kwargs = qnet_model_kwargs(
+        policy_kwargs, allowed_embeddings=("normal",), allowed_compute_dtypes=("float32",)
+    )
 
     def _model_builder(key=None, print_model=False):
         preproc = hk.transform(

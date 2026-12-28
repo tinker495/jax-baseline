@@ -54,7 +54,9 @@ def make_qnet_builder(
         class Merged(nn.Module):
             def setup(self):
                 self.preproc = PreProcess(
-                    observation_space, embedding_mode=policy_kwargs["network"].embedding_mode
+                    observation_space,
+                    embedding_mode=policy_kwargs["network"].embedding_mode,
+                    compute_dtype=policy_kwargs["network"].compute_dtype,
                 )
                 self.qnet = model_cls(
                     action_space,
