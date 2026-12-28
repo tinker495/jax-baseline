@@ -75,7 +75,9 @@ For Atari PPO, set both `actor_model` and `critic_model` to [mlp_visual_512_relu
 }
 ```
 
-An integer `visual_projection` uses the model's single `activation` name (default `relu`). Use the object form above when `activation` is an array. Omit `visual_projection` to keep the original architecture and checkpoint layout. Haiku and the spatial encoders in SPR and BBF reject this option.
+An integer `visual_projection` uses the model's single `activation` name (default `relu`). Use the object form above when `activation` is an array. Omit `visual_projection` to keep the original architecture and checkpoint layout.
+
+Haiku and the spatial encoders in SPR and BBF reject this option. XQC also rejects it because its unit-norm update skips dense layers inside the image encoder.
 
 ## Paths, Input, and Output
 

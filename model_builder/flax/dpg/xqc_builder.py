@@ -80,6 +80,8 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
         policy_kwargs,
         actor_default=MLPConfig((LayerConfig(256),) * 4),
         critic_default=MLPConfig((LayerConfig(512),) * 4),
+        # project_dense_kernels only normalizes Dense_* paths, missing Sequential layers_*.
+        allow_visual_projection=False,
     )
 
     def model_builder(key=None, print_model=False):

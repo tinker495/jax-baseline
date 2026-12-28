@@ -12,13 +12,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import yaml
 
+from experiments.cli import exp
+from experiments.cli._validation import parse_runner_args
 from experiments.optimizers import make_optimizer_factory
 from jaxbl.A2C import base_class
 from jaxbl.core.epoch_buffer import encode_transition_flags
 from jaxbl.PPO.ppo import PPO
 from model_builder.flax.ac.ac_builder import model_builder_maker
-from model_builder.flax.dpg import ddpg_builder
+from model_builder.flax.dpg import ddpg_builder, xqc_builder
 from model_builder.flax.initializers import clip_factorized_uniform
 from model_builder.flax.layers import Dense
 from model_builder.flax.Module import PreProcess
@@ -256,6 +259,55 @@ def test_bfloat16_projection_keeps_bias_and_gradient_in_float32():
 def test_spatial_qnets_reject_projection(builder):
     with pytest.raises(ValueError, match="visual_projection"):
         builder.model_builder_maker(SMALL, [4], False, False, 7, {"model": SHARED})
+
+
+# Author: ksjung (tinker495). XQC's unit-norm update only visits Dense_* kernels,
+# so neither role may add a projection inside a Sequential image encoder.
+@pytest.mark.parametrize("role", ["actor_model", "critic_model"])
+def test_xqc_rejects_projection(role):
+    with pytest.raises(ValueError, match="visual_projection"):
+        xqc_builder.model_builder_maker(SMALL, (2,), {role: SHARED})
+
+
+# Author: ksjung (tinker495). Sweep dry runs and direct runs must reject unsupported
+# presets during argument validation, before creating an environment or a model.
+@pytest.mark.parametrize(
+    "runner, backend, algo, option",
+    [
+        ("qnet", "flax", "SPR", "model"),
+        ("qnet", "flax", "BBF", "model"),
+        ("dpg", "flax", "XQC", "actor_model"),
+        ("dpg", "flax", "XQC", "critic_model"),
+        ("qnet", "haiku", "DQN", "model"),
+        ("pg", "haiku", "PPO", "actor_model"),
+        ("dpg", "haiku", "SAC", "critic_model"),
+    ],
+)
+def test_projection_preflight_rejects_unsupported_builders(
+    runner, backend, algo, option, capsys, tmp_path, monkeypatch
+):
+    base = {
+        "env": "BreakoutNoFrameskip-v4",
+        "algo": algo,
+        "model_lib": backend,
+        option: str(MODELS / "mlp_visual_512_relu.json"),
+    }
+    config = tmp_path / "sweep.yaml"
+    config.write_text(yaml.safe_dump({"category": "atari", "runner": runner, "base": base}))
+    # Keep the CLI's process-wide setup out of the test runner.
+    monkeypatch.setattr(exp, "signal", Mock())
+    monkeypatch.setattr(exp, "load_runtime_env", Mock())
+    with pytest.raises(SystemExit) as error:
+        exp.main([str(config), "--dry-run"])
+    assert error.value.code == 2
+    assert "visual_projection" in capsys.readouterr().err
+
+
+# Author: ksjung (tinker495). Supported Flax PPO runs must still accept the shared preset.
+def test_projection_preflight_accepts_flax_ppo():
+    preset = str(MODELS / "mlp_visual_512_relu.json")
+    args = ["--env", "BreakoutNoFrameskip-v4", "--algo", "PPO", "--model_lib", "flax"]
+    parse_runner_args(exp.RUNNERS["pg"], [*args, "--actor_model", preset, "--critic_model", preset])
 
 
 # Author: ksjung (tinker495). Flax flattened Q and DPG inputs share the same encoder semantics.

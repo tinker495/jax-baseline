@@ -218,5 +218,5 @@ def resolve_model_config(
             f"received {config.embedding_mode!r}"
         )
     if not allow_visual_projection and isinstance(config, MLPConfig) and config.visual_projection:
-        raise ValueError("visual_projection requires a Flax builder with flattened image features")
+        raise ValueError("This builder does not support visual_projection")
     return config
