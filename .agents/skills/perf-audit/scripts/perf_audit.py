@@ -53,6 +53,7 @@ from audit_diagnostics import (  # noqa: E402
     observation_bytes,
     print_diagnostics,
     print_timeline,
+    reduced_compute_dtype,
 )
 from audit_trace import WINDOW, compiled_matmuls, summarize  # noqa: E402
 from jax.profiler import ProfileData, TraceAnnotation  # noqa: E402
@@ -725,7 +726,7 @@ def print_report(results: dict[str, Any]) -> None:
     if results["explicit_transfers"] is not None:
         _print_transfers(results["explicit_transfers"])
     if results["matmul_precision"] is not None:
-        _print_matmuls(results["matmul_precision"])
+        _print_matmuls(results["matmul_precision"], reduced_compute_dtype(results["runner_args"]))
     print_diagnostics(results)
 
 
@@ -785,9 +786,10 @@ def _print_transfers(transfers: dict[str, Any]) -> None:
         )
 
 
-def _print_matmuls(precision: dict[str, Any]) -> None:
+def _print_matmuls(precision: dict[str, Any], reduced: bool) -> None:
     requested = precision["requested"] or "JAX's default"
-    print(f"\nCompiled matrix products, requested precision {requested}")
+    layers = ", hidden layers in bfloat16" if reduced else ""
+    print(f"\nCompiled matrix products, requested precision {requested}{layers}")
     for item in precision["compiled"]:
         algorithm = "" if item["algorithm"] is None else f", {item['algorithm']}"
         print(
@@ -848,7 +850,7 @@ def main(argv: list[str] | None = None) -> int:
         "--check_precision",
         action="store_true",
         help="after training, list the operand types and precision of the compiled matrix "
-        "products; always on with --matmul_precision",
+        "products; always on with --matmul_precision and --compute_dtype bfloat16",
     )
     parser.add_argument(
         "--profile_steps",
@@ -874,7 +876,7 @@ def main(argv: list[str] | None = None) -> int:
             strict_transfers=args.strict_transfers,
             strict_compiles=args.strict_compiles,
             trace_transfers=args.trace_transfers,
-            check_precision=args.check_precision,
+            check_precision=args.check_precision or reduced_compute_dtype(runner_argv),
             window=args.profile_steps,
             profile_dir=args.profile_dir,
         )

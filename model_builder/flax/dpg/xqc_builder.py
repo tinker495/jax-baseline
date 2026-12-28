@@ -19,7 +19,9 @@ class Actor(nn.Module):
     network: MLPConfig = MLPConfig((LayerConfig(256),) * 4)
 
     def normalize(self, feature, training):
-        return nn.BatchNorm(use_running_average=not training, momentum=0.99, epsilon=0.001)(feature)
+        return nn.BatchNorm(use_running_average=not training, momentum=0.99, epsilon=0.001)(
+            feature.astype(jnp.float32)
+        )
 
     @nn.compact
     def __call__(self, features: jnp.ndarray, training: bool = True) -> tuple[jax.Array, jax.Array]:
@@ -30,6 +32,7 @@ class Actor(nn.Module):
                 layer.units,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(jnp.sqrt(2.0)),
+                dtype=self.network.compute_dtype,
             )(feature)
             feature = self.normalize(feature, training)
             feature = ACTIVATIONS[layer.activation](feature)
@@ -49,7 +52,9 @@ class Critic(nn.Module):
     n_atoms: int = 101
 
     def normalize(self, feature, training):
-        return nn.BatchNorm(use_running_average=not training, momentum=0.99, epsilon=0.001)(feature)
+        return nn.BatchNorm(use_running_average=not training, momentum=0.99, epsilon=0.001)(
+            feature.astype(jnp.float32)
+        )
 
     @nn.compact
     def __call__(
@@ -63,6 +68,7 @@ class Critic(nn.Module):
                 layer.units,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(jnp.sqrt(2.0)),
+                dtype=self.network.compute_dtype,
             )(feature)
             feature = self.normalize(feature, training)
             feature = ACTIVATIONS[layer.activation](feature)
@@ -85,6 +91,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
+                    compute_dtype=actor_kwargs["network"].compute_dtype,
                     role="actor",
                 )
                 self.act = Actor(action_size, **actor_kwargs)
@@ -100,6 +107,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
+                    compute_dtype=critic_kwargs["network"].compute_dtype,
                     role="critic",
                 )
                 self.critics = critic_ensemble(Critic, 2, **critic_kwargs)

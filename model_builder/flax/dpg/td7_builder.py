@@ -36,9 +36,16 @@ class Encoder(nn.Module):
             if isinstance(self.network, MLPConfig)
             else self.network.blocks[0]
         )
-        encoded = nn.Sequential([Dense(width), jax.nn.elu, Dense(width), jax.nn.elu, Dense(width)])(
-            features
-        )
+        dtype = self.network.compute_dtype
+        encoded = nn.Sequential(
+            [
+                Dense(width, dtype=dtype),
+                jax.nn.elu,
+                Dense(width, dtype=dtype),
+                jax.nn.elu,
+                Dense(width, dtype=dtype),
+            ]
+        )(features).astype(jnp.float32)
         return avgl1norm(encoded) if self.normalize else encoded
 
 
@@ -52,13 +59,18 @@ class Actor(nn.Module):
         if isinstance(self.network, ResidualConfig) and self.network.kind == "simbav2":
             base = network_body(features, self.network)
             encoded = network_body(jnp.concatenate([base, zs], axis=1), self.network)
-            return jax.nn.tanh(SimbaV2Head(self.network.blocks[-1], self.action_size[0])(encoded))
+            return jax.nn.tanh(
+                SimbaV2Head(
+                    self.network.blocks[-1], self.action_size[0], dtype=self.network.compute_dtype
+                )(encoded)
+            )
         width = (
             self.network.layers[0].units
             if isinstance(self.network, MLPConfig)
             else self.network.blocks[0]
         )
-        base = avgl1norm(self.layer(width)(features))
+        base = self.layer(width, dtype=self.network.compute_dtype)(features)
+        base = avgl1norm(base.astype(jnp.float32))
         encoded = network_body(jnp.concatenate([base, zs], axis=1), self.network, self.layer)
         return jax.nn.tanh(
             self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(encoded)
@@ -81,13 +93,16 @@ class Critic(nn.Module):
         if isinstance(self.network, ResidualConfig) and self.network.kind == "simbav2":
             base = network_body(concat, self.network)
             encoded = network_body(jnp.concatenate([base, zs, zsa], axis=1), self.network)
-            return SimbaV2Head(self.network.blocks[-1], 1)(encoded)
+            return SimbaV2Head(self.network.blocks[-1], 1, dtype=self.network.compute_dtype)(
+                encoded
+            )
         width = (
             self.network.layers[0].units
             if isinstance(self.network, MLPConfig)
             else self.network.blocks[0]
         )
-        base = avgl1norm(self.layer(width)(concat))
+        base = self.layer(width, dtype=self.network.compute_dtype)(concat)
+        base = avgl1norm(base.astype(jnp.float32))
         encoded = network_body(jnp.concatenate([base, zs, zsa], axis=1), self.network, self.layer)
         return self.layer(1, kernel_init=clip_factorized_uniform(3))(encoded)
 
@@ -111,6 +126,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=self.network.embedding_mode,
+                    compute_dtype=self.network.compute_dtype,
                     role=self.role,
                 )
                 self.enc = Encoder(network=self.network)

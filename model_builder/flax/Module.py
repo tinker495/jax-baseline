@@ -3,6 +3,7 @@ from typing import Any, Literal
 
 import flax
 import flax.linen as nn
+import jax
 import jax.numpy as jnp
 from flax.linen.module import (  # pylint: disable=g-multiple-import
     Module,
@@ -18,6 +19,7 @@ from model_builder.utils import observation_role_keys
 
 class ResBlock(nn.Module):
     filters: int
+    dtype: jax.typing.DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, inputs):
@@ -27,8 +29,9 @@ class ResBlock(nn.Module):
             strides=(1, 1),
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            dtype=self.dtype,
         )(inputs)
-        x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x)
+        x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x.astype(jnp.float32))
         x = nn.relu(x)
         x = nn.Conv(
             self.filters,
@@ -36,14 +39,16 @@ class ResBlock(nn.Module):
             strides=(1, 1),
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            dtype=self.dtype,
         )(x)
-        x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x)
+        x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x.astype(jnp.float32))
         x = nn.relu(x)
         return x + inputs
 
 
 class ImpalaBlock(nn.Module):
     filters: int
+    dtype: jax.typing.DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
@@ -53,10 +58,12 @@ class ImpalaBlock(nn.Module):
             strides=1,
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+            dtype=self.dtype,
         )(x)
         x = nn.max_pool(x, window_shape=(3, 3), strides=(2, 2), padding="SAME")
-        x = ResBlock(self.filters)(x)
-        x = ResBlock(self.filters)(x)
+        x = x.astype(jnp.float32)
+        x = ResBlock(self.filters, dtype=self.dtype)(x)
+        x = ResBlock(self.filters, dtype=self.dtype)(x)
         return x
 
 
@@ -65,15 +72,23 @@ def flatten_fn(x: jnp.ndarray) -> jnp.ndarray:
 
 
 def visual_embedding(
-    mode: str = "normal", flatten: bool = True, multiple: int = 1
+    mode: str = "normal",
+    flatten: bool = True,
+    multiple: int = 1,
+    dtype: jax.typing.DTypeLike = jnp.float32,
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
+    """Image encoder whose convolutions compute in ``dtype`` and whose features are float32."""
+
+    def output(x: jnp.ndarray) -> jnp.ndarray:
+        return (flatten_fn(x) if flatten else x).astype(jnp.float32)
+
     if mode == "resnet":
         net = nn.Sequential(
             [
-                ImpalaBlock(16 * multiple),
-                ImpalaBlock(32 * multiple),
-                ImpalaBlock(32 * multiple),
-                flatten_fn if flatten else lambda x: x,
+                ImpalaBlock(16 * multiple, dtype=dtype),
+                ImpalaBlock(32 * multiple, dtype=dtype),
+                ImpalaBlock(32 * multiple, dtype=dtype),
+                output,
             ]
         )
 
@@ -86,6 +101,7 @@ def visual_embedding(
                     strides=[4, 4],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    dtype=dtype,
                 ),
                 nn.relu,
                 nn.Conv(
@@ -94,6 +110,7 @@ def visual_embedding(
                     strides=[2, 2],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    dtype=dtype,
                 ),
                 nn.relu,
                 nn.Conv(
@@ -102,9 +119,10 @@ def visual_embedding(
                     strides=[1, 1],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
+                    dtype=dtype,
                 ),
                 nn.relu,
-                flatten_fn if flatten else lambda x: x,
+                output,
             ]
         )
 
@@ -120,12 +138,18 @@ class PreProcess(nn.Module):
     pre_postprocess: Callable = lambda x: x  # Identity function
     multiple: int = 1
     role: Literal["actor", "critic"] = "actor"
+    compute_dtype: str = "float32"
 
     def setup(self):
         self.observation_keys = observation_role_keys(self.states_size, self.role)
         self.embedding = {
             key: (
-                visual_embedding(self.embedding_mode, self.flatten, multiple=self.multiple)
+                visual_embedding(
+                    self.embedding_mode,
+                    self.flatten,
+                    multiple=self.multiple,
+                    dtype=self.compute_dtype,
+                )
                 if len(st) == 3
                 else lambda x: x
             )
@@ -142,7 +166,7 @@ class PreProcess(nn.Module):
             features.update(shared_features)
         return self.pre_postprocess(
             jnp.concatenate([features[key] for key in self.observation_keys], axis=1)
-        )
+        ).astype(jnp.float32)
 
     def shared_features(self, obses: dict[str, jnp.ndarray]):
         return {
@@ -239,6 +263,8 @@ class BatchReNorm(Module):
         use_running_average = merge_param(
             "use_running_average", self.use_running_average, use_running_average
         )
+        # Reduced-precision inputs would lose accuracy in the statistics and the correction.
+        x = x.astype(jnp.float32)
         feature_axes = _canonicalize_axes(x.ndim, self.axis)
         reduction_axes = tuple(i for i in range(x.ndim) if i not in feature_axes)
         feature_shape = [x.shape[ax] for ax in feature_axes]

@@ -18,19 +18,24 @@ class FractionProposal(nn.Module):
     support_size: int
     node: int = 256
     hidden_n: int = 1
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, feature: jnp.ndarray) -> tuple[jax.Array, jax.Array, jax.Array]:
         batch = feature.shape[0]
         log_probs = jax.nn.log_softmax(
             nn.Sequential(
-                [Dense(self.node) if i % 2 == 0 else nn.relu for i in range(2 * self.hidden_n)]
+                [
+                    Dense(self.node, dtype=self.compute_dtype) if i % 2 == 0 else nn.relu
+                    for i in range(2 * self.hidden_n)
+                ]
                 + [
                     Dense(
                         self.support_size,
                         kernel_init=jax.nn.initializers.variance_scaling(
                             0.01, mode="fan_in", distribution="normal"
                         ),
+                        dtype=jnp.float32,
                     )
                 ],
             )(feature),
@@ -56,7 +61,8 @@ def model_builder_maker(
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=policy_kwargs["network"].embedding_mode,
-                    pre_postprocess=nn.Dense(512),
+                    compute_dtype=policy_kwargs["network"].compute_dtype,
+                    pre_postprocess=nn.Dense(512, dtype=policy_kwargs["network"].compute_dtype),
                 )
                 self.qnet = Model(
                     action_space, dueling=dueling_model, noisy=param_noise, **policy_kwargs
@@ -73,7 +79,7 @@ def model_builder_maker(
                 return self.qnet(x, tau)
 
         model = Merged()
-        fqf = FractionProposal(n_support)
+        fqf = FractionProposal(n_support, compute_dtype=policy_kwargs["network"].compute_dtype)
         preproc_fn = get_apply_fn_flax_module(model, model.preprocess)
         fqf_fn = get_apply_fn_flax_module(fqf)
         model_fn = get_apply_fn_flax_module(model, model.q)

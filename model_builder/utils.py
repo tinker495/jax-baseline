@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Literal
 
 import jax
@@ -13,6 +14,10 @@ from model_builder.model_config import (
 )
 
 
+def _with_compute_dtype(config: ModelConfig, compute_dtype: str | None) -> ModelConfig:
+    return config if compute_dtype is None else replace(config, compute_dtype=compute_dtype)
+
+
 def qnet_model_kwargs(
     policy_kwargs: dict | None,
     *,
@@ -22,8 +27,11 @@ def qnet_model_kwargs(
     options = {} if policy_kwargs is None else dict(policy_kwargs)
     if {"node", "hidden_n", "embedding_mode"} & options.keys():
         raise ValueError("Use model JSON to configure the Q-network layers and embedding_mode")
-    options["network"] = resolve_model_config(
-        options.pop("model", None), default, allowed_embeddings=allowed_embeddings
+    options["network"] = _with_compute_dtype(
+        resolve_model_config(
+            options.pop("model", None), default, allowed_embeddings=allowed_embeddings
+        ),
+        options.pop("compute_dtype", None),
     )
     if policy_kwargs is not None:
         policy_kwargs["model"] = options["network"]
@@ -108,6 +116,9 @@ def split_actor_critic_kwargs(
         allowed_types=allowed_types,
         allowed_embeddings=allowed_embeddings,
     )
+    compute_dtype = options.pop("compute_dtype", None)
+    actor = _with_compute_dtype(actor, compute_dtype)
+    critic = _with_compute_dtype(critic, compute_dtype)
     if policy_kwargs is not None:
         policy_kwargs["actor_model"] = actor
         policy_kwargs["critic_model"] = critic

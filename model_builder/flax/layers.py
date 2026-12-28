@@ -64,14 +64,13 @@ class NoisyDense(nn.Dense):
         else:
             bias_mu = None
             bias_sigma = None
-        inputs, kernel_mu, kernel_sigma, bias_mu, bias_sigma = promote_dtype(
-            inputs, kernel_mu, kernel_sigma, bias_mu, bias_sigma, dtype=self.dtype
-        )
-
         eps_in = self.get_eps(input_size)
         eps_out = self.get_eps(self.features)
         eps_ij = jnp.outer(eps_in, eps_out)
+        # Combine the noise with the parameters in their own dtype; only the product is reduced.
         kernel = kernel_mu + kernel_sigma * eps_ij
+        bias = None if bias_mu is None else bias_mu + bias_sigma * eps_out
+        inputs, kernel, bias = promote_dtype(inputs, kernel, bias, dtype=self.dtype)
 
         if self.dot_general_cls is not None:
             dot_general = self.dot_general_cls()
@@ -86,8 +85,7 @@ class NoisyDense(nn.Dense):
             (((inputs.ndim - 1,), (0,)), ((), ())),
             precision=self.precision,
         )
-        if bias_mu is not None:
-            bias = bias_mu + bias_sigma * eps_out
+        if bias is not None:
             y += jnp.reshape(bias, (1,) * (y.ndim - 1) + (-1,))
         return y
 
@@ -104,6 +102,7 @@ class ResidualBlock(nn.Module):
     bias_init: Callable = clip_factorized_uniform()
     middle_feature_multiplier: int = 4
     activation: Callable = nn.relu
+    dtype: jax.typing.DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, inputs: jnp.ndarray) -> jnp.ndarray:
@@ -112,10 +111,16 @@ class ResidualBlock(nn.Module):
             self.middle_feature_multiplier * self.features,
             kernel_init=self.kernel_init,
             bias_init=self.bias_init,
+            dtype=self.dtype,
         )(x)
         x = self.activation(x)
-        x = Dense(self.features, kernel_init=self.kernel_init, bias_init=self.bias_init)(x)
-        return x + inputs
+        x = Dense(
+            self.features,
+            kernel_init=self.kernel_init,
+            bias_init=self.bias_init,
+            dtype=self.dtype,
+        )(x)
+        return x.astype(jnp.float32) + inputs
 
 
 # SimbaV2
@@ -135,6 +140,9 @@ class HypersphericalDense(nn.Module):
     For a kernel of shape (in_features, out_features), we normalize each output
     column vector to unit norm and then scale by a learnable per-output kappa.
     This constrains weight norm growth while allowing controlled scaling.
+
+    Only the product runs in ``dtype``. A scale or a norm follows each of these layers, so the
+    output returns to ``param_dtype``.
     """
 
     features: int
@@ -166,15 +174,15 @@ class HypersphericalDense(nn.Module):
         )
         kernel_h = kernel_unit * kappa[None, :]
 
+        inputs, kernel_h = promote_dtype(inputs, kernel_h, dtype=self.dtype)
         y = jax.lax.dot_general(
             inputs,
             kernel_h,
             (((inputs.ndim - 1,), (0,)), ((), ())),
             precision=self.precision,
-        )
+        ).astype(self.param_dtype)
         if self.use_bias:
             bias = self.param("bias", self.bias_init, (self.features,), self.param_dtype)
-            bias = jnp.asarray(bias, dtype=inputs.dtype)
             y = y + jnp.reshape(bias, (1,) * (y.ndim - 1) + (-1,))
         return y
 
@@ -210,6 +218,7 @@ class SimbaV2Embedding(nn.Module):
     hidden_dim: int
     c_shift: float = 3.0
     kernel_init: Callable = nn.initializers.orthogonal()
+    dtype: jax.typing.DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, inputs: jnp.ndarray) -> jnp.ndarray:
@@ -219,6 +228,7 @@ class SimbaV2Embedding(nn.Module):
             self.hidden_dim,
             use_bias=False,
             kernel_init=self.kernel_init,
+            dtype=self.dtype,
         )(x)
         return l2_normalize(Scaler(self.hidden_dim)(x), axis=-1)
 
@@ -229,6 +239,7 @@ class SimbaV2Block(nn.Module):
     kernel_init: Callable = nn.initializers.orthogonal()
     eps: float = 1e-6
     activation: Callable = nn.relu
+    dtype: jax.typing.DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, inputs: jnp.ndarray) -> jnp.ndarray:
@@ -236,6 +247,7 @@ class SimbaV2Block(nn.Module):
             self.hidden_dim * self.hidden_multiplier,
             use_bias=False,
             kernel_init=self.kernel_init,
+            dtype=self.dtype,
         )(inputs)
         x = Scaler(self.hidden_dim * self.hidden_multiplier)(x)
         x = self.activation(x)
@@ -243,6 +255,7 @@ class SimbaV2Block(nn.Module):
             self.hidden_dim,
             use_bias=False,
             kernel_init=self.kernel_init,
+            dtype=self.dtype,
         )(x)
         x = l2_normalize(x, axis=-1)
         return l2_normalize(LERP(self.hidden_dim, eps=self.eps)(inputs, x), axis=-1)
@@ -254,6 +267,8 @@ class SimbaV2Head(nn.Module):
     kernel_init: Callable = nn.initializers.orthogonal()
     use_bias: bool = False
     bias_init: Callable = nn.initializers.zeros
+    # Of the hidden layer; the output layer always computes in float32.
+    dtype: jax.typing.DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, inputs: jnp.ndarray) -> jnp.ndarray:
@@ -261,6 +276,7 @@ class SimbaV2Head(nn.Module):
             self.hidden_dim,
             use_bias=False,
             kernel_init=self.kernel_init,
+            dtype=self.dtype,
         )(inputs)
         return HypersphericalDense(
             self.out_dim,
@@ -273,23 +289,33 @@ class SimbaV2Head(nn.Module):
 def network_body(
     features: jnp.ndarray, network: ModelConfig, layer: type[nn.Module] = Dense
 ) -> jnp.ndarray:
-    """Build a configured body inside the caller's compact scope."""
+    """Build a configured body inside the caller's compact scope.
+
+    The hidden layers compute in ``network.compute_dtype``; the result is float32 for the heads.
+    """
+    dtype = network.compute_dtype
     if isinstance(network, MLPConfig):
         for hidden in network.layers:
-            features = ACTIVATIONS[hidden.activation](layer(hidden.units)(features))
-        return features
+            features = ACTIVATIONS[hidden.activation](layer(hidden.units, dtype=dtype)(features))
+        return features.astype(jnp.float32)
     if network.kind == "simba":
-        features = layer(network.blocks[0])(features)
+        features = layer(network.blocks[0], dtype=dtype)(features).astype(jnp.float32)
         for width in network.blocks:
             if features.shape[-1] != width:
-                features = layer(width)(features)
-            features = ResidualBlock(width, activation=ACTIVATIONS[network.activation])(features)
+                features = layer(width, dtype=dtype)(features).astype(jnp.float32)
+            features = ResidualBlock(
+                width, activation=ACTIVATIONS[network.activation], dtype=dtype
+            )(features)
         return nn.LayerNorm()(features)
     if network.kind == "simbav2":
-        features = SimbaV2Embedding(network.blocks[0])(features)
+        features = SimbaV2Embedding(network.blocks[0], dtype=dtype)(features)
         for width in network.blocks:
             if features.shape[-1] != width:
-                features = l2_normalize(HypersphericalDense(width, use_bias=False)(features))
-            features = SimbaV2Block(width, activation=ACTIVATIONS[network.activation])(features)
+                features = l2_normalize(
+                    HypersphericalDense(width, use_bias=False, dtype=dtype)(features)
+                )
+            features = SimbaV2Block(width, activation=ACTIVATIONS[network.activation], dtype=dtype)(
+                features
+            )
         return features
     raise ValueError(f"Unsupported network body: {network.kind!r}")

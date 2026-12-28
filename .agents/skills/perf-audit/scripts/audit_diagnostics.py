@@ -53,6 +53,7 @@ _ON_POLICY = ("pg", "impala")
 # Operand types, precision and algorithm of a product that no option or dtype has changed.
 _PLAIN_PRODUCT = ("f32", "f32", "default", None)
 _REDUCED_PRECISION = ("bfloat16", "tensorfloat32")
+_BF16 = "bf16"
 _TOP_COMPILES = 8
 # Audits from before ``profile.functions`` kept only this many, by device time.
 _OLD_TOP_FUNCTIONS = 8
@@ -60,6 +61,28 @@ _OLD_TOP_FUNCTIONS = 8
 
 class NotMeasured(Exception):
     """The report lacks what a detector needs."""
+
+
+# --- Options of the runner ----------------------------------------------------------------------
+
+
+def runner_options(runner_args: list[str]) -> dict[str, str]:
+    """The options of a run and their values. As in argparse, the last one of a name counts."""
+    options: dict[str, str] = {}
+    name = ""
+    for argument in runner_args:
+        if argument.startswith("--"):
+            name, separator, value = argument.partition("=")
+            options[name] = value if separator else "set"
+        else:
+            earlier = options.get(name, "set")
+            options[name] = argument if earlier == "set" else f"{earlier} {argument}"
+    return options
+
+
+def reduced_compute_dtype(runner_args: list[str]) -> bool:
+    """Whether the hidden layers were asked to compute in bfloat16."""
+    return runner_options(runner_args).get("--compute_dtype") == "bfloat16"
 
 
 # --- Rates --------------------------------------------------------------------------------------
@@ -307,9 +330,11 @@ def _host_bound_low_gpu_duty(report: dict[str, Any]) -> Evidence | None:
 
 
 def _matmul_precision_noop(report: dict[str, Any]) -> Evidence | None:
-    need = f"needs --matmul_precision {' or '.join(_REDUCED_PRECISION)}"
+    options = " or ".join(_REDUCED_PRECISION)
+    need = f"needs --compute_dtype bfloat16, or --matmul_precision {options}"
     precision = _measured(report.get("matmul_precision"), need)
-    if precision["requested"] not in _REDUCED_PRECISION:
+    compute_dtype = reduced_compute_dtype(report["runner_args"])
+    if not compute_dtype and precision["requested"] not in _REDUCED_PRECISION:
         raise NotMeasured(need)
     products = precision["compiled"]
     if not products:
@@ -318,13 +343,19 @@ def _matmul_precision_noop(report: dict[str, Any]) -> Evidence | None:
         (item["lhs_dtype"], item["rhs_dtype"], item["operand_precision"], item["algorithm"])
         for item in products
     ]
-    if any(form != _PLAIN_PRODUCT and "unknown" not in form for form in forms):
+    if compute_dtype:
+        # Only this option changes the operands, whatever --matmul_precision does beside it.
+        effective = any(_BF16 in form[:2] for form in forms)
+    else:
+        effective = any(form != _PLAIN_PRODUCT and "unknown" not in form for form in forms)
+    if effective:
         return None
     if any("unknown" in form for form in forms):
         raise NotMeasured("cannot read the precision of some compiled matrix products")
     return {
         "subjects": sorted({item["function"] for item in products}),
-        "requested": precision["requested"],
+        "option": "--compute_dtype" if compute_dtype else "--matmul_precision",
+        "requested": "bfloat16" if compute_dtype else precision["requested"],
         "matmuls": sum(item["count"] for item in products),
     }
 
@@ -397,8 +428,9 @@ _DETECTORS = (
     (
         "matmul_precision_noop",
         "#170",
-        "Every compiled matrix product has float32 operands at the default precision, the same as "
-        "without --matmul_precision. Set the compute dtype of the layers instead.",
+        "The requested precision has not reached any compiled matrix product. --matmul_precision "
+        "leaves float32 operands as they are; --compute_dtype bfloat16 sets the dtype of the hidden "
+        "layers, unless the backend computes them in float32, as CPUs may.",
         _matmul_precision_noop,
     ),
     (

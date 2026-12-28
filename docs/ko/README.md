@@ -133,6 +133,12 @@ uv run --group dashboard python -m experiments.cli.dashboard
 
 logger와 로그 경로 설정은 [`.env.example`](../../.env.example)에 있습니다.
 
+### 혼합 정밀도
+
+`--compute_dtype bfloat16`을 지정하면 모든 runner에서 Flax 모델의 은닉 dense·convolution 층이 bfloat16으로 계산합니다. 파라미터, 옵티마이저 상태, 정규화, 출력 헤드는 float32를 유지하므로 체크포인트는 두 설정에서 모두 쓸 수 있습니다. 기본값은 `float32`이며, Haiku 모델은 `bfloat16`을 지원하지 않습니다.
+
+`--matmul_precision`은 별개의 옵션입니다. `tensorfloat32`는 최신 NVIDIA GPU에서 나머지 float32 행렬곱을 빠르게 합니다. 피연산자의 dtype은 바꾸지 않으므로 `--matmul_precision bfloat16`은 혼합 정밀도가 아닙니다.
+
 ### 성능 측정
 
 다음 옵션은 학습 루프 바깥의 작업을 모두 꺼서 학습만 측정할 수 있게 합니다.

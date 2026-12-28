@@ -19,6 +19,8 @@ from model_builder.utils import (
 class UnitBatchNorm(nn.Module):
     @nn.compact
     def __call__(self, inputs: jax.Array, training: bool) -> jax.Array:
+        # Statistics of a reduced-precision batch would lose most of their digits.
+        inputs = inputs.astype(jnp.float32)
         scale = self.param("scale", nn.initializers.ones_init(), (inputs.shape[-1],))
         bias = self.param("bias", nn.initializers.zeros_init(), (inputs.shape[-1],))
         running_mean = self.variable("batch_stats", "mean", jnp.zeros, (inputs.shape[-1],))
@@ -43,26 +45,30 @@ class Encoder(nn.Module):
 
     @nn.compact
     def __call__(self, feature: jax.Array, training: bool) -> jax.Array:
+        dtype = self.network.compute_dtype
         feature = UnitBatchNorm(name="input_norm")(feature, training)
         feature = nn.Dense(
             self.network.blocks[0],
             use_bias=False,
             kernel_init=nn.initializers.orthogonal(),
+            dtype=dtype,
             name="embed",
-        )(feature)
+        )(feature).astype(jnp.float32)
         for block, width in enumerate(self.network.blocks):
             if feature.shape[-1] != width:
                 feature = nn.Dense(
                     width,
                     use_bias=False,
                     kernel_init=nn.initializers.orthogonal(),
+                    dtype=dtype,
                     name=f"block_{block}_project",
-                )(feature)
+                )(feature).astype(jnp.float32)
             residual = feature
             feature = nn.Dense(
                 width * 4,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(),
+                dtype=dtype,
                 name=f"block_{block}_expand",
             )(feature)
             feature = UnitBatchNorm(name=f"block_{block}_norm1")(feature, training)
@@ -71,6 +77,7 @@ class Encoder(nn.Module):
                 width,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(),
+                dtype=dtype,
                 name=f"block_{block}_contract",
             )(feature)
             feature = UnitBatchNorm(name=f"block_{block}_norm2")(feature, training)
@@ -146,6 +153,7 @@ def model_builder_maker(
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
+                    compute_dtype=actor_kwargs["network"].compute_dtype,
                     role="actor",
                 )
                 self.act = Actor(action_size[0], **actor_kwargs)
@@ -161,6 +169,7 @@ def model_builder_maker(
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
+                    compute_dtype=critic_kwargs["network"].compute_dtype,
                     role="critic",
                 )
                 self.critics = critic_ensemble(Critic, 2, n_atoms=n_atoms, **critic_kwargs)

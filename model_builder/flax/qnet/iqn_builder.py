@@ -41,10 +41,12 @@ class Model(nn.Module):
         costau = jnp.cos(tau * self.pi_mtx)  # [ batch x 128 x tau]
 
         def qnet(feature, costau):  # [ batch x feature], [ batch x 128 ]
-            quantile_embedding = nn.Sequential([self.layer(feature_shape[1]), jax.nn.relu])(
+            quantile_embedding = nn.Sequential(
+                [self.layer(feature_shape[1], dtype=self.network.compute_dtype), jax.nn.relu]
+            )(
                 costau
             )  # [ batch x feature ]
-            mul_embedding = feature * quantile_embedding  # [ batch x feature ]
+            mul_embedding = feature * quantile_embedding.astype(jnp.float32)  # [ batch x feature ]
             if not self.dueling:
                 q_net = network_body(mul_embedding, self.network, self.layer)
                 return self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(
@@ -72,7 +74,8 @@ def model_builder_maker(observation_space, action_space, dueling_model, param_no
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=policy_kwargs["network"].embedding_mode,
-                    pre_postprocess=nn.Dense(512),
+                    compute_dtype=policy_kwargs["network"].compute_dtype,
+                    pre_postprocess=nn.Dense(512, dtype=policy_kwargs["network"].compute_dtype),
                 )
                 self.qnet = Model(
                     action_space, dueling=dueling_model, noisy=param_noise, **policy_kwargs
