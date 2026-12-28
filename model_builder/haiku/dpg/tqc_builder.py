@@ -33,7 +33,7 @@ class Critic(hk.Module):
         )(concat)
 
 
-def model_builder_maker(observation_space, action_size, support_n, policy_kwargs):
+def model_builder_maker(observation_space, action_size, support_n, policy_kwargs, critic_num=2):
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
         policy_kwargs, allowed_embeddings=("normal",)
     )
@@ -61,7 +61,7 @@ def model_builder_maker(observation_space, action_size, support_n, policy_kwargs
                 role="critic",
             )(observation, shared_features)
             return critic_ensemble(
-                lambda: Critic(support_n=support_n, **critic_kwargs), 2, feature, action
+                lambda: Critic(support_n=support_n, **critic_kwargs), critic_num, feature, action
             )
 
         actor = hk.transform(actor_forward)

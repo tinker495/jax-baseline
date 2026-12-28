@@ -34,7 +34,7 @@ class Critic(nn.Module):
         )
 
 
-def model_builder_maker(observation_space, action_size, support_n, policy_kwargs):
+def model_builder_maker(observation_space, action_size, support_n, policy_kwargs, critic_num=2):
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
         policy_kwargs, allowed_types=("mlp", "simba", "simbav2")
     )
@@ -62,7 +62,9 @@ def model_builder_maker(observation_space, action_size, support_n, policy_kwargs
                     embedding_mode=critic_kwargs["network"].embedding_mode,
                     role="critic",
                 )
-                self.critics = critic_ensemble(Critic, 2, support_n=support_n, **critic_kwargs)
+                self.critics = critic_ensemble(
+                    Critic, critic_num, support_n=support_n, **critic_kwargs
+                )
 
             def __call__(self, observation, shared_features, action):
                 return self.critics(self.preproc(observation, shared_features), action)
