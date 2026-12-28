@@ -62,6 +62,9 @@ from jaxbl.core.sebulba import Actor  # noqa: E402
 
 # isort: on
 
+# For the audit's own reads: the tracer replaces ``jax.device_get`` and must not count them.
+_device_get = jax.device_get
+
 RUNNERS = ("qnet", "dpg", "pg", "impala", "apex_qnet", "apex_dpg")
 
 # Updating the aggregate also overwrites every direction, so it has to be restored first.
@@ -255,6 +258,11 @@ class Audit:
         # The on-policy loop of a device simulator counts its env steps on the device and adds
         # them to TrainingProgress only when it logs.
         self._counts_on_device = False
+        # The agent of an on-policy loop. It counts updates that it skipped for want of a valid
+        # transition on the device, and takes them off TrainingProgress only when it logs.
+        self._on_policy_agent: Actor_Critic_Policy_Gradient_Family | None = None
+        # The latest count read from the device, and the array that held it.
+        self._pending_skips: tuple[jax.Array | None, int] = None, 0
 
         self._logged_updates = 0
         self._begin: Mark | None = None
@@ -321,6 +329,7 @@ class Audit:
 
         def audited_learn_on_policy(agent, ctx):
             self._looks_ahead = True
+            self._on_policy_agent = agent
             learn_on_policy(agent, ctx)
 
         def audited_create_actor(actor, env, policy, *args, **kwargs):
@@ -493,12 +502,24 @@ class Audit:
             raise RuntimeError("The run has not created its TrainingProgress")
         return self._progress
 
+    def _applied_updates(self) -> int:
+        """Updates that changed the parameters, also between two logs."""
+        updates = self._run_progress.update_steps
+        if self._on_policy_agent is None:
+            return updates
+        skipped = self._on_policy_agent._skipped_updates
+        if skipped is not self._pending_skips[0]:
+            # An array never changes. Reading each one once keeps the read before a window out of it.
+            self._pending_skips = skipped, int(_device_get(skipped))
+        return updates - self._pending_skips[1]
+
     def _mark(self) -> Mark:
         progress = self._run_progress
+        update_steps = self._applied_updates()
         return Mark(
             time.perf_counter(),
             progress.env_steps,
-            progress.update_steps,
+            update_steps,
             self._completed_steps,
             len(self._compile_events),
             {} if self._tracer is None else self._tracer.snapshot(),

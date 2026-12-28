@@ -14,7 +14,9 @@ output of the learner.
 
 from __future__ import annotations
 
+import sys
 from copy import copy
+from pathlib import Path
 from types import SimpleNamespace
 
 import jax
@@ -25,14 +27,19 @@ import pytest
 from env_builder.env_builder import EnvPoolVectorizedEnv
 from experiments.optimizers import make_optimizer_factory
 from jaxbl.A2C.a2c import A2C
-from jaxbl.A2C.base_class import _device_rollout_step
+from jaxbl.A2C.base_class import (
+    Actor_Critic_Policy_Gradient_Family,
+    _device_rollout_step,
+)
 from jaxbl.core.env_protocols import PreparedEnvSpec, make_env_info
 from jaxbl.core.epoch_buffer import (
     EpochBuffer,
     decode_transition_flags,
     encode_transition_flags,
 )
-from jaxbl.core.rollout_stats import TrainingProgress
+from jaxbl.core.rollout_stats import DeviceEpisodeReports, TrainingProgress
+from jaxbl.core.sebulba import Actor
+from jaxbl.core.training_session import RunContext
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
 from jaxbl.math.returns import (
     discount_with_terminated,
@@ -43,6 +50,11 @@ from jaxbl.math.returns import (
 from jaxbl.PPO.ppo import PPO
 from jaxbl.SPO.spo import SPO
 from jaxbl.TPPO.tppo import TPPO
+
+SCRIPTS = Path(__file__).resolve().parents[1] / ".agents" / "skills" / "perf-audit" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import perf_audit  # noqa: E402
 
 OBS, WORKERS, STEPS, GAMMA, LAMBDA = 3, 4, 8, 0.9, 0.8
 ALGOS = {"A2C": A2C, "PPO": PPO, "SPO": SPO, "TPPO": TPPO}
@@ -869,3 +881,74 @@ def test_progress_counts_only_the_applied_updates(algo, log_interval):
     assert progress.update_steps == 3 * agent._optimizer_updates_per_train_step()
     assert reported[-1] == progress.update_steps
     assert len(reported) == {1: steps, 3: 2}.get(log_interval, 1)
+
+
+@pytest.fixture
+def audit(monkeypatch, tmp_path):
+    """Factory for audits of a profiled window, whose hooks are gone after the test."""
+    for owner, name in (
+        (perf_audit._run, "_build_agent"),
+        (perf_audit._run, "make_progress"),
+        (TrainingProgress, "__init__"),
+        (TrainingProgress, "log"),
+        (DeviceEpisodeReports, "flush"),
+        (Actor, "__init__"),
+        (Actor_Critic_Policy_Gradient_Family, "learn_VectorizedEnv"),
+    ):
+        # Records the original, which the teardown puts back over the hook.
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    installed = []
+
+    def start(window):
+        audit = perf_audit.Audit(
+            perf_audit.Options(
+                strict_transfers=False,
+                strict_compiles=False,
+                trace_transfers=True,
+                check_precision=False,
+                window=window,
+                profile_dir=tmp_path,
+            )
+        )
+        audit.install()
+        installed.append(audit)
+        return audit
+
+    yield start
+    for audit in installed:
+        jax.monitoring.unregister_event_duration_listener(audit._on_compile)
+        jax.monitoring.unregister_event_listener(audit._on_event)
+
+
+# The host takes skipped updates off its count only at a log boundary, so in between the performance
+# audit has to look at the count on the device. Every even step is real and every odd one only
+# resets, with logs after steps 10, 20 and 30: the first window lies between two logs, the second
+# one contains the log that settles the skips of steps 21 to 29. The steady state lasts from the end
+# of step 20 to step 39, without the window.
+@pytest.mark.parametrize("window, real_steps", [((23, 27), 2), ((30, 31), 1)])
+@every_algo
+def test_performance_audit_counts_the_applied_updates_of_a_window(algo, window, real_steps, audit):
+    steps = 40
+    ends = np.ones((steps, 1), dtype=bool)
+    kwargs = {"minibatch_size": 1, "epoch_num": 2} if algo in SURROGATES else {}
+    agent = make_agent(algo, env=NextStepEnv(ends, ~ends), batch_size=1, **kwargs)
+    # One update for each real step of A2C, one per epoch for the others.
+    updates = 2 if algo in SURROGATES else 1
+
+    running = audit(window)
+    pbar = perf_audit._run.make_progress(0, steps, 1)
+    logger = SimpleNamespace(log_metric=lambda *_: None)
+    ctx = RunContext(logger, eval_freq=None, pbar=pbar, log_interval=10)
+    with running._traced_transfers():
+        agent.learn_VectorizedEnv(ctx)
+    report, _ = running.report()
+
+    assert report["profile"]["update_steps"] == updates * real_steps
+    assert report["explicit_transfers"]["update_steps"] == updates * real_steps
+    # Steps 22, 24, ..., 38 are real.
+    assert report["steady_state"]["update_steps"] == updates * (9 - real_steps)
+    assert ctx.progress.update_steps == agent.actor_opt_state.count == updates * steps // 2
+    # The audit must not report its own read of the count, a single array. The loop itself only makes
+    # downloads that bundle several.
+    downloads = [t for t in report["explicit_transfers"]["sites"] if t["direction"] == "D2H"]
+    assert downloads and all(site["arrays"] > site["calls"] for site in downloads)
