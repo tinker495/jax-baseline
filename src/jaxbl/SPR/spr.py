@@ -358,9 +358,7 @@ class SPR(Q_Network_Family):
             if stack_frames == 1:
                 stacked = window[0]
             else:
-                stacked = jnp.transpose(window, (1, 2, 0, 3)).reshape(
-                    (height, width, out_channels)
-                )
+                stacked = jnp.transpose(window, (1, 2, 0, 3)).reshape((height, width, out_channels))
             noise = (
                 1.0
                 + jnp.clip(jax.random.normal(intensity_key, (1, 1, 1)), -2.0, 2.0)
@@ -409,9 +407,7 @@ class SPR(Q_Network_Family):
         actions = actions.astype(jnp.int32)
         not_terminateds = 1.0 - terminateds
         obses = {
-            name: self._image_augmentation(
-                value, key, stack_frames=self._stack_depth(name, value)
-            )
+            name: self._image_augmentation(value, key, stack_frames=self._stack_depth(name, value))
             for name, value in obses.items()
         }
 

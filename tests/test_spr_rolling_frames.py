@@ -12,7 +12,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jaxbl.core.replay_protocol import LocalReplayNeed, PriorityNeed, SelfPredictionReplayNeed
+from jaxbl.core.replay_protocol import (
+    LocalReplayNeed,
+    PriorityNeed,
+    SelfPredictionReplayNeed,
+)
 from jaxbl.SPR.spr import SPR
 from replay_memory.flashbax_buffer import FlashbaxReplayBuffer
 from replay_memory.replay_factory import _pack_rolling_frames, make_replay_buffer

@@ -110,9 +110,7 @@ class FlashbaxReplayBuffer:
                     "GPU replay supports frame-stack compression only for sequence replay"
                 )
             if self.worker_size != 1:
-                raise ValueError(
-                    "Frame-stack compression on GPU replay requires worker_size == 1"
-                )
+                raise ValueError("Frame-stack compression on GPU replay requires worker_size == 1")
             if self.max_size <= self.n_frames:
                 raise ValueError(
                     f"buffer_size ({self.max_size}) must exceed n_frames ({self.n_frames}) "
@@ -246,14 +244,7 @@ class FlashbaxReplayBuffer:
             if self.compress_observations:
                 self._pending = (
                     {
-                        key: jnp.zeros(
-                            self.observation_space[key],
-                            dtype=(
-                                jnp.uint8
-                                if len(self.observation_space[key]) >= 3
-                                else jnp.float32
-                            ),
-                        )
+                        key: jnp.zeros(self.observation_space[key], dtype=jnp.uint8)
                         for key in self._compressed_keys
                     },
                     jnp.zeros((), dtype=jnp.int32),
