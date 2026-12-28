@@ -25,7 +25,8 @@ def add_args(parser):
         "--memory_backend",
         choices=("auto", "cpu", "gpu"),
         default="auto",
-        help="rollout storage; auto follows the environment observation device",
+        help="rollout storage; auto follows the environment observation device. With auto and gpu, "
+        "EnvPool rollouts are compiled and stay on the learner's device; cpu steps from the host",
     )
     parser.add_argument("--model_lib", type=str, default="flax", help="model lib")
     parser.add_argument("--worker", type=int, default=1, help="gym_worker_size")

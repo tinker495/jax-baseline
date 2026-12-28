@@ -101,8 +101,9 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         self._preprocess = jax.jit(self._preprocess)
         self._train_step = jax.jit(self._train_step, static_argnames="diagnostics")
 
-    def train_step(self, steps, logger_run=None, log_interval=None):
+    def train_step(self, steps, logger_run=None, log_interval=None, batch=None):
         diagnostics = self._metrics_due(steps, logger_run, log_interval)
+        batch = self.buffer.get_buffer() if batch is None else batch
         (
             self.actor_params,
             self.critic_params,
@@ -119,7 +120,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             self._train_key,
             self._skipped_updates,
             diagnostics=diagnostics,
-            **jax.device_put(self.buffer.get_buffer(), self.memory_device),
+            **jax.device_put(batch, self.memory_device),
         )
         if diagnostics:
             self._log_train_metrics(metrics, steps, logger_run)
@@ -136,18 +137,17 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         nxtobses,
         flags,
         old_policy,
+        values=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        obses, actions, rewards, nxtobses, old_policy = clear_invalid_rows(
-            valid, (obses, actions, rewards, nxtobses, old_policy)
+        obses, actions, rewards, nxtobses, old_policy, values = clear_invalid_rows(
+            valid, (obses, actions, rewards, nxtobses, old_policy, values)
         )
         obses = convert_normalized_obs(obses)
-        nxtobses = convert_normalized_obs(nxtobses)
-        value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
-            critic_params, actor_params, key, obses
-        )
-        next_value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
-            critic_params, actor_params, key, nxtobses
+        value, next_value = (
+            self._evaluate(critic_params, actor_params, key, obses, nxtobses)
+            if values is None
+            else values
         )
         pi_prob, old_distribution = old_policy
         if self.action_type == "continuous":
@@ -182,6 +182,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         nxtobses,
         flags,
         old_policy,
+        values=None,
         *,
         diagnostics,
     ):
@@ -195,6 +196,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             nxtobses,
             flags,
             old_policy,
+            values,
         )
 
         def i_f(vals, _):

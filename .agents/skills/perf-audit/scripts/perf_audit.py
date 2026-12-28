@@ -259,6 +259,12 @@ class Audit:
         # The on-policy loop of a device simulator counts its env steps on the device and adds
         # them to TrainingProgress only when it logs.
         self._counts_on_device = False
+        # Slots of one rollout in a loop that compiles whole rollouts. Each runs at its last step, and
+        # the loop keeps its count of real transitions on the device until it logs.
+        self._rollout_size: int | None = None
+        # That count since the last log, and the latest array read from the device with its value.
+        self._pending_env_steps: jax.Array | None = None
+        self._read_env_steps: tuple[jax.Array | None, int] = None, 0
         # The agent of an on-policy loop. It counts updates that it skipped for want of a valid
         # transition on the device, and takes them off TrainingProgress only when it logs.
         self._on_policy_agent: Actor_Critic_Policy_Gradient_Family | None = None
@@ -325,13 +331,32 @@ class Audit:
 
         def audited_flush_reports(reports, extra=None):
             # ``extra`` is the count of env steps on the device.
-            self._counts_on_device |= extra is not None
+            self._counts_on_device |= extra is not None and self._rollout_size is None
+            # The loop adds the pending count to TrainingProgress now.
+            self._pending_env_steps = None
             return flush_reports(reports, extra)
 
         def audited_learn_on_policy(agent, ctx):
             self._looks_ahead = True
             self._on_policy_agent = agent
-            learn_on_policy(agent, ctx)
+            learn_compiled, rollout = agent._learn_compiled_rollouts, agent._compiled_rollout
+
+            def audited_learn_compiled(ctx):
+                self._rollout_size = agent.batch_size * agent.worker_size
+                learn_compiled(ctx)
+
+            def audited_rollout(actor_params, critic_params, carry):
+                result = rollout(actor_params, critic_params, carry)
+                *_, self._pending_env_steps = result[0]
+                return result
+
+            # On the agent, not its class: the hooks end with the loop.
+            agent._learn_compiled_rollouts = audited_learn_compiled
+            agent._compiled_rollout = audited_rollout
+            try:
+                learn_on_policy(agent, ctx)
+            finally:
+                del agent._learn_compiled_rollouts, agent._compiled_rollout
 
         def audited_create_actor(actor, env, policy, *args, **kwargs):
             self._actor_warm = False
@@ -407,6 +432,10 @@ class Audit:
         if self._options.window is None:
             return
         start, end = self._options.window
+        if self._rollout_size is not None:
+            # A compiled rollout is indivisible, so the window covers every rollout that it touches.
+            start -= start % self._rollout_size
+            end += -end % self._rollout_size
         if self._recording is not None:
             if step >= end:
                 self._close_window()
@@ -516,12 +545,22 @@ class Audit:
             self._pending_skips = skipped, int(_device_get(skipped))
         return updates - self._pending_skips[1]
 
+    def _performed_env_steps(self) -> int:
+        """Real transitions, also those of compiled rollouts since the last log."""
+        pending = self._pending_env_steps
+        if pending is None:
+            return self._run_progress.env_steps
+        if pending is not self._read_env_steps[0]:
+            # As for the skipped updates, one read before a window stays out of it.
+            self._read_env_steps = pending, int(_device_get(pending))
+        return self._run_progress.env_steps + self._read_env_steps[1]
+
     def _mark(self) -> Mark:
-        progress = self._run_progress
+        env_steps = self._performed_env_steps()
         update_steps = self._applied_updates()
         return Mark(
             time.perf_counter(),
-            progress.env_steps,
+            env_steps,
             update_steps,
             self._completed_steps,
             len(self._compile_events),
@@ -533,7 +572,7 @@ class Audit:
     def _env_steps(self, start: Mark, end: Mark) -> int:
         """Real transitions between two marks around the profiled window, without autoreset rows.
 
-        A loop that counts on the device is behind there, so its iterations count instead. Its
+        The loop of a device simulator is behind there, so its iterations count instead. These
         simulators reset within the step, so each iteration is a transition of every worker.
         """
         if self._counts_on_device:
@@ -637,6 +676,8 @@ class Audit:
         [path] = Path(directory, "plugins", "profile", session_id).glob("*.xplane.pb")
         return {
             "requested_steps": list(self._options.window),
+            # Compiled rollouts widen the window to whole ones.
+            "steps": [opened.loop_steps, closed.loop_steps],
             "cut_short": closed.loop_steps < end,
             "env_steps": self._env_steps(opened, closed),
             "update_steps": updates,
@@ -757,6 +798,8 @@ def _print_profile(profile: dict[str, Any]) -> None:
     start, end = profile["requested_steps"]
     gpu, reads = profile["gpu"], profile["host_reads"]
     print(f"\nProfile of steps {start}:{end}")
+    if profile["steps"] != [start, end]:
+        print("  covered      : steps {}:{}".format(*profile["steps"]))
     print(
         f"  window       : {profile['seconds']:.3f} s, {profile['env_steps']} env steps, "
         f"{profile['update_steps']} updates"
