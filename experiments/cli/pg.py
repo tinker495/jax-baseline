@@ -76,7 +76,9 @@ def add_args(parser):
         "--val_coef",
         type=float,
         default=0.25,
-        help="critic loss weight for the shared CNN (also the critic head in joint mode)",
+        help="weight the critic gradient for the shared CNN by default. With "
+        "--joint_optimization, scale the entire critic loss. The loss omits the 0.5 factor, "
+        "so CleanRL vf_coef=0.5 corresponds to --val_coef 0.25",
     )
     parser.add_argument(
         "--joint_optimization",
