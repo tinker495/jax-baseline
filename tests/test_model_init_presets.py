@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import yaml
 from test_compute_dtype import (
     ACTIONS,
     CASES,
@@ -38,7 +39,12 @@ from test_compute_dtype import (
     _products,
 )
 
+from experiments.cli import exp
+from experiments.cli._validation import parse_runner_args
+from model_builder.flax.initializers import layer_init
 from model_builder.flax.layers import network_body
+from model_builder.flax.qnet.dqn_builder import make_qnet_builder
+from model_builder.flax.qnet.spr_modules import Transition
 from model_builder.model_config import (
     INIT_PRESETS,
     InitConfig,
@@ -286,6 +292,19 @@ def test_lecun_normal_has_the_deviation_of_its_scale():
     assert np.std(hidden) == pytest.approx(2.0 / math.sqrt(256), rel=4 / math.sqrt(2 * 256**2))
 
 
+@pytest.mark.parametrize("scale", [1e-24, 0.5, 1e21])
+def test_lecun_normal_keeps_scales_whose_square_is_not_a_float32(scale):
+    """float32 represents the scaled kernel, but neither 1e-48 nor 1e42 as its variance."""
+    init = replace(INIT_PRESETS["lecun_normal"], hidden_scale=scale)
+    kernel = layer_init(init, "hidden")["kernel_init"](KEY, (256, 256), jnp.float32)
+
+    assert kernel.dtype == jnp.float32
+    # In float64, because the test must not square the values in float32 either.
+    # Relative to the scale, because approx accepts any difference below 1e-12.
+    deviation = np.std(np.asarray(kernel, np.float64)) / scale
+    assert deviation == pytest.approx(1 / math.sqrt(256), rel=4 / math.sqrt(2 * 256**2))
+
+
 # --- The two measurements of #185 ---------------------------------------------------------------
 
 
@@ -422,6 +441,130 @@ def test_haiku_builders_reject_init(name):
     for role in roles:
         with pytest.raises(ValueError, match="does not support init"):
             HAIKU_BUILDERS[name](make, {role: MLPConfig(init=ORTHOGONAL)})
+
+
+def test_a_custom_q_network_has_to_opt_in():
+    """``make_qnet_builder`` cannot know whether the class it is given reads the init."""
+
+    class Custom(nn.Module):
+        action_size: list[int]
+        network: MLPConfig
+        noisy: bool
+        dueling: bool
+
+        @nn.compact
+        def __call__(self, feature):
+            return nn.Dense(self.action_size[0])(feature)
+
+    def make(init, **options):
+        network = {"model": MLPConfig(init=init)}
+        return make_qnet_builder(VECTORS, Custom, [ACTIONS], False, False, network, **options)
+
+    with pytest.raises(ValueError, match="does not support init"):
+        make(ORTHOGONAL)
+    assert callable(make(None))
+    assert callable(make(ORTHOGONAL, supports_init=True))
+
+
+def test_transition_accepts_factories_without_an_init():
+    """Factories of the width and the dtype, as before #185, work as long as there is no init."""
+    calls = []
+
+    def factory(width, compute_dtype):
+        calls.append((width, compute_dtype))
+        return nn.Conv(width, (1, 1))
+
+    feature, action = jnp.ones((1, 4, 4, 8)), jnp.ones((1, 4, 4, ACTIONS))
+    transition = Transition(node=16, layer=factory, last=factory, compute_dtype="bfloat16")
+    output, _ = transition.init_with_output(KEY, feature, action)
+    assert output.shape == feature.shape
+    assert calls == [(16, "bfloat16"), (16, "bfloat16"), (8, "bfloat16")]
+
+    # They cannot apply an init, and must not drop it silently.
+    with pytest.raises(TypeError):
+        transition.clone(init_config=ORTHOGONAL).init(KEY, feature, action)
+
+
+# --- Command line -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("runner", "algo", "library", "model", "supported"),
+    [
+        ("pg", "PPO", "flax", MLP, True),
+        ("dpg", "SAC", "flax", MLP, True),
+        ("dpg", "SAC", "flax", {"type": "simba", "blocks": [16]}, True),
+        ("dpg", "SAC", "flax", {"type": "simbav2", "blocks": [16]}, False),
+        ("dpg", "FlashSAC", "flax", {"type": "flashsac", "blocks": [16]}, False),
+        ("dpg", "XQC", "flax", MLP, False),
+        ("dpg", "SAC", "haiku", MLP, False),
+        ("pg", "PPO", "haiku", MLP, False),
+        ("qnet", "DQN", "haiku", MLP, False),
+    ],
+)
+def test_dry_run_rejects_models_that_cannot_apply_init(
+    runner, algo, library, model, supported, tmp_path, capsys
+):
+    """A sweep must not start when one of its variants would fail while it builds its model."""
+    name = "model" if runner == "qnet" else "critic_model"
+    base = {"env": "CartPole-v1", "algo": algo, "model_lib": library, name: "model.json"}
+    sweep = tmp_path / "sweep.yaml"
+    sweep.write_text(yaml.safe_dump({"runner": runner, "category": "test", "base": base}))
+
+    (tmp_path / "model.json").write_text(json.dumps(model))
+    assert exp.main([str(sweep), "--dry-run"]) == 0
+
+    (tmp_path / "model.json").write_text(json.dumps({**model, "init": "orthogonal"}))
+    capsys.readouterr()
+    if supported:
+        assert exp.main([str(sweep), "--dry-run"]) == 0
+        return
+    with pytest.raises(SystemExit) as error:
+        exp.main([str(sweep), "--dry-run"])
+    assert error.value.code == 2
+    assert "does not support init" in capsys.readouterr().err
+
+
+FLAX_ALGORITHMS = [
+    (runner, algo, spec.builder)
+    for runner, family in exp.RUNNERS.items()
+    for algo, spec in family.algos.items()
+    # FlashSAC takes no MLP, and its own network type rejects an init.
+    if spec.builder != "flashsac"
+]
+
+
+@pytest.mark.parametrize(("runner", "algo", "builder"), FLAX_ALGORITHMS)
+def test_command_line_and_flax_builders_agree_on_init(runner, algo, builder, tmp_path):
+    """The command line checks the support without the builders, so the two could drift apart."""
+    family = exp.RUNNERS[runner]
+    names = ("model",) if family.maker_pkg.endswith(".qnet") else ("actor_model", "critic_model")
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps({**MLP, "init": "orthogonal"}))
+
+    def accepts(call, error):
+        try:
+            call()
+        except error:
+            return False
+        return True
+
+    argv = ["--env", "CartPole-v1", "--algo", algo]
+    for name in names:
+        argv += [f"--{name}", str(path)]
+    package = family.maker_pkg.format(lib="flax").removeprefix("model_builder.flax.")
+    make, options = _maker(f"{package}.{builder}"), {name: str(path) for name in names}
+    if package == "ac":
+        arguments = (VECTORS, (ACTIONS,), "discrete")
+    elif package == "dpg":
+        arguments = (VECTORS, (ACTIONS,)) + ((QUANTILES,) if builder == "tqc" else ())
+    else:
+        quantiles = (QUANTILES,) if builder in ("c51", "qrdqn", "fqf", "spr", "bbf") else ()
+        arguments = (VECTORS, [ACTIONS], False, False, *quantiles)
+
+    applied = accepts(lambda: make(*arguments, options), ValueError)
+    assert accepts(lambda: parse_runner_args(family, argv), SystemExit) == applied
+    assert applied == (builder != "xqc")
 
 
 # --- Model JSON ---------------------------------------------------------------------------------

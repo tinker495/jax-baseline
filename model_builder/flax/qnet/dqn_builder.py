@@ -54,9 +54,12 @@ def make_qnet_builder(
     dueling_model,
     param_noise,
     policy_kwargs,
+    *,
+    supports_init: bool = False,
     **head_kwargs
 ):
-    policy_kwargs = qnet_model_kwargs(policy_kwargs, supports_init=True)
+    """``supports_init`` declares that ``model_cls`` applies the ``init`` of its network."""
+    policy_kwargs = qnet_model_kwargs(policy_kwargs, supports_init=supports_init)
 
     def model_builder(key=None, print_model=False):
         class Merged(nn.Module):
@@ -100,5 +103,11 @@ def make_qnet_builder(
 
 def model_builder_maker(observation_space, action_space, dueling_model, param_noise, policy_kwargs):
     return make_qnet_builder(
-        observation_space, Model, action_space, dueling_model, param_noise, policy_kwargs
+        observation_space,
+        Model,
+        action_space,
+        dueling_model,
+        param_noise,
+        policy_kwargs,
+        supports_init=True,
     )

@@ -65,5 +65,6 @@ def model_builder_maker(
         dueling_model,
         param_noise,
         policy_kwargs,
+        supports_init=True,
         support_n=support_n,
     )

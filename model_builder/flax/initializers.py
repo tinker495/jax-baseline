@@ -27,8 +27,9 @@ def _kernel_init(init: InitConfig, role: Role) -> Callable[..., jax.Array]:
     scale = getattr(init, f"{role}_scale")
     if init.kernel == "orthogonal":
         return jax.nn.initializers.orthogonal(scale)
-    # With a scale of 1, the standard deviation is that of ``lecun_normal``.
-    return jax.nn.initializers.variance_scaling(scale**2, "fan_in", "truncated_normal")
+    lecun_normal = jax.nn.initializers.lecun_normal()
+    # Not a variance of scale**2, which leaves the range of float32 long before the scale does.
+    return lambda key, shape, dtype=jnp.float32: scale * lecun_normal(key, shape, dtype)
 
 
 def layer_init(init: InitConfig | None, role: Role, **default: Any) -> dict[str, Any]:

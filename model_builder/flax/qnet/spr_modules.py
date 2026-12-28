@@ -58,9 +58,8 @@ class Projection(nn.Module):
 class Transition(nn.Module):
     node: int = 64
     hidden_n: int = 2
-    layer: Callable[
-        [int, str, InitConfig | None], nn.Module
-    ] = lambda ch, compute_dtype, init: nn.Sequential(
+    # Called with the width and the compute dtype, and with the init only if there is one.
+    layer: Callable[..., nn.Module] = lambda ch, compute_dtype, init=None: nn.Sequential(
         [
             nn.Conv(
                 ch,
@@ -74,9 +73,7 @@ class Transition(nn.Module):
             nn.relu,
         ]
     )
-    last: Callable[
-        [int, str, InitConfig | None], nn.Module
-    ] = lambda ch, compute_dtype, init: nn.Conv(
+    last: Callable[..., nn.Module] = lambda ch, compute_dtype, init=None: nn.Conv(
         ch,
         kernel_size=[3, 3],
         strides=[1, 1],
@@ -90,13 +87,11 @@ class Transition(nn.Module):
     @nn.compact
     def __call__(self, feature: jnp.ndarray, action: jnp.ndarray) -> jnp.ndarray:
         concat = jnp.concatenate([feature, action], axis=-1)
+        init = () if self.init_config is None else (self.init_config,)
         x = nn.Sequential(
-            [
-                self.layer(self.node, self.compute_dtype, self.init_config)
-                for _ in range(self.hidden_n)
-            ]
+            [self.layer(self.node, self.compute_dtype, *init) for _ in range(self.hidden_n)]
         )(concat)
-        feature = self.last(feature.shape[-1], self.compute_dtype, self.init_config)(x)
+        feature = self.last(feature.shape[-1], self.compute_dtype, *init)(x)
         return feature
 
 

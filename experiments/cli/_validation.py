@@ -195,6 +195,11 @@ def parse_runner_args(
                     if args.model_lib == "haiku" or builder == "flashsac"
                     else ("normal", "resnet"),
                 )
+                if model.init is not None and (args.model_lib == "haiku" or builder == "xqc"):
+                    raise ValueError(
+                        f"--{name}: --algo {args.algo} with --model_lib {args.model_lib} "
+                        "does not support init in the model JSON"
+                    )
                 if builder == "td7" and isinstance(model, MLPConfig) and not model.layers:
                     raise ValueError("TD7 models require at least one hidden layer")
     except (OSError, TypeError, ValueError) as exc:
