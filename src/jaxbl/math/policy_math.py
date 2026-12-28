@@ -29,7 +29,7 @@ def truncated_mixture(quantiles, cut):
     """
     quantiles = jnp.concatenate(quantiles, axis=1)
     sorted_quantiles = jnp.sort(quantiles, axis=1)
-    return sorted_quantiles[:, :-cut]
+    return sorted_quantiles[:, : sorted_quantiles.shape[1] - cut]
 
 
 def q_log_pi(q, entropy_tau, clip=False, min_clip=-1.0, max_clip=0.0):
