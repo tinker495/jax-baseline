@@ -1,6 +1,6 @@
 ---
 name: perf-audit
-description: Measure the training performance of any runner from outside, without changing training code. Reports steady-state throughput and peak device memory, fails on implicit transfers and late compiles, lists the call sites of explicit transfers, summarizes a profiled window (H2D/D2H/D2D copies, GPU duty cycle, kernels, dispatches, host reads), and writes a JSON report. Use when checking a hot-path change against AGENTS.md, comparing throughput before and after a change, hunting late recompiles, or finding where a training loop transfers data or what it waits for.
+description: Measure the training performance of any runner from outside, without changing training code. Reports steady-state throughput and peak device memory, fails on implicit transfers and late compiles, lists the call sites of explicit transfers, summarizes a profiled window (H2D/D2H/D2D copies, GPU duty cycle and timeline, kernels, dispatches, host reads), detects known bottlenecks, checks the precision of compiled matrix products, and writes a JSON report that can be diagnosed again or compared offline. Use when checking a hot-path change against AGENTS.md, comparing throughput before and after a change, hunting late recompiles, or finding where a training loop transfers data or what it waits for.
 ---
 
 # Performance audit
@@ -36,6 +36,7 @@ uv run python .agents/skills/perf-audit/scripts/perf_audit.py impala --algo PPO 
 | `--strict_transfers`        | Fails on an implicit transfer inside `agent.learn`, with a traceback to it.                                                                                |
 | `--strict_compiles`         | Exits with 1 if anything is compiled after warmup, or if the run ends before warmup does. Names the functions, and JAX logs why each one missed its cache. |
 | `--trace_transfers`         | Lists every line that calls `jax.device_put` or `jax.device_get`. Its scope is the profiled window, else the steady state, else the whole loop.            |
+| `--check_precision`         | After training, lists the operand types and precision of the compiled matrix products. Always on with the runner's `--matmul_precision`.                   |
 | `--profile_steps START:END` | Traces this part of the loop, counted like `--steps`: env steps for `qnet`, `dpg`, and `pg`, learner iterations for `impala` and `apex_*`.                 |
 | `--profile_dir DIR`         | Where the `.xplane.pb` trace goes (default `runs/perf_audit`). XProf can open the directory.                                                               |
 | `--json PATH`               | Also writes the report as JSON.                                                                                                                            |
@@ -51,16 +52,17 @@ uv run python .agents/skills/perf-audit/scripts/perf_audit.py impala --algo PPO 
 
 ## Read the results
 
-| Metric                      | Meaning                                                                              | What to look for                                                                                                                                     |
-| --------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `steady state`              | Env steps and updates per second between two device synchronizations                 | The number to compare before and after a change                                                                                                      |
-| `compiled after warmup`     | Functions whose cache missed late, with their first occurrence                       | A shape, static argument, weak type, or device placement that changes between calls                                                                  |
-| `H2D`, `D2H`, `D2D copies`  | Actual copies on the GPU, explicit and implicit, with bytes and time                 | One bundled H2D per batch or observation, and D2H only for actions, priorities, and logs. Copies per step should not grow with the number of arrays. |
-| `GPU active`                | Share of the window with at least one running kernel; overlapping streams count once | A low share means that the GPU waits for the host                                                                                                    |
-| `GPU kernels`, `dispatches` | Kernel launches, and executions of compiled functions                                | About one dispatch per computation stage. Small functions such as `add` in the list below are eager operations.                                      |
-| `host reads`                | JAX arrays that the host reads, and the time it is blocked in them                   | Reads that are not at the environment, replay, or logging boundary                                                                                   |
-| `top compiled functions`    | Device time of each function, its calls, and the host time spent in the calls        | Where the device time goes                                                                                                                           |
-| `top host operations`       | Inclusive time of JAX's own operations on the threads that call it                   | Transfer and argument handling that rivals the device time                                                                                           |
+| Metric                      | Meaning                                                                                                        | What to look for                                                                                                                                     |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `steady state`              | Env steps and updates per second between two device synchronizations                                           | The number to compare before and after a change                                                                                                      |
+| `compiled after warmup`     | Functions whose cache missed late, with their first occurrence                                                 | A shape, static argument, weak type, or device placement that changes between calls                                                                  |
+| `H2D`, `D2H`, `D2D copies`  | Actual copies on the GPU, explicit and implicit, with bytes and time                                           | One bundled H2D per batch or observation, and D2H only for actions, priorities, and logs. Copies per step should not grow with the number of arrays. |
+| `GPU active`                | Share of the window with at least one running kernel; overlapping streams count once                           | A low share means that the GPU waits for the host                                                                                                    |
+| `GPU timeline`              | GPU time of the update, of the matrix products in it, and of kernels outside JAX, such as those of a simulator | What a faster update can gain: at most `learner alone`, since the rest runs beside the simulator                                                     |
+| `GPU kernels`, `dispatches` | Kernel launches, and executions of compiled functions                                                          | About one dispatch per computation stage. Small functions such as `add` in the list below are eager operations.                                      |
+| `host reads`                | JAX arrays that the host reads, and the time it is blocked in them                                             | Reads that are not at the environment, replay, or logging boundary                                                                                   |
+| `top compiled functions`    | Device time of the functions that lead in it, their calls, and the host time in the calls                      | Where the time goes                                                                                                                                  |
+| `top host operations`       | Inclusive time of JAX's own operations on the threads that call it                                             | Transfer and argument handling that rivals the device time                                                                                           |
 
 An event counts if it starts inside the window; its time counts as far as it overlaps the window. Env steps are real transitions, without the rows that only reset an environment. XLA turns command buffers off while profiling, so kernels are counted one by one.
 
@@ -72,31 +74,77 @@ The table of `--trace_transfers` has one row for each line of this repository an
 - **Calls and arrays:** a call that takes a pytree is one call, but makes a copy for each array. Arrays that already are on their target do not count.
 - **Not listed:** implicit transfers, which `--strict_transfers` finds, and copies inside compiled functions, which only the profile shows. If the profile has more copies than the table has arrays, look there.
 
+### Diagnostics
+
+The report ends with the known problems that its numbers show. They are computed from the finished report, so they cost the training loop nothing. A finding is a hint where to look: it never adds to `failures` or changes the exit code. The thresholds are at the top of `scripts/audit_diagnostics.py`.
+
+| Code                         | Pattern                                                                     | Found when                                                                                                                                        | Needs                                              |
+| ---------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `repeated_param_d2h`         | The host downloads the parameters for every update (#167)                   | A call site makes at least 0.75 D2H calls per update, each with at least 4 arrays and 64 KiB                                                      | `--trace_transfers`                                |
+| `high_d2d_per_update`        | The update returns copies of what it already holds (#167)                   | The learner makes at least 16 D2D copies per update; those of a simulator do not count                                                            | `--profile_steps`, GPU                             |
+| `multi_dispatch_per_update`  | Preparation or statistics run in calls of their own (#168)                  | The learner and another function that does not act are each called at least 0.75 times per update                                                 | `--profile_steps`                                  |
+| `auxiliary_host_heavy_fn`    | A side function holds the host up or is padded far beyond its rows (#168)   | It takes 10% of the window on the host, or launches at least 100 kernels per call and 25% of all kernels                                          | `--profile_steps`                                  |
+| `redundant_h2d_observations` | A rollout is uploaded more than once (#169)                                 | `pg` and `impala` only: at least 1 KiB per env step, and more than 1.5 times the raw observation                                                  | `--profile_steps` on a GPU, or `--trace_transfers` |
+| `host_bound_low_gpu_duty`    | The GPU waits for the host (#167, #169)                                     | GPU active below 35%, with the host blocked in reads for 5% of the window or at least 2 dispatches per update                                     | `--profile_steps`, GPU                             |
+| `matmul_precision_noop`      | `--matmul_precision` has no effect (#170)                                   | `bfloat16` or `tensorfloat32` was requested, but every compiled product has two `f32` operands at the default precision and no explicit algorithm | `--matmul_precision`                               |
+| `excessive_warmup_compile`   | Compiling dominates the start, as with nested scans that both unroll (#171) | Compiling takes more than 10 s and 75% of the warmup, or more than 10 s for one function, all its variants together                               | A steady state                                     |
+
+- **`not checked` is not `clean`.** A detector that finds nothing, but lacks a part of its input, is listed with what it needs. Older reports lack the compile time and the kernels of each function. If a trace is at hand, `compare_audits.py` takes the kernels from it.
+- **The learner** is the compiled function with the most device time that does not choose actions; a window without updates has none. The timeline names it; if it is not the update, do not trust the detectors that use it.
+- **Off-policy runs with a host replay** upload every sampled batch. That is expected, so `redundant_h2d_observations` skips them.
+- **`excessive_warmup_compile` needs a cold cache.** Programs that the persistent compilation cache holds take almost no time, so a cached run looks clean, and `cache_hits` tells. Judge a fix by two cold runs.
+- **A new anti-pattern** gets a detector in `audit_diagnostics.py`, a row here, and a test with a positive and a negative case in `tests/test_perf_audit_diagnostics.py`.
+
 ### JSON report
 
-`--json` writes the printed numbers with full precision, times in seconds and sizes in bytes. A part that was not measured is `null`.
+`--json` writes the printed numbers with full precision, times in seconds and sizes in bytes. Only names that end in `_ms` are in milliseconds. A part that was not measured is `null`, and so is a rate per update without updates.
 
-| Key                                                            | Content                                                                                                                      |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `schema_version`                                               | Raised when a key changes its meaning or disappears                                                                          |
-| `runner`, `runner_args`, `strict_transfers`, `strict_compiles` | What ran                                                                                                                     |
-| `environment`                                                  | Backend, device, and the versions of JAX, jaxlib, and Python                                                                 |
-| `failures`                                                     | Why the audit exits with 1; empty if it passes                                                                               |
-| `loop_seconds`, `steady_state`, `memory`                       | Warmup and steady-state time, throughput, compiles, and peak device memory                                                   |
-| `profile`                                                      | Copies per direction, GPU duty cycle, kernels, dispatches, host reads, top functions and host operations, and the trace path |
-| `explicit_transfers`                                           | The scope with its env steps and updates, and the call sites                                                                 |
+| Key                                                                                                                 | Content                                                                                                                                                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_version`                                                                                                    | Raised when a key changes its meaning or disappears                                                                                                                                                                             |
+| `runner`, `runner_args`, `strict_transfers`, `strict_compiles`                                                      | What ran                                                                                                                                                                                                                        |
+| `environment`                                                                                                       | Backend, device, and the versions of JAX, jaxlib, and Python                                                                                                                                                                    |
+| `failures`                                                                                                          | Why the audit exits with 1; empty if it passes                                                                                                                                                                                  |
+| `loop_seconds`, `steady_state`, `memory`                                                                            | Warmup and steady-state time, throughput, compiles, and peak device memory                                                                                                                                                      |
+| `steady_state.warmup_compile_seconds`, `.warmup_compile_fraction`, `.max_compile_seconds`, `.top_compile_functions` | Compile time during the warmup, its share, and the functions that take longest, with tracing and lowering                                                                                                                       |
+| `env_info`                                                                                                          | `observation_space`, the shapes for one env, and `observation_bytes`, with images as uint8 and the rest as float32                                                                                                              |
+| `profile`                                                                                                           | Copies per direction, GPU duty cycle, kernels, dispatches, host reads, top functions and host operations, and the trace path                                                                                                    |
+| `profile.per_env_step`, `profile.per_update`                                                                        | Copies and bytes per direction, kernels, dispatches, host reads, and blocked host time, as rates                                                                                                                                |
+| `profile.gpu.timeline`                                                                                              | `learner_function`, `learner_hlo_ms`, `other_hlo_ms`, `non_hlo_ms`, `overlap_ms` (learner beside non-HLO kernels), `exposed_learner_ms` (the rest of the learner), `gemm_ms`, and `gemm_share_of_learner`, for the whole window |
+| `profile.functions`                                                                                                 | Every compiled function with its device time, calls, host time, and, on a GPU, `kernels`, `d2d_copies`, and `d2d_bytes`. `profile.top_functions` is the start of this list.                                                     |
+| `explicit_transfers`                                                                                                | The scope with its env steps and updates, and the call sites, with rates for each site and direction                                                                                                                            |
+| `matmul_precision`                                                                                                  | The requested precision, and the compiled matrix products (XLA dots, cuBLAS, and cuBLASLt) by `function`, `lhs_dtype`, `rhs_dtype`, `operand_precision`, and explicit `algorithm`; `unknown` is what the parser cannot read     |
+| `diagnostics`                                                                                                       | Findings with `code`, `issue`, `message`, `subjects` (functions or call sites), and `evidence`                                                                                                                                  |
+| `diagnostics_not_checked`                                                                                           | What each detector without a verdict needs                                                                                                                                                                                      |
 
 A run that raises, such as on an implicit transfer, writes no report.
+
+## Diagnose and compare saved reports
+
+`scripts/compare_audits.py` reads JSON reports, needs no accelerator, and runs nothing. It completes a report from before the diagnostics from its `.xplane.pb` trace, if that is still where the report says; relative paths start at the working directory. A trace that it cannot read costs a warning, and the report is diagnosed without it.
+
+```bash
+uv run python .agents/skills/perf-audit/scripts/compare_audits.py diagnose runs/perf_audit/sac.json
+uv run python .agents/skills/perf-audit/scripts/compare_audits.py diff runs/perf_audit/before.json runs/perf_audit/after.json --markdown
+```
+
+- `diagnose` prints the GPU timeline and the findings; `--json` prints the findings for other tools.
+- `diff` shows the change of throughput, memory, transfers, GPU timeline, and dispatches, and which findings are resolved, regressed, or still present. `--markdown` prints it for a pull request.
+- Rows that start with `explicit` count the arrays of `--trace_transfers`, also without a profile; the other transfer rows count the copies that the GPU made.
+- A finding that the other report could not check is listed as not comparable, not as resolved. Options and environments that differ are listed too.
+
+For throughput, compare two clean runs. For transfers and findings, compare two profiled ones.
 
 ## Check the hot-path rules of AGENTS.md
 
 1. `--strict_transfers` passes on the target accelerator: no implicit transfer.
 1. `--strict_compiles` passes. A scheduled parameter reset (`--scaled_by_reset`, BBF) and a change of BBF's return horizon compile a new variant; that is expected, so read the list instead of failing the run.
 1. A profiled window past warmup shows no eager operations among the compiled functions, and each remaining copy has a reason. `--trace_transfers` gives its place and count.
+1. The diagnostics report nothing new. `compare_audits.py diff` shows what the change resolved and what it brought back.
 1. Throughput did not drop. Fewer copies or dispatches alone do not prove an improvement.
 
 Report the command, device, window, and both sets of numbers in the pull request, not the files.
 
 ## Limits
 
-The parser relies on the profiler API and the event names of the JAX version in `uv.lock`. After a JAX upgrade, check that a profiled run still reports dispatches and, on a GPU, copies and kernels.
+The parser relies on the profiler API and the event names of the JAX version in `uv.lock`. After a JAX upgrade, check that a profiled run still reports dispatches and, on a GPU, copies and kernels, and that `--check_precision` still lists matrix products.
