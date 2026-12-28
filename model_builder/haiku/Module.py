@@ -4,6 +4,12 @@ import jax.numpy as jnp
 
 from model_builder.utils import observation_role_keys
 
+HAIKU_MODEL_OPTIONS = {
+    "allowed_embeddings": ("normal",),
+    "allowed_compute_dtypes": ("float32",),
+    "allow_visual_projection": False,
+}
+
 
 def visual_embedding(mode="normal"):
     if mode != "normal":

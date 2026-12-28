@@ -152,15 +152,16 @@ def make_spr_style_builder_maker(
     preproc_multiple,
     model_default: MLPConfig = DEFAULT_MLP,
 ):
-    policy_kwargs = qnet_model_kwargs(policy_kwargs, default=model_default)
+    policy_kwargs = qnet_model_kwargs(
+        policy_kwargs, default=model_default, allow_visual_projection=False
+    )
 
     def model_builder(key=None, print_model=False):
         class Merged(nn.Module):
             def setup(self):
-                self.preproc = PreProcess(
+                self.preproc = PreProcess.from_network(
                     observation_space,
-                    embedding_mode=policy_kwargs["network"].embedding_mode,
-                    compute_dtype=policy_kwargs["network"].compute_dtype,
+                    policy_kwargs["network"],
                     flatten=False,
                     multiple=preproc_multiple,
                 )

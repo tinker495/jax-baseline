@@ -60,10 +60,9 @@ def model_builder_maker(
     def model_builder(key=None, print_model=False):
         class Merged(nn.Module):
             def setup(self):
-                self.preproc = PreProcess(
+                self.preproc = PreProcess.from_network(
                     observation_space,
-                    embedding_mode=policy_kwargs["network"].embedding_mode,
-                    compute_dtype=policy_kwargs["network"].compute_dtype,
+                    policy_kwargs["network"],
                     pre_postprocess=nn.Dense(
                         512, dot_general=dot_general_in(policy_kwargs["network"].compute_dtype)
                     ),

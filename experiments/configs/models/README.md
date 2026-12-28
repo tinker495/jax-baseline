@@ -61,6 +61,22 @@ The setting in `actor_model` applies to `actor_` images and shared `unified_` im
 
 Which losses train the encoder of shared images depends on the family. In `pg` and `impala`, the critic loss trains it together with the actor loss, weighted by `--val_coef` (default 0.25). In `dpg`, the critic loss does not train it.
 
+### Optional post-CNN projection
+
+Flax MLPs can apply `visual_projection` to each flattened image before concatenating it with other observations. Each image has its own dense layer and activation. The same ownership rules as `embedding_mode` apply. Only `actor_model` controls the projection of `unified_` images. Vectors bypass the projection.
+
+For Atari PPO, set both `actor_model` and `critic_model` to [mlp_visual_512_relu.json](mlp_visual_512_relu.json). With a single shared image, both linear heads read the same 512 features.
+
+```json
+{
+  "type": "mlp",
+  "layers": [],
+  "visual_projection": { "units": 512, "activation": "relu" }
+}
+```
+
+An integer `visual_projection` uses the model's single `activation` name (default `relu`). Use the object form above when `activation` is an array. Omit `visual_projection` to keep the original architecture and checkpoint layout. Haiku and the spatial encoders in SPR and BBF reject this option.
+
 ## Paths, Input, and Output
 
 `exp` resolves every relative model path against **the directory that contains the YAML file**. The same rule applies to overrides such as `--set actor_model=...`. When you run `pg`, `dpg`, `qnet`, `impala`, `apex_dpg`, or `apex_qnet` directly, paths are resolved against the current directory.
