@@ -327,24 +327,41 @@ class SPR(Q_Network_Family):
             "loss/online_target_action_agreement": jnp.mean(online_after == target_after),
         }
 
-    def _image_augmentation(self, obs, key, *, stack_frames: int = 1):
+    def _image_augmentation(self, obs, key, *, stack_frames: int = 1, step_indexes=None):
         """Random shift + intensity augmentation for stacked or rolling-frame sequences.
 
         Accepts either stacked sequences ``(B, K + 1, H, W, C)`` (``stack_frames == 1``) or
-        compact rolling frames ``(B, K + F, H, W, C // F)`` (``stack_frames == F``). Unique
-        frames are padded once per sequence, and each of the ``K + 1`` timesteps receives an
-        independent random shift and intensity scale shared across its ``F`` stacked frames.
+        compact rolling frames ``(B, K + F, H, W, C // F)`` (``stack_frames == F``), in either
+        raw ``uint8`` or float format. Unique frames are padded once per sequence, and each
+        requested timestep receives an independent random shift and intensity scale shared across
+        its ``F`` stacked frames.
         """
         batch_size, num_frames, height, width, frame_channels = obs.shape
-        num_steps = num_frames - stack_frames + 1
-        if num_steps < 1:
+        num_valid_steps = num_frames - stack_frames + 1
+        if num_valid_steps < 1:
             raise ValueError(
                 f"Observation sequence has {num_frames} frames, "
                 f"fewer than stack_frames={stack_frames}"
             )
+        if step_indexes is None:
+            step_indexes = jnp.arange(num_valid_steps, dtype=jnp.int32)
+            steps_in_axis = None
+            num_steps = num_valid_steps
+        else:
+            step_indexes = jnp.asarray(step_indexes, dtype=jnp.int32)
+            if step_indexes.ndim == 1:
+                steps_in_axis = None
+                num_steps = step_indexes.shape[0]
+            elif step_indexes.ndim == 2 and step_indexes.shape[0] == batch_size:
+                steps_in_axis = 0
+                num_steps = step_indexes.shape[1]
+            else:
+                raise ValueError(
+                    f"step_indexes must have shape (S,) or ({batch_size}, S), "
+                    f"got {step_indexes.shape}"
+                )
         out_channels = stack_frames * frame_channels
         shift = self.shift_size
-        step_indexes = jnp.arange(num_steps, dtype=jnp.int32)
 
         def augment_window(padded, step_idx, win_key):
             h_key, w_key, intensity_key = jax.random.split(win_key, 3)
@@ -359,6 +376,10 @@ class SPR(Q_Network_Family):
                 stacked = window[0]
             else:
                 stacked = jnp.transpose(window, (1, 2, 0, 3)).reshape((height, width, out_channels))
+            if stacked.dtype == jnp.uint8:
+                stacked = stacked.astype(jnp.float32) / 255.0
+            else:
+                stacked = stacked.astype(jnp.float32)
             noise = (
                 1.0
                 + jnp.clip(jax.random.normal(intensity_key, (1, 1, 1)), -2.0, 2.0)
@@ -366,16 +387,72 @@ class SPR(Q_Network_Family):
             )
             return stacked * noise
 
-        def augment(sample_frames, sample_key):
+        def augment(sample_frames, sample_steps, sample_key):
             padded = jnp.pad(
                 sample_frames,
                 ((0, 0), (shift, shift), (shift, shift), (0, 0)),
                 mode="constant",
             )
             step_keys = jax.random.split(sample_key, num_steps)
-            return jax.vmap(augment_window, in_axes=(None, 0, 0))(padded, step_indexes, step_keys)
+            return jax.vmap(augment_window, in_axes=(None, 0, 0))(padded, sample_steps, step_keys)
 
-        return jax.vmap(augment)(obs, jax.random.split(key, batch_size))
+        return jax.vmap(augment, in_axes=(0, steps_in_axis, 0))(
+            obs, step_indexes, jax.random.split(key, batch_size)
+        )
+
+    def _augment_train_obses(self, obses, last_idxs, key, *, horizon):
+        """Normalize and augment only the timesteps consumed by one update.
+
+        When ``horizon <= self.prediction_depth``, ``last_idxs + 1`` always falls inside
+        ``1..prediction_depth``, so tail frames past ``prediction_depth`` are skipped.
+        Otherwise each sample augments ``0..prediction_depth`` plus ``last_idxs + 1`` and
+        reuses the prefix augmentation whenever ``last_idxs < self.prediction_depth``.
+        """
+        pred_depth = self.prediction_depth
+        short_horizon = horizon <= pred_depth
+        if short_horizon:
+            step_indexes = None
+            in_prefix = None
+            clamped_last_idxs = None
+        else:
+            batch_size = last_idxs.shape[0]
+            prefix_steps = jnp.broadcast_to(
+                jnp.arange(pred_depth + 1, dtype=jnp.int32), (batch_size, pred_depth + 1)
+            )
+            step_indexes = jnp.concatenate((prefix_steps, last_idxs.astype(jnp.int32) + 1), axis=1)
+            in_prefix = jnp.reshape(last_idxs < pred_depth, (-1, 1, 1, 1))
+            clamped_last_idxs = jnp.minimum(last_idxs, pred_depth - 1)
+
+        parsed_obses = {}
+        target_obses = {}
+        parsed_nxtobses = {}
+        for (name, value), obs_key in zip(obses.items(), jax.random.split(key, len(obses))):
+            stack_frames = self._stack_depth(name, value)
+            prefix_frames = pred_depth + stack_frames
+            if value.shape[1] < prefix_frames:
+                raise ValueError(
+                    f"Observation {name!r} has {value.shape[1]} frames, "
+                    f"fewer than prediction_depth + stack_frames ({prefix_frames})"
+                )
+            max_frames = prefix_frames if short_horizon else horizon + stack_frames
+            augmented = self._image_augmentation(
+                value[:, :max_frames],
+                obs_key,
+                stack_frames=stack_frames,
+                step_indexes=step_indexes,
+            )
+            parsed_obses[name] = augmented[:, 0]
+            target_obs = augmented[:, 1 : pred_depth + 1]
+            target_obses[name] = target_obs
+            if short_horizon:
+                parsed_nxtobses[name] = _take_step(target_obs, last_idxs)
+            else:
+                parsed_nxtobses[name] = jnp.where(
+                    in_prefix,
+                    _take_step(target_obs, clamped_last_idxs),
+                    augmented[:, pred_depth + 1],
+                )
+        return parsed_obses, target_obses, parsed_nxtobses
 
     def get_last_idx(self, filled, n_step):
         """Index of the last step in each ``n_step`` return, and the mask of steps it sums."""
@@ -403,42 +480,37 @@ class SPR(Q_Network_Family):
         horizon,
         diagnostics,
     ):
-        obses = convert_normalized_obs(obses)
         actions = actions.astype(jnp.int32)
         not_terminateds = 1.0 - terminateds
-        obses = {
-            name: self._image_augmentation(value, key, stack_frames=self._stack_depth(name, value))
-            for name, value in obses.items()
-        }
 
-        batch_idxes = jnp.arange(next(iter(obses.values())).shape[0]).reshape(
-            -1, self.batch_size
-        )  # nbatches x batch_size
-        batched_obses = jax.tree.map(lambda value: value[batch_idxes], obses)
-        batched_actions = actions[batch_idxes]
-        batched_rewards = rewards[batch_idxes]
-        batched_not_terminateds = not_terminateds[batch_idxes]
-        batched_filled = filled[batch_idxes]
-        batched_weights = (
-            weights[batch_idxes] if self.prioritized_replay else jnp.ones(batch_idxes.shape)
-        )
+        def split_chunks(value):
+            return value.reshape((-1, self.batch_size, *value.shape[1:]))
+
+        batched_obses = jax.tree.map(split_chunks, obses)
+        batched_actions = split_chunks(actions)
+        batched_rewards = split_chunks(rewards)
+        batched_not_terminateds = split_chunks(not_terminateds)
+        batched_filled = split_chunks(filled)
+        if self.prioritized_replay:
+            batched_weights = split_chunks(weights)
+        else:
+            batched_weights = jnp.ones(batched_actions.shape[:2])
         n_step, gamma = self._return_schedule(steps)
         gamma_steps = jnp.power(gamma, jnp.arange(self.n_step, dtype=jnp.float32))
 
         def f(updates, input, reset):
             params, target_params, opt_state, key = updates
             obses, actions, rewards, not_terminateds, filled, weights = input
-            key, subkey = jax.random.split(key)
-            parsed_obses = jax.tree.map(lambda value: value[:, 0], obses)
+            key, aug_key, subkey = jax.random.split(key, 3)
+            last_idxs, parsed_filled = self.get_last_idx(filled, n_step)
+            parsed_obses, target_obses, parsed_nxtobses = self._augment_train_obses(
+                obses, last_idxs, aug_key, horizon=horizon
+            )
             # The target network encodes steps 1..prediction_depth once; self-prediction and
             # a bootstrap that falls inside share them.
             target_features = jax.vmap(self.preproc, in_axes=(None, None, 1), out_axes=1)(
-                target_params,
-                key,
-                jax.tree.map(lambda value: value[:, 1 : self.prediction_depth + 1], obses),
+                target_params, key, target_obses
             )  # B x prediction_depth x feature
-            last_idxs, parsed_filled = self.get_last_idx(filled, n_step)
-            parsed_nxtobses = jax.tree.map(lambda value: _take_step(value, last_idxs + 1), obses)
             nxt_target_features = (
                 _take_step(target_features, last_idxs)
                 if horizon <= self.prediction_depth
