@@ -63,7 +63,7 @@ def categorical_entropy(log_probs):
 
 def kl_divergence_discrete(log_p, log_q):
     """KL(p || q) from ``log_softmax`` outputs, which stay finite where a probability underflows."""
-    return jnp.sum(jnp.exp(log_p) * (log_p - log_q))
+    return jnp.sum(jnp.exp(log_p) * (log_p - log_q), axis=-1, keepdims=True)
 
 
 def kl_divergence_continuous(p, q):
