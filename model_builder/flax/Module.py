@@ -13,8 +13,15 @@ from jax import lax
 from jax.nn import initializers
 
 from model_builder.flax.initializers import layer_init
-from model_builder.flax.precision import conv_general_dilated_in
-from model_builder.model_config import InitConfig
+from model_builder.flax.layers import Dense
+from model_builder.flax.precision import conv_general_dilated_in, dot_general_in
+from model_builder.model_config import (
+    ACTIVATIONS,
+    InitConfig,
+    LayerConfig,
+    MLPConfig,
+    ModelConfig,
+)
 from model_builder.utils import observation_role_keys
 
 
@@ -78,17 +85,33 @@ def visual_embedding(
     flatten: bool = True,
     multiple: int = 1,
     compute_dtype: str = "float32",
+    visual_projection: LayerConfig | None = None,
     init_config: InitConfig | None = None,
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
     """Image encoder that convolves in ``compute_dtype`` and returns float32 features."""
     conv_init = layer_init(init_config, "conv", kernel_init=initializers.orthogonal(1.0))
+    output_layers = [flatten_fn] if flatten else []
+    if visual_projection is not None:
+        if not flatten:
+            raise ValueError("visual_projection requires flattened image features")
+        output_layers.extend(
+            [
+                Dense(
+                    visual_projection.units,
+                    dot_general=dot_general_in(compute_dtype),
+                    **layer_init(init_config, "hidden"),
+                ),
+                ACTIVATIONS[visual_projection.activation],
+            ]
+        )
+
     if mode == "resnet":
         net = nn.Sequential(
             [
                 ImpalaBlock(16 * multiple, compute_dtype, init_config),
                 ImpalaBlock(32 * multiple, compute_dtype, init_config),
                 ImpalaBlock(32 * multiple, compute_dtype, init_config),
-                flatten_fn if flatten else lambda x: x,
+                *output_layers,
             ]
         )
 
@@ -122,7 +145,7 @@ def visual_embedding(
                     conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
-                flatten_fn if flatten else lambda x: x,
+                *output_layers,
             ]
         )
 
@@ -139,7 +162,19 @@ class PreProcess(nn.Module):
     multiple: int = 1
     role: Literal["actor", "critic"] = "actor"
     compute_dtype: str = "float32"
+    visual_projection: LayerConfig | None = None
     init_config: InitConfig | None = None
+
+    @classmethod
+    def from_network(cls, states_size, network: ModelConfig, **kwargs):
+        return cls(
+            states_size,
+            embedding_mode=network.embedding_mode,
+            compute_dtype=network.compute_dtype,
+            visual_projection=network.visual_projection if isinstance(network, MLPConfig) else None,
+            init_config=network.init,
+            **kwargs,
+        )
 
     def setup(self):
         self.observation_keys = observation_role_keys(self.states_size, self.role)
@@ -149,6 +184,7 @@ class PreProcess(nn.Module):
                     self.embedding_mode,
                     self.flatten,
                     multiple=self.multiple,
+                    visual_projection=self.visual_projection,
                     compute_dtype=self.compute_dtype,
                     init_config=self.init_config,
                 )

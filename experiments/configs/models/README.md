@@ -61,6 +61,24 @@ The setting in `actor_model` applies to `actor_` images and shared `unified_` im
 
 Which losses train the encoder of shared images depends on the family. In `pg` and `impala`, the critic loss trains it together with the actor loss, weighted by `--val_coef` (default 0.25). In `dpg`, the critic loss does not train it.
 
+### Optional post-CNN projection
+
+Flax MLPs can apply `visual_projection` to each flattened image before concatenating it with other observations. Each image has its own dense layer and activation. The same ownership rules as `embedding_mode` apply. Only `actor_model` controls the projection of `unified_` images. Vectors bypass the projection.
+
+For Atari PPO, set both `actor_model` and `critic_model` to [mlp_visual_512_relu.json](mlp_visual_512_relu.json). With a single shared image, both linear heads read the same 512 features.
+
+```json
+{
+  "type": "mlp",
+  "layers": [],
+  "visual_projection": { "units": 512, "activation": "relu" }
+}
+```
+
+An integer `visual_projection` uses the model's single `activation` name (default `relu`). Use the object form above when `activation` is an array. Omit `visual_projection` to keep the original architecture and checkpoint layout.
+
+Haiku and the spatial encoders in SPR and BBF reject this option. XQC also rejects it because its unit-norm update skips dense layers inside the image encoder.
+
 ## Initialization
 
 Without `init`, every builder keeps its own initial weights: mostly uniform kernels with random biases. `init` in a model JSON replaces them by the role of each layer. It is resolved once, when the parameters are created, and does not change their shapes or the compiled training step.
@@ -69,6 +87,17 @@ Without `init`, every builder keeps its own initial weights: mostly uniform kern
 {
   "type": "mlp",
   "layers": [512],
+  "init": "orthogonal"
+}
+```
+
+With a projection after the CNN, this is the network of CleanRL for Atari PPO. Use it for both `actor_model` and `critic_model`:
+
+```json
+{
+  "type": "mlp",
+  "layers": [],
+  "visual_projection": { "units": 512, "activation": "relu" },
   "init": "orthogonal"
 }
 ```
@@ -95,8 +124,8 @@ To change a preset, write an object. `kernel` is required, and the other keys de
 }
 ```
 
-- `conv_scale`: every convolution. As with `embedding_mode`, the encoder of shared `unified_` images takes the `init` of `actor_model`.
-- `hidden_scale`: every dense layer that is not a head, including the encoders of TD7, the embeddings of IQN and FQF, and the projections of SPR and BBF.
+- `conv_scale`: every convolution. As with `embedding_mode`, the encoder of shared `unified_` images, with its `visual_projection`, takes the `init` of `actor_model`.
+- `hidden_scale`: every dense layer that is not a head, including `visual_projection`, the encoders of TD7, the embeddings of IQN and FQF, and the projections of SPR and BBF.
 - `policy_scale`: the action logits, or the mean and the standard deviation of a policy, and the head of FQF that proposes the quantile fractions.
 - `value_scale`: the values, quantiles, or category logits of a critic or Q-network, including both streams of a dueling network. In TQC and QRDQN it replaces the default bound, which shrinks with the number of quantiles.
 - `bias`: `zeros`, or `default` for the biases that the builder uses without `init`. The standard deviation head of SAC, TQC, and CrossQ keeps its bias of 10 in both cases, because that bias sets the initial exploration.

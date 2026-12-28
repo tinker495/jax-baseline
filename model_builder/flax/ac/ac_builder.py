@@ -66,11 +66,9 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
     def _model_builder(key=None, print_model=False):
         class ActorModel(nn.Module):
             def setup(self):
-                self.preproc = PreProcess(
+                self.preproc = PreProcess.from_network(
                     observation_space,
-                    embedding_mode=actor_kwargs["network"].embedding_mode,
-                    compute_dtype=actor_kwargs["network"].compute_dtype,
-                    init_config=actor_kwargs["network"].init,
+                    actor_kwargs["network"],
                     role="actor",
                     name="PreProcess_0",
                 )
@@ -86,11 +84,9 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
             @nn.compact
             def __call__(self, x, shared_features):
                 return Critic(**critic_kwargs)(
-                    PreProcess(
+                    PreProcess.from_network(
                         observation_space,
-                        embedding_mode=critic_kwargs["network"].embedding_mode,
-                        compute_dtype=critic_kwargs["network"].compute_dtype,
-                        init_config=critic_kwargs["network"].init,
+                        critic_kwargs["network"],
                         role="critic",
                     )(x, shared_features)
                 )

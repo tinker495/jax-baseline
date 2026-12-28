@@ -101,6 +101,7 @@ class MLPConfig:
     embedding_mode: str = "normal"
     # Dtype of the hidden layers. A run option, not a part of the architecture in the model JSON.
     compute_dtype: str = "float32"
+    visual_projection: LayerConfig | None = None
     # None keeps the initialization that each builder defines for its layers.
     init: InitConfig | None = None
 
@@ -111,6 +112,10 @@ class MLPConfig:
             raise ValueError("MLP layers must be a tuple of LayerConfig values")
         if not isinstance(self.embedding_mode, str) or self.embedding_mode not in EMBEDDING_MODES:
             raise ValueError(f"Unknown embedding mode: {self.embedding_mode!r}")
+        if self.visual_projection is not None and not isinstance(
+            self.visual_projection, LayerConfig
+        ):
+            raise ValueError("visual_projection must be a LayerConfig or None")
         _validate_compute_dtype(self.compute_dtype)
         _validate_init(self.init)
 
@@ -168,6 +173,17 @@ def parse_init_config(value: object) -> InitConfig | None:
     return replace(INIT_PRESETS[kernel], **options)
 
 
+def _parse_visual_projection(value: object, activation: object) -> LayerConfig:
+    if type(value) is int and isinstance(activation, str):
+        return LayerConfig(value, activation)
+    if isinstance(value, dict) and set(value) == {"units", "activation"}:
+        return LayerConfig(value["units"], value["activation"])
+    raise ValueError(
+        "visual_projection requires an object with units and activation, "
+        "or an integer width with a single MLP activation name"
+    )
+
+
 def parse_model_config(value: object) -> ModelConfig:
     if not isinstance(value, dict) or "type" not in value:
         raise ValueError("Model JSON must be an object with a 'type' field")
@@ -182,16 +198,22 @@ def parse_model_config(value: object) -> ModelConfig:
     init = parse_init_config(options.pop("init", None))
     if options["type"] == "mlp":
         if (
-            set(options) - {"type", "layers", "activation", "embedding_mode"}
+            set(options) - {"type", "layers", "activation", "embedding_mode", "visual_projection"}
             or "layers" not in options
         ):
             raise ValueError(
-                "MLP JSON requires 'layers' and accepts type/layers/activation/embedding_mode/init"
+                "MLP JSON requires 'layers' and accepts "
+                "type/layers/activation/embedding_mode/visual_projection/init"
             )
         sizes = options["layers"]
         if not isinstance(sizes, list):
             raise ValueError("MLP layers must be a JSON array of positive integers")
         activation = options["activation"]
+        projection = (
+            _parse_visual_projection(options["visual_projection"], activation)
+            if "visual_projection" in options
+            else None
+        )
         if isinstance(activation, str):
             if activation not in ACTIVATIONS:
                 raise ValueError(f"Unknown activation: {activation!r}")
@@ -203,7 +225,12 @@ def parse_model_config(value: object) -> ModelConfig:
             if type(size) is not int or not isinstance(name, str):
                 raise ValueError("Each MLP layer requires integer units and an activation name")
             layers.append(LayerConfig(size, name))
-        return MLPConfig(tuple(layers), embedding_mode=embedding_mode, init=init)
+        return MLPConfig(
+            tuple(layers),
+            embedding_mode=embedding_mode,
+            visual_projection=projection,
+            init=init,
+        )
     kinds: dict[str, Literal["simba", "simbav2", "flashsac"]] = {
         "simba": "simba",
         "simbav2": "simbav2",
@@ -242,13 +269,15 @@ def model_config_dict(config: ModelConfig) -> dict:
     init = {} if config.init is None else {"init": asdict(config.init)}
     if isinstance(config, MLPConfig):
         names = [layer.activation for layer in config.layers]
-        return {
+        result = {
             "type": "mlp",
             "layers": [layer.units for layer in config.layers],
             "activation": names[0] if names and len(set(names)) == 1 else names,
             "embedding_mode": config.embedding_mode,
-            **init,
         }
+        if config.visual_projection is not None:
+            result["visual_projection"] = asdict(config.visual_projection)
+        return result | init
     return {
         "type": config.kind,
         "blocks": list(config.blocks),
@@ -264,6 +293,8 @@ def resolve_model_config(
     *,
     allowed_types: tuple[str, ...] | None = None,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
+    allow_visual_projection: bool = True,
+    allow_init: bool = True,
 ) -> ModelConfig:
     if value is None:
         config = default
@@ -283,4 +314,8 @@ def resolve_model_config(
             f"This builder supports embedding modes {allowed_embeddings}, "
             f"received {config.embedding_mode!r}"
         )
+    if not allow_visual_projection and isinstance(config, MLPConfig) and config.visual_projection:
+        raise ValueError("This builder does not support visual_projection")
+    if not allow_init and config.init is not None:
+        raise ValueError("This builder does not support init")
     return config

@@ -27,30 +27,29 @@ def _with_compute_dtype(
     return config
 
 
-def _check_init(config: ModelConfig, supported: bool) -> None:
-    if config.init is not None and not supported:
-        raise ValueError("This builder does not support init in the model JSON")
-
-
 def qnet_model_kwargs(
     policy_kwargs: dict | None,
     *,
     default: MLPConfig = DEFAULT_MLP,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
     allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
+    allow_visual_projection: bool = True,
     supports_init: bool = False,
 ) -> dict:
     options = {} if policy_kwargs is None else dict(policy_kwargs)
-    if {"node", "hidden_n", "embedding_mode"} & options.keys():
-        raise ValueError("Use model JSON to configure the Q-network layers and embedding_mode")
+    if {"node", "hidden_n", "embedding_mode", "visual_projection"} & options.keys():
+        raise ValueError("Use model JSON to configure the Q-network layers and image encoder")
     options["network"] = _with_compute_dtype(
         resolve_model_config(
-            options.pop("model", None), default, allowed_embeddings=allowed_embeddings
+            options.pop("model", None),
+            default,
+            allowed_embeddings=allowed_embeddings,
+            allow_visual_projection=allow_visual_projection,
+            allow_init=supports_init,
         ),
         options.pop("compute_dtype", None),
         allowed_compute_dtypes,
     )
-    _check_init(options["network"], supports_init)
     if policy_kwargs is not None:
         policy_kwargs["model"] = options["network"]
     return options
@@ -118,6 +117,7 @@ def split_actor_critic_kwargs(
     allowed_types: tuple[str, ...] | None = None,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
     allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
+    allow_visual_projection: bool = True,
     supports_init: bool = False,
 ) -> tuple[dict, dict]:
     """Resolve independent actor/critic descriptions at the builder boundary.
@@ -125,25 +125,34 @@ def split_actor_critic_kwargs(
     Builders that apply ``init`` to their layers opt in with ``supports_init``. The others reject it.
     """
     options = {} if policy_kwargs is None else dict(policy_kwargs)
-    if set(options) & {"node", "actor_node", "critic_node", "hidden_n", "embedding_mode"}:
+    if set(options) & {
+        "node",
+        "actor_node",
+        "critic_node",
+        "hidden_n",
+        "embedding_mode",
+        "visual_projection",
+    }:
         raise ValueError("Use actor_model and critic_model JSON descriptions for network settings")
     actor = resolve_model_config(
         options.pop("actor_model", None),
         actor_default,
         allowed_types=allowed_types,
         allowed_embeddings=allowed_embeddings,
+        allow_visual_projection=allow_visual_projection,
+        allow_init=supports_init,
     )
     critic = resolve_model_config(
         options.pop("critic_model", None),
         critic_default,
         allowed_types=allowed_types,
         allowed_embeddings=allowed_embeddings,
+        allow_visual_projection=allow_visual_projection,
+        allow_init=supports_init,
     )
     compute_dtype = options.pop("compute_dtype", None)
     actor = _with_compute_dtype(actor, compute_dtype, allowed_compute_dtypes)
     critic = _with_compute_dtype(critic, compute_dtype, allowed_compute_dtypes)
-    _check_init(actor, supports_init)
-    _check_init(critic, supports_init)
     if policy_kwargs is not None:
         policy_kwargs["actor_model"] = actor
         policy_kwargs["critic_model"] = critic

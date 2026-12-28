@@ -29,19 +29,23 @@ from test_compute_dtype import (
     ACTIONS,
     CASES,
     HAIKU_BUILDERS,
+    IMAGES,
     KEY,
     QUANTILES,
     VECTORS,
+    _actor_critic,
     _dtypes,
     _loss,
     _maker,
     _model,
+    _on_policy,
     _products,
+    _qnet,
 )
 
 from experiments.cli import exp
 from experiments.cli._validation import parse_runner_args
-from model_builder.flax.initializers import layer_init
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.layers import network_body
 from model_builder.flax.qnet.dqn_builder import make_qnet_builder
 from model_builder.flax.qnet.spr_modules import Transition
@@ -58,6 +62,7 @@ from model_builder.model_config import (
 
 MODELS = Path(__file__).resolve().parents[1] / "experiments" / "configs" / "models"
 MLP = {"type": "mlp", "layers": [16, 16]}
+PROJECTED = {"type": "mlp", "layers": [], "visual_projection": {"units": 16, "activation": "tanh"}}
 ORTHOGONAL = INIT_PRESETS["orthogonal"]
 # A different scale for each role, so that a kernel tells which one it got.
 SCALES = {"conv": 1.5, "hidden": 1.25, "policy": 0.5, "value": 0.75}
@@ -172,12 +177,11 @@ def test_model_files_without_init_keep_their_description():
     for file in files:
         config = load_model_config(file)
         assert config.init is None
-        assert model_config_dict(config).keys() == {
-            "type",
-            "blocks" if isinstance(config, ResidualConfig) else "layers",
-            "activation",
-            "embedding_mode",
-        }
+        keys = {"type", "activation", "embedding_mode"}
+        keys.add("blocks" if isinstance(config, ResidualConfig) else "layers")
+        if isinstance(config, MLPConfig) and config.visual_projection is not None:
+            keys.add("visual_projection")
+        assert model_config_dict(config).keys() == keys
         assert parse_model_config({**model_config_dict(config), "init": None}) == config
 
 
@@ -305,6 +309,17 @@ def test_lecun_normal_keeps_scales_whose_square_is_not_a_float32(scale):
     assert deviation == pytest.approx(1 / math.sqrt(256), rel=4 / math.sqrt(2 * 256**2))
 
 
+def test_lecun_normal_accepts_integers_beyond_int32():
+    """JSON has integers of any size, and 2**31 is the first one that JAX rejects as an int32."""
+    init = parse_model_config(
+        {**MLP, "init": {"kernel": "lecun_normal", "hidden_scale": 2147483648}}
+    ).init
+    kernel = layer_init(init, "hidden")["kernel_init"](KEY, (8, 8), jnp.float32)
+    unit = jax.nn.initializers.lecun_normal()(KEY, (8, 8), jnp.float32)
+    # Exact, because the scale is a power of 2.
+    np.testing.assert_array_equal(kernel, np.asarray(unit) * np.float32(2**31))
+
+
 # --- The two measurements of #185 ---------------------------------------------------------------
 
 
@@ -374,6 +389,176 @@ def test_tqc_critic_head_depends_on_the_quantiles_only_without_init(support):
     # SBX has 0.0625, 14 times the default for 25 quantiles.
     for kernel in heads(INIT_PRESETS["lecun_normal"]):
         assert np.std(kernel) == pytest.approx(0.0625, rel=4 / math.sqrt(2 * kernel.size))
+
+
+# --- With the projection of #179 ----------------------------------------------------------------
+
+SHARED = MLPConfig((), visual_projection=LayerConfig(512))
+
+
+def _dense(units: int, magnitude: float, name: str) -> nn.Dense:
+    """A layer as it was before #185, written without the layers of the builders."""
+    kernel_init = clip_factorized_uniform(magnitude)
+    return nn.Dense(units, kernel_init=kernel_init, bias_init=clip_factorized_uniform(), name=name)
+
+
+class _Encoder(nn.Module):
+    @nn.compact
+    def __call__(self, image):
+        for i, (width, size, stride) in enumerate(((32, 8, 4), (64, 4, 2), (64, 3, 1))):
+            convolution = nn.Conv(
+                width,
+                (size, size),
+                (stride, stride),
+                "VALID",
+                kernel_init=nn.initializers.orthogonal(),
+                name=f"layers_{2 * i}",
+            )
+            image = nn.relu(convolution(image))
+        return nn.relu(_dense(512, 1.0, "layers_7")(image.reshape(len(image), -1)))
+
+
+class _Features(nn.Module):
+    @nn.compact
+    def __call__(self, image):
+        return _Encoder(name="embedding_unified_image")(image)
+
+
+class _Head(nn.Module):
+    outputs: int
+
+    @nn.compact
+    def __call__(self, features):
+        return _dense(self.outputs, 0.01, "Dense_0")(features)
+
+
+class _Policy(nn.Module):
+    @nn.compact
+    def __call__(self, image):
+        features = _Features(name="PreProcess_0")(image)
+        return _Head(4, name="Actor_0")(features), features
+
+
+class _Value(nn.Module):
+    @nn.compact
+    def __call__(self, features):
+        return _Head(1, name="Critic_0")(features)
+
+
+def test_projection_without_init_is_that_of_its_own_change():
+    """Bit for bit #179: orthogonal convolutions, and uniform dense layers with random biases.
+
+    The names of the modules are those of the builders, because they decide the initial values.
+    """
+    image = jax.random.uniform(KEY, (4, *IMAGES["unified_image"]))
+    actor_key, critic_key = jax.random.split(KEY)
+    (logits, features), policy = _Policy().init_with_output(actor_key, image)
+    values, value = _Value().init_with_output(critic_key, features)
+
+    options = {"actor_model": SHARED, "critic_model": SHARED}
+    make = _maker("ac.ac")(IMAGES, (4,), "discrete", options)
+    actor, critic, actor_params, critic_params = make(KEY)
+    observations = {"unified_image": image}
+    actual = (
+        actor_params,
+        critic_params,
+        actor(actor_params, None, observations),
+        critic(critic_params, actor_params, None, observations),
+    )
+    expected = (policy, value, logits, values)
+    assert jax.tree.structure(actual) == jax.tree.structure(expected)
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert (a.dtype, a.shape) == (b.dtype, b.shape)
+        assert np.asarray(a).tobytes() == np.asarray(b).tobytes()
+
+
+@pytest.mark.parametrize(
+    ("build", "expected", "nonzero_biases"),
+    [
+        (_qnet("dqn", space=IMAGES), [{"conv": 3, "hidden": 1, "value": 1}], 0),
+        (
+            _actor_critic("sac", space=IMAGES),
+            [{"conv": 3, "hidden": 1, "policy": 2}, {"value": 2}],
+            # That of the standard deviation.
+            1,
+        ),
+        # The critic owns the encoder of an image that only it sees, and the init of that encoder.
+        (
+            _on_policy("discrete", {**IMAGES, "critic_image": (36, 36, 1)}),
+            [{"conv": 3, "hidden": 1, "policy": 1}, {"conv": 3, "hidden": 1, "value": 1}],
+            0,
+        ),
+    ],
+    ids=["DQN", "SAC", "PPO"],
+)
+def test_projection_takes_the_hidden_scale_and_bias(build, expected, nonzero_biases):
+    """The projection is a hidden layer; with no others, its kernel is the only hidden one."""
+    trees, _ = build(replace(SHARED, init=DISTINCT), {})
+    roles = {scale: role for role, scale in SCALES.items()}
+    counts = [
+        Counter(roles[round(_orthogonal_scale(kernel), 4)] for kernel in _kernels(tree))
+        for tree in trees
+    ]
+    assert counts == expected
+    biases = [leaf for name, leaf in _named_leaves(trees) if name == "bias"]
+    assert sum(bool(np.any(leaf)) for leaf in biases) == nonzero_biases
+
+
+@pytest.mark.parametrize("compute_dtype", ["float32", "bfloat16"])
+def test_projection_and_orthogonal_init_are_the_atari_network_of_clean_rl(compute_dtype):
+    """#185: sqrt(2) for the convolutions and the shared layer of 512, 0.01 and 1 for the heads."""
+    space = {"unified_image": (84, 84, 4)}
+    network = replace(SHARED, init=ORTHOGONAL)
+    options = {"actor_model": network, "critic_model": network, "compute_dtype": compute_dtype}
+    actor, critic, policy, value = _maker("ac.ac")(space, (4,), "discrete", options)(KEY)
+
+    assert [kernel.shape for kernel in _kernels((policy, value))] == [
+        (512, 4),
+        (8 * 8 * 4, 32),
+        (4 * 4 * 32, 64),
+        (3 * 3 * 64, 64),
+        (7 * 7 * 64, 512),
+        (512, 1),
+    ]
+    scales = [_orthogonal_scale(kernel) for kernel in _kernels((policy, value))]
+    assert scales == pytest.approx([0.01] + [math.sqrt(2)] * 4 + [1.0])
+    biases = [leaf for name, leaf in _named_leaves((policy, value)) if name == "bias"]
+    assert len(biases) == 6
+    assert not any(np.any(leaf) for leaf in biases)
+    assert _dtypes((policy, value)) == {"float32"}
+
+    observations = {"unified_image": _breakout_frames(160)}
+    log_probs = jax.nn.log_softmax(jax.jit(actor)(policy, None, observations))
+    entropy = -jnp.sum(jnp.exp(log_probs) * log_probs, axis=-1)
+    np.testing.assert_allclose(entropy, math.log(4), atol=1e-3)
+    assert jnp.std(jax.jit(critic)(value, policy, None, observations)) > 1e-3
+
+
+def test_projection_with_init_multiplies_in_bfloat16_and_adds_its_bias_in_float32():
+    """As in #170, bfloat16 rounds 1.001 to 1 and a gradient of 257 to 256."""
+    network = MLPConfig((), visual_projection=LayerConfig(1), init=ORTHOGONAL)
+    options = {"actor_model": network, "critic_model": network, "compute_dtype": "bfloat16"}
+    actor, _, params, _ = _maker("ac.ac")(IMAGES, (4,), "discrete", options)(KEY)
+    observations = {"unified_image": jnp.zeros((257, *IMAGES["unified_image"]))}
+
+    text = jax.jit(actor).lower(params, None, observations).as_text()
+    assert _products(text) == {("bf16", "bf16"): 1, ("f32", "f32"): 1}
+
+    # One feature of 1 after the convolutions, so that the projection computes 1 * 1 + 0.001.
+    params = jax.tree.map(jnp.zeros_like, params)
+    layers = params["params"]["PreProcess_0"]["embedding_unified_image"]
+    layers["layers_4"]["bias"] = layers["layers_4"]["bias"].at[0].set(1)
+    layers["layers_7"] = {"kernel": jnp.ones((64, 1)), "bias": jnp.full(1, 0.001)}
+    params["params"]["Actor_0"]["Dense_0"]["kernel"] = jnp.ones((1, 4))
+
+    def total(params):
+        logits = actor(params, None, observations)
+        return logits[:, 0].sum(), logits
+
+    gradient, logits = jax.grad(total, has_aux=True)(params)
+    np.testing.assert_array_equal(logits, np.full((257, 4), np.float32(1.001)))
+    encoder = gradient["params"]["PreProcess_0"]["embedding_unified_image"]
+    np.testing.assert_array_equal(encoder["layers_7"]["bias"], [np.float32(257)])
 
 
 # --- With bfloat16 ------------------------------------------------------------------------------
@@ -492,6 +677,7 @@ def test_transition_accepts_factories_without_an_init():
     ("runner", "algo", "library", "model", "supported"),
     [
         ("pg", "PPO", "flax", MLP, True),
+        ("pg", "PPO", "flax", PROJECTED, True),
         ("dpg", "SAC", "flax", MLP, True),
         ("dpg", "SAC", "flax", {"type": "simba", "blocks": [16]}, True),
         ("dpg", "SAC", "flax", {"type": "simbav2", "blocks": [16]}, False),
@@ -598,7 +784,7 @@ def test_presets_have_the_scales_of_their_references():
         (asdict(DISTINCT), DISTINCT),
     ],
 )
-@pytest.mark.parametrize("model", [MLP, {"type": "simba", "blocks": [16]}])
+@pytest.mark.parametrize("model", [MLP, PROJECTED, {"type": "simba", "blocks": [16]}])
 def test_init_survives_a_round_trip_through_a_file(model, value, expected, tmp_path):
     path = tmp_path / "model.json"
     path.write_text(json.dumps({**model, "init": value}))

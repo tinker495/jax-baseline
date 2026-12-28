@@ -16,9 +16,12 @@ class EpochBatch(TypedDict):
     obses: dict[str, np.ndarray | jax.Array]
     actions: np.ndarray | jax.Array
     rewards: np.ndarray | jax.Array
-    nxtobses: dict[str, np.ndarray | jax.Array]
+    # None in a batch that has ``values``.
+    nxtobses: dict[str, np.ndarray | jax.Array] | None
     flags: np.ndarray | jax.Array
     old_policy: NotRequired[OldPolicy]
+    # Values of the observations and of their successors, if the rollout computed them.
+    values: NotRequired[tuple[_Array, _Array]]
 
 
 _TERMINATED, _TRUNCATED, _VALID = np.uint8(1), np.uint8(2), np.uint8(4)

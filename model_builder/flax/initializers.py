@@ -29,7 +29,8 @@ def _kernel_init(init: InitConfig, role: Role) -> Callable[..., jax.Array]:
         return jax.nn.initializers.orthogonal(scale)
     lecun_normal = jax.nn.initializers.lecun_normal()
     # Not a variance of scale**2, which leaves the range of float32 long before the scale does.
-    return lambda key, shape, dtype=jnp.float32: scale * lecun_normal(key, shape, dtype)
+    # As a float, because JAX converts a Python integer to int32 and rejects larger ones.
+    return lambda key, shape, dtype=jnp.float32: float(scale) * lecun_normal(key, shape, dtype)
 
 
 def layer_init(init: InitConfig | None, role: Role, **default: Any) -> dict[str, Any]:

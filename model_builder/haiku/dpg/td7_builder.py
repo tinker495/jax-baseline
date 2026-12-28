@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from model_builder.haiku.Module import PreProcess, critic_ensemble
+from model_builder.haiku.Module import HAIKU_MODEL_OPTIONS, PreProcess, critic_ensemble
 from model_builder.model_config import ACTIVATIONS, DEFAULT_MLP, LayerConfig, MLPConfig
 from model_builder.utils import (
     dummy_observation,
@@ -110,8 +110,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
         policy_kwargs,
         critic_default=MLPConfig((LayerConfig(256, "elu"),) * 2),
-        allowed_embeddings=("normal",),
-        allowed_compute_dtypes=("float32",),
+        **HAIKU_MODEL_OPTIONS,
     )
     if not actor_kwargs["network"].layers or not critic_kwargs["network"].layers:
         raise ValueError("TD7 actor_model and critic_model require at least one hidden layer")

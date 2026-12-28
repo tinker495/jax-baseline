@@ -12,6 +12,7 @@ A2C·PPO·SPO·TPPO에 적용한다. 표의 키는 `loss/` 접두사를 생략�
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `critic_loss`, `actor_loss`, `entropy_loss`            | 기존 손실 정의를 유지한다. `entropy_loss`는 음의 entropy다.                                                                                                             |
 | `actor_objective`                                      | 실제 미분한 actor 목적함수. Entropy advantage shaping을 켜면 additive entropy 항을 다시 더하지 않는다.                                                                  |
+| `total_loss`                                           | PPO·SPO에서 `--joint_optimization`을 켰을 때 미분하는 목적함수 `actor_objective + val_coef * critic_loss`.                                                              |
 | `explained_variance`                                   | 업데이트 전 rollout의 `1 - Var(target - value) / Var(target)`. Target 분산이 0이면 `NaN`이다.                                                                           |
 | `value_mean`, `value_std`, `mean_target`, `target_std` | 업데이트 전 rollout의 value와 return 통계.                                                                                                                              |
 | `advantage_mean`, `advantage_std`                      | 정규화와 entropy advantage shaping 전 advantage 통계.                                                                                                                   |
@@ -20,8 +21,16 @@ A2C·PPO·SPO·TPPO에 적용한다. 표의 키는 `loss/` 접두사를 생략�
 | `kl_divergence`                                        | PPO·SPO의 exact `KL(old \|\| new)`. 연속 정책은 Gaussian KL의 행동 차원 합을 상태별로 평균하고, 이산 정책은 categorical KL을 사용한다. TPPO의 기존 exact KL도 유지한다. |
 | `policy_std_mean/min/max`, `log_std_mean/min/max`      | 연속 정책 Gaussian 파라미터의 표준편차와 log 표준편차. Bounded action 표본의 표준편차는 아니다.                                                                         |
 
-이미지 관측에서는 `val_coef * critic_loss`의 gradient도 actor와 공유하는 CNN에 더해진다. 이 항은
-`actor_objective`에는 없지만 `optim/actor_grad_norm_pre_clip`에는 포함된다.
+기본 분리 모드에서는 `--val_coef`가 공유 CNN에 전달되는 critic gradient에만 적용된다.
+이 항은 `actor_objective`에는 없지만 `optim/actor_grad_norm_pre_clip`에는 포함된다.
+Critic 전용 파라미터에는 가중치를 적용하지 않는다.
+
+PPO·SPO에서 `--joint_optimization`을 켜면 `--val_coef`가 공유 CNN과 critic 전용 파라미터를
+포함한 critic 손실 전체에 적용된다. 하나의 optimizer가 모든 파라미터를 갱신하며 지표는
+`optim/joint_*`에 기록한다. `--max_grad_norm`을 지정하면 `optim/joint_grad_norm_pre_clip`으로
+측정한 전체 gradient의 L2 norm을 기준으로 한 번만 clipping한다.
+`_critic_loss`는 제곱 오차에 `0.5`를 곱하지 않으므로 CleanRL의 `vf_coef=0.5`와 같은 가중치를
+쓰려면 `--val_coef 0.25`를 지정한다.
 
 Rollout 통계는 rollout마다 한 번 측정한다. Surrogate 목적함수, KL, clip fraction,
 정책 scale, optimizer 지표는 각 minibatch의 업데이트 시점에서 계산한 뒤 epoch 전체를 평균한다.
@@ -33,7 +42,8 @@ KL이 목표의 2배를 넘으면 학습률을 1.5로 나누고(하한 `1e-5`), 
 `loss/approx_kl`은 표본 기반 비교 지표로 계속 기록하며 학습률 조절에는 사용하지 않는다.
 `--desired_kl`을 생략하면 이 조절은 꺼지고, `--lr_annealing`과는 함께 사용할 수 없다.
 Mjlab Go1·G1 설정의 PPO variant에는 `desired_kl: 0.01`이 적용되어 있다.
-실제 업데이트의 학습률 평균은 `optim/actor_learning_rate`, `optim/critic_learning_rate`에서 확인한다.
+실제 업데이트의 학습률 평균은 분리 모드에서 `optim/actor_learning_rate`와
+`optim/critic_learning_rate`, 공동 최적화 모드에서 `optim/joint_learning_rate`로 확인한다.
 
 ## DPG
 
@@ -105,7 +115,7 @@ FlashSAC는 PER를 지원하지 않는다.
 | `parameter_norm`            | 해당 optimizer update 직전 parameter pytree의 L2 norm.                                                            |
 | `learning_rate`             | 해당 update에 공급한 scalar/schedule 값. Adaptive preconditioning까지 포함한 파라미터별 유효 step size는 아니다.  |
 
-Optimizer 이름은 `actor`, `critic`, `ent_coef`, `q`, `fraction`, `actor_encoder`,
+Optimizer 이름은 `actor`, `critic`, `joint`, `ent_coef`, `q`, `fraction`, `actor_encoder`,
 `critic_encoder` 중 해당하는 값이다. Schedule의 실제 update counter와 periodic optimizer
 reset을 따른다. Experiment factory는 자동으로 계측한다. 직접 주입한 Optax factory도 기존처럼
 사용할 수 있으며, 계측이 필요하면 `track_optimizer`로 감싼다. 내부 optimizer state는

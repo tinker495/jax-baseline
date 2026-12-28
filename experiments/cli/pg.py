@@ -25,7 +25,8 @@ def add_args(parser):
         "--memory_backend",
         choices=("auto", "cpu", "gpu"),
         default="auto",
-        help="rollout storage; auto follows the environment observation device",
+        help="rollout storage; auto follows the environment observation device. With auto and gpu, "
+        "EnvPool rollouts are compiled and stay on the learner's device; cpu steps from the host",
     )
     parser.add_argument("--model_lib", type=str, default="flax", help="model lib")
     parser.add_argument("--worker", type=int, default=1, help="gym_worker_size")
@@ -76,7 +77,16 @@ def add_args(parser):
         "--val_coef",
         type=float,
         default=0.25,
-        help="weight of the critic loss in the update of the CNN shared with the actor",
+        help="weight the critic gradient for the shared CNN by default. With "
+        "--joint_optimization, scale the entire critic loss. The loss omits the 0.5 factor, "
+        "so CleanRL vf_coef=0.5 corresponds to --val_coef 0.25",
+    )
+    parser.add_argument(
+        "--joint_optimization",
+        action="store_true",
+        help="PPO/SPO: optimize one actor-critic objective, applying --val_coef to both the "
+        "shared encoder and private critic head and clipping all gradients together with "
+        "one global --max_grad_norm limit",
     )
     parser.add_argument("--epoch_num", type=int, default=4, help="epoch number")
     parser.add_argument("--ppo_eps", type=float, default=0.2, help="PPO policy clip range")
@@ -157,6 +167,7 @@ def _clipped_build(a):
     return {
         **_ppo_like(a),
         "ppo_eps": a.ppo_eps,
+        "joint_optimization": a.joint_optimization,
         "value_clip": a.value_clip,
     }
 

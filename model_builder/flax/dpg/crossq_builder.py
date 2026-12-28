@@ -103,11 +103,9 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
     def model_builder(key=None, print_model=False):
         class Merged_Actor(nn.Module):
             def setup(self):
-                self.preproc = PreProcess(
+                self.preproc = PreProcess.from_network(
                     observation_space,
-                    embedding_mode=actor_kwargs["network"].embedding_mode,
-                    compute_dtype=actor_kwargs["network"].compute_dtype,
-                    init_config=actor_kwargs["network"].init,
+                    actor_kwargs["network"],
                     role="actor",
                 )
                 self.act = Actor(action_size, **actor_kwargs)
@@ -120,11 +118,9 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
 
         class Merged_Critic(nn.Module):
             def setup(self):
-                self.preproc = PreProcess(
+                self.preproc = PreProcess.from_network(
                     observation_space,
-                    embedding_mode=critic_kwargs["network"].embedding_mode,
-                    compute_dtype=critic_kwargs["network"].compute_dtype,
-                    init_config=critic_kwargs["network"].init,
+                    critic_kwargs["network"],
                     role="critic",
                 )
                 self.critics = critic_ensemble(Critic, 2, **critic_kwargs)

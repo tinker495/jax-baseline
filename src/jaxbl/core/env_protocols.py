@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import (
     Any,
     Literal,
+    NamedTuple,
     NotRequired,
     Protocol,
     TypeAlias,
@@ -180,6 +181,50 @@ class VectorizedEnv(Protocol):
         ...
 
     def close(self) -> None:
+        ...
+
+
+class CompiledStep(NamedTuple):
+    """Device results of one vector step, in worker order.
+
+    ``next_obs`` is the successor of the transition and the observation of the next action. After
+    an episode end it is therefore the terminal observation, and the next step ignores its action
+    and only resets that worker, which ``autoreset`` announces (``NEXT_STEP`` autoreset).
+    """
+
+    next_obs: Observation
+    rewards: jax.Array
+    terminateds: jax.Array
+    truncateds: jax.Array
+    autoreset: jax.Array
+
+
+@runtime_checkable
+class CompiledVectorizedEnv(VectorizedEnv, Protocol):
+    """Vectorized environment that can also step inside a compiled rollout.
+
+    Its state is a device pytree from ``begin_compiled_steps`` to ``end_compiled_steps``. The other
+    methods work again after the latter, and continue from the last compiled step.
+    """
+
+    # Resets of all workers so far. As long as it stays the same, a new run continues the episodes
+    # of the last one. Other vectorized environments may provide it too.
+    reset_count: int
+
+    def supports_compiled_steps(self, platform: str) -> bool:
+        """Whether programs for this JAX platform can step the environment."""
+        ...
+
+    def begin_compiled_steps(self, device: jax.Device | None) -> tuple[Any, Observation]:
+        """Return the state and the current observation on ``device``, without stepping."""
+        ...
+
+    def compiled_step(self, state: Any, actions: jax.Array) -> tuple[Any, CompiledStep]:
+        """Advance every worker once; for use under ``jax.jit``."""
+        ...
+
+    def end_compiled_steps(self, state: Any, obs: Observation) -> None:
+        """Take back the state and the observation that the last compiled step returned."""
         ...
 
 
