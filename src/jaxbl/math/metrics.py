@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 
 from jaxbl.math.policy_math import MAX_LOG_RATIO
+from jaxbl.math.returns import masked_mean, masked_std
 
 
 def _weighted(value, weight):
@@ -106,42 +107,49 @@ def td_metrics(
     }
 
 
-def rollout_metrics(values, targets, raw_advantages) -> dict[str, jax.Array]:
-    target_variance = jnp.var(targets)
+def rollout_metrics(values, targets, raw_advantages, valid) -> dict[str, jax.Array]:
+    """Statistics of the valid rows of a rollout; every array has the shape of ``valid``."""
+    target_std = masked_std(targets, valid)
     return {
         "loss/explained_variance": jnp.where(
-            target_variance > 0,
-            1 - jnp.var(jnp.ravel(targets) - jnp.ravel(values)) / target_variance,
+            target_std > 0,
+            1 - jnp.square(masked_std(targets - values, valid) / target_std),
             jnp.nan,
         ),
-        "loss/value_mean": jnp.mean(values),
-        "loss/value_std": jnp.std(values),
-        "loss/mean_target": jnp.mean(targets),
-        "loss/target_std": jnp.std(targets),
-        "loss/advantage_mean": jnp.mean(raw_advantages),
-        "loss/advantage_std": jnp.std(raw_advantages),
+        "loss/value_mean": masked_mean(values, valid),
+        "loss/value_std": masked_std(values, valid),
+        "loss/mean_target": masked_mean(targets, valid),
+        "loss/target_std": target_std,
+        "loss/advantage_mean": masked_mean(raw_advantages, valid),
+        "loss/advantage_std": masked_std(raw_advantages, valid),
     }
 
 
-def gaussian_metrics(log_std: jax.Array) -> dict[str, jax.Array]:
+def gaussian_metrics(log_std: jax.Array, valid: jax.Array | None = None) -> dict[str, jax.Array]:
+    log_std_mean = masked_mean(log_std, valid)
+    if valid is not None:
+        # The mean takes the place of the other rows, so the valid ones set the extrema.
+        log_std = jnp.where(valid, log_std, log_std_mean)
     std = jnp.exp(log_std)
     return {
-        "loss/policy_std_mean": jnp.mean(std),
+        "loss/policy_std_mean": masked_mean(std, valid),
         "loss/policy_std_min": jnp.min(std),
         "loss/policy_std_max": jnp.max(std),
-        "loss/log_std_mean": jnp.mean(log_std),
+        "loss/log_std_mean": log_std_mean,
         "loss/log_std_min": jnp.min(log_std),
         "loss/log_std_max": jnp.max(log_std),
     }
 
 
-def policy_ratio_metrics(new_log_prob, old_log_prob, clip_eps) -> dict[str, jax.Array]:
+def policy_ratio_metrics(new_log_prob, old_log_prob, clip_eps, valid=None) -> dict[str, jax.Array]:
     log_ratio = new_log_prob - old_log_prob
     ratio = jnp.exp(log_ratio)
     return {
         # One unbounded sample would turn the logged mean into inf.
-        "loss/approx_kl": jnp.mean(jnp.expm1(jnp.minimum(log_ratio, MAX_LOG_RATIO)) - log_ratio),
-        "loss/clip_fraction": jnp.mean(jnp.abs(ratio - 1) > clip_eps),
+        "loss/approx_kl": masked_mean(
+            jnp.expm1(jnp.minimum(log_ratio, MAX_LOG_RATIO)) - log_ratio, valid
+        ),
+        "loss/clip_fraction": masked_mean(jnp.abs(ratio - 1) > clip_eps, valid),
     }
 
 

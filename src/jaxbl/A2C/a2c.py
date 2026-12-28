@@ -3,11 +3,12 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
+from jaxbl.core.epoch_buffer import decode_transition_flags
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
-from jaxbl.math.param_updates import add_shared_critic_grad
+from jaxbl.math.param_updates import add_shared_critic_grad, select_update
 from jaxbl.math.policy_math import categorical_entropy
-from jaxbl.math.returns import discount_with_terminated
+from jaxbl.math.returns import discount_with_terminated, masked_mean
 from jaxbl.optim import optimizer_metrics
 
 
@@ -62,11 +63,12 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         actions,
         rewards,
         nxtobses,
-        terminateds,
-        truncateds,
+        flags,
         *,
         diagnostics,
     ):
+        old_state = (actor_params, critic_params, actor_opt_state, critic_opt_state)
+        terminateds, truncateds, valid = decode_transition_flags(flags)
         obses = convert_normalized_obs(obses)
         nxtobses = convert_normalized_obs(nxtobses)
         value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
@@ -75,20 +77,21 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         next_value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
             critic_params, actor_params, key, nxtobses
         )
-        targets = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, None))(
-            rewards, terminateds, truncateds, next_value, self.gamma
+        targets = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, None, 0))(
+            rewards, terminateds, truncateds, next_value, self.gamma, valid
         )
         obses = {key: jnp.vstack(value) for key, value in obses.items()}
         actions = jnp.vstack(actions)
         value = jnp.vstack(value)
         targets = jnp.vstack(targets)
-        adv = targets - value
+        valid = valid.reshape(-1, 1)
+        adv = jnp.where(valid, targets - value, 0)
         (actor_objective, metrics), actor_grad = jax.value_and_grad(self._actor_loss, has_aux=True)(
-            actor_params, obses, actions, adv, key
+            actor_params, obses, actions, adv, key, valid
         )
         critic_loss, (critic_grad, shared_grad) = jax.value_and_grad(
             self._critic_loss, argnums=(0, 1)
-        )(critic_params, actor_params, obses, targets, key)
+        )(critic_params, actor_params, obses, targets, key, valid)
         actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
         actor_updates, actor_opt_state = self.optimizer.update(
             actor_grad, actor_opt_state, params=actor_params, diagnostics=diagnostics
@@ -98,10 +101,15 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         )
         actor_params = optax.apply_updates(actor_params, actor_updates)
         critic_params = optax.apply_updates(critic_params, critic_updates)
+        actor_params, critic_params, actor_opt_state, critic_opt_state = select_update(
+            jnp.any(valid),
+            (actor_params, critic_params, actor_opt_state, critic_opt_state),
+            old_state,
+        )
         if not diagnostics:
             metrics = {"loss/critic_loss": critic_loss}
             return actor_params, critic_params, actor_opt_state, critic_opt_state, metrics
-        metrics.update(rollout_metrics(value, targets, adv))
+        metrics.update(rollout_metrics(value, targets, adv, valid))
         metrics.update(optimizer_metrics(actor_opt_state, "actor"))
         metrics.update(optimizer_metrics(critic_opt_state, "critic"))
         metrics["loss/actor_objective"] = actor_objective
@@ -114,10 +122,11 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             metrics,
         )
 
-    def _critic_loss(self, critic_params, actor_params, obses, targets, key):
-        return jnp.mean(jnp.square(targets - self.critic(critic_params, actor_params, key, obses)))
+    def _critic_loss(self, critic_params, actor_params, obses, targets, key, valid):
+        values = self.critic(critic_params, actor_params, key, obses)
+        return masked_mean(jnp.square(targets - values), valid)
 
-    def _actor_loss_discrete(self, actor_params, obses, actions, adv, key):
+    def _actor_loss_discrete(self, actor_params, obses, actions, adv, key, valid=None):
         log_probs, log_prob = self.get_logprob(
             self.actor(actor_params, key, obses), actions, key, out_prob=True
         )
@@ -130,8 +139,8 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             )
             adv += psi_h
 
-        actor_loss = -jnp.mean(log_prob * jax.lax.stop_gradient(adv))
-        entropy_loss = -jnp.mean(entropy_h)
+        actor_loss = -masked_mean(log_prob * jax.lax.stop_gradient(adv), valid)
+        entropy_loss = -masked_mean(entropy_h, valid)
         if self.use_entropy_adv_shaping:
             actor_objective = actor_loss
         else:
@@ -141,7 +150,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             "loss/entropy_loss": entropy_loss,
         }
 
-    def _actor_loss_continuous(self, actor_params, obses, actions, adv, key):
+    def _actor_loss_continuous(self, actor_params, obses, actions, adv, key, valid=None):
         prob, log_prob = self.get_logprob(
             self.actor(actor_params, key, obses), actions, key, out_prob=True
         )
@@ -159,8 +168,8 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             )
             adv += psi_h
 
-        actor_loss = -jnp.mean(log_prob * jax.lax.stop_gradient(adv))
-        entropy_loss = -jnp.mean(entropy_h)
+        actor_loss = -masked_mean(log_prob * jax.lax.stop_gradient(adv), valid)
+        entropy_loss = -masked_mean(entropy_h, valid)
         if self.use_entropy_adv_shaping:
             actor_objective = actor_loss
         else:
@@ -168,5 +177,5 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         return actor_objective, {
             "loss/actor_loss": actor_loss,
             "loss/entropy_loss": entropy_loss,
-            **gaussian_metrics(log_std),
+            **gaussian_metrics(log_std, valid),
         }
