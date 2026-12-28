@@ -1,7 +1,8 @@
 """Validated, immutable network descriptions shared by both model backends."""
 
 import json
-from dataclasses import dataclass
+import math
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Literal
 
@@ -19,11 +20,67 @@ ACTIVATIONS = {
 }
 EMBEDDING_MODES = ("normal", "resnet")
 COMPUTE_DTYPES = ("float32", "bfloat16")
+INIT_KERNELS = ("orthogonal", "lecun_normal")
+INIT_BIASES = ("zeros", "default")
 
 
 def _validate_compute_dtype(value: object) -> None:
     if not isinstance(value, str) or value not in COMPUTE_DTYPES:
         raise ValueError(f"Unknown compute dtype: {value!r}; use {COMPUTE_DTYPES}")
+
+
+@dataclass(frozen=True)
+class InitConfig:
+    """Initial kernels and biases of the layers by their role in the model.
+
+    ``kernel`` names the distribution of all kernels, and the scale of a role multiplies it.
+    ``bias`` is ``"zeros"``, or ``"default"`` for the biases that the builder has without an init.
+    """
+
+    kernel: str
+    bias: str
+    conv_scale: float
+    hidden_scale: float
+    policy_scale: float
+    value_scale: float
+
+    def __post_init__(self):
+        if not isinstance(self.kernel, str) or self.kernel not in INIT_KERNELS:
+            raise ValueError(f"Unknown init kernel: {self.kernel!r}; use {INIT_KERNELS}")
+        if not isinstance(self.bias, str) or self.bias not in INIT_BIASES:
+            raise ValueError(f"Unknown init bias: {self.bias!r}; use {INIT_BIASES}")
+        for name in ("conv_scale", "hidden_scale", "policy_scale", "value_scale"):
+            scale = getattr(self, name)
+            if type(scale) not in (int, float) or not math.isfinite(scale) or scale <= 0:
+                raise ValueError(f"Init {name} must be a positive finite number, got {scale!r}")
+
+
+# Each kernel with the scales of the reference implementations that use it.
+INIT_PRESETS = {
+    # CleanRL, for PPO.
+    "orthogonal": InitConfig(
+        kernel="orthogonal",
+        bias="zeros",
+        conv_scale=math.sqrt(2),
+        hidden_scale=math.sqrt(2),
+        policy_scale=0.01,
+        value_scale=1.0,
+    ),
+    # The defaults of Flax, which SBX uses for TQC.
+    "lecun_normal": InitConfig(
+        kernel="lecun_normal",
+        bias="zeros",
+        conv_scale=1.0,
+        hidden_scale=1.0,
+        policy_scale=1.0,
+        value_scale=1.0,
+    ),
+}
+
+
+def _validate_init(value: object) -> None:
+    if value is not None and not isinstance(value, InitConfig):
+        raise ValueError(f"Model init must be an InitConfig or None, got {value!r}")
 
 
 @dataclass(frozen=True)
@@ -44,6 +101,8 @@ class MLPConfig:
     embedding_mode: str = "normal"
     # Dtype of the hidden layers. A run option, not a part of the architecture in the model JSON.
     compute_dtype: str = "float32"
+    # None keeps the initialization that each builder defines for its layers.
+    init: InitConfig | None = None
 
     def __post_init__(self):
         if not isinstance(self.layers, tuple) or any(
@@ -53,6 +112,7 @@ class MLPConfig:
         if not isinstance(self.embedding_mode, str) or self.embedding_mode not in EMBEDDING_MODES:
             raise ValueError(f"Unknown embedding mode: {self.embedding_mode!r}")
         _validate_compute_dtype(self.compute_dtype)
+        _validate_init(self.init)
 
 
 @dataclass(frozen=True)
@@ -63,6 +123,7 @@ class ResidualConfig:
     embedding_mode: str = "normal"
     # As in MLPConfig.
     compute_dtype: str = "float32"
+    init: InitConfig | None = None
 
     def __post_init__(self):
         if self.kind not in ("simba", "simbav2", "flashsac"):
@@ -78,10 +139,33 @@ class ResidualConfig:
         if not isinstance(self.embedding_mode, str) or self.embedding_mode not in EMBEDDING_MODES:
             raise ValueError(f"Unknown embedding mode: {self.embedding_mode!r}")
         _validate_compute_dtype(self.compute_dtype)
+        _validate_init(self.init)
+        if self.init is not None and self.kind != "simba":
+            raise ValueError(
+                f"{self.kind!r} does not support init: it normalizes its kernels to unit norm, "
+                "which removes their initial scales"
+            )
 
 
 ModelConfig = MLPConfig | ResidualConfig
 DEFAULT_MLP = MLPConfig()
+
+
+def parse_init_config(value: object) -> InitConfig | None:
+    """The name of a preset, or an object with a kernel and changes to the preset of that kernel."""
+    if value is None:
+        return None
+    options = {"kernel": value} if isinstance(value, str) else value
+    if not isinstance(options, dict) or "kernel" not in options:
+        raise ValueError("Model init must be the name of a preset or an object with a 'kernel'")
+    names = [field.name for field in fields(InitConfig)]
+    unknown = [key for key in options if key not in names]
+    if unknown:
+        raise ValueError(f"Unknown init keys: {unknown}; use {names}")
+    kernel = options["kernel"]
+    if not isinstance(kernel, str) or kernel not in INIT_PRESETS:
+        raise ValueError(f"Unknown init kernel: {kernel!r}; use {INIT_KERNELS}")
+    return replace(INIT_PRESETS[kernel], **options)
 
 
 def parse_model_config(value: object) -> ModelConfig:
@@ -95,13 +179,14 @@ def parse_model_config(value: object) -> ModelConfig:
     embedding_mode = options["embedding_mode"]
     if not isinstance(embedding_mode, str):
         raise TypeError("Model embedding_mode must be a string")
+    init = parse_init_config(options.pop("init", None))
     if options["type"] == "mlp":
         if (
             set(options) - {"type", "layers", "activation", "embedding_mode"}
             or "layers" not in options
         ):
             raise ValueError(
-                "MLP JSON requires 'layers' and accepts type/layers/activation/embedding_mode"
+                "MLP JSON requires 'layers' and accepts type/layers/activation/embedding_mode/init"
             )
         sizes = options["layers"]
         if not isinstance(sizes, list):
@@ -118,7 +203,7 @@ def parse_model_config(value: object) -> ModelConfig:
             if type(size) is not int or not isinstance(name, str):
                 raise ValueError("Each MLP layer requires integer units and an activation name")
             layers.append(LayerConfig(size, name))
-        return MLPConfig(tuple(layers), embedding_mode=embedding_mode)
+        return MLPConfig(tuple(layers), embedding_mode=embedding_mode, init=init)
     kinds: dict[str, Literal["simba", "simbav2", "flashsac"]] = {
         "simba": "simba",
         "simbav2": "simbav2",
@@ -129,7 +214,8 @@ def parse_model_config(value: object) -> ModelConfig:
         raise ValueError(f"Unknown model type: {kind!r}")
     if set(options) - {"type", "blocks", "activation", "embedding_mode"} or "blocks" not in options:
         raise ValueError(
-            "Residual JSON requires 'blocks' and accepts type/blocks/activation/embedding_mode"
+            "Residual JSON requires 'blocks' and accepts "
+            "type/blocks/activation/embedding_mode/init"
         )
     blocks, activation = options["blocks"], options["activation"]
     if not isinstance(blocks, list) or not isinstance(activation, str):
@@ -139,7 +225,9 @@ def parse_model_config(value: object) -> ModelConfig:
         if type(width) is not int:
             raise TypeError("Residual block widths must be integers")
         widths.append(width)
-    return ResidualConfig(kinds[kind], tuple(widths), activation, embedding_mode=embedding_mode)
+    return ResidualConfig(
+        kinds[kind], tuple(widths), activation, embedding_mode=embedding_mode, init=init
+    )
 
 
 def load_model_config(path: str | Path) -> ModelConfig:
@@ -150,6 +238,8 @@ def load_model_config(path: str | Path) -> ModelConfig:
 
 
 def model_config_dict(config: ModelConfig) -> dict:
+    # Without an init, the description is that of the files written before the field existed.
+    init = {} if config.init is None else {"init": asdict(config.init)}
     if isinstance(config, MLPConfig):
         names = [layer.activation for layer in config.layers]
         return {
@@ -157,12 +247,14 @@ def model_config_dict(config: ModelConfig) -> dict:
             "layers": [layer.units for layer in config.layers],
             "activation": names[0] if names and len(set(names)) == 1 else names,
             "embedding_mode": config.embedding_mode,
+            **init,
         }
     return {
         "type": config.kind,
         "blocks": list(config.blocks),
         "activation": config.activation,
         "embedding_mode": config.embedding_mode,
+        **init,
     }
 
 

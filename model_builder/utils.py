@@ -27,12 +27,18 @@ def _with_compute_dtype(
     return config
 
 
+def _check_init(config: ModelConfig, supported: bool) -> None:
+    if config.init is not None and not supported:
+        raise ValueError("This builder does not support init in the model JSON")
+
+
 def qnet_model_kwargs(
     policy_kwargs: dict | None,
     *,
     default: MLPConfig = DEFAULT_MLP,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
     allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
+    supports_init: bool = False,
 ) -> dict:
     options = {} if policy_kwargs is None else dict(policy_kwargs)
     if {"node", "hidden_n", "embedding_mode"} & options.keys():
@@ -44,6 +50,7 @@ def qnet_model_kwargs(
         options.pop("compute_dtype", None),
         allowed_compute_dtypes,
     )
+    _check_init(options["network"], supports_init)
     if policy_kwargs is not None:
         policy_kwargs["model"] = options["network"]
     return options
@@ -111,8 +118,12 @@ def split_actor_critic_kwargs(
     allowed_types: tuple[str, ...] | None = None,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
     allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
+    supports_init: bool = False,
 ) -> tuple[dict, dict]:
-    """Resolve independent actor/critic descriptions at the builder boundary."""
+    """Resolve independent actor/critic descriptions at the builder boundary.
+
+    Builders that apply ``init`` to their layers opt in with ``supports_init``. The others reject it.
+    """
     options = {} if policy_kwargs is None else dict(policy_kwargs)
     if set(options) & {"node", "actor_node", "critic_node", "hidden_n", "embedding_mode"}:
         raise ValueError("Use actor_model and critic_model JSON descriptions for network settings")
@@ -131,6 +142,8 @@ def split_actor_critic_kwargs(
     compute_dtype = options.pop("compute_dtype", None)
     actor = _with_compute_dtype(actor, compute_dtype, allowed_compute_dtypes)
     critic = _with_compute_dtype(critic, compute_dtype, allowed_compute_dtypes)
+    _check_init(actor, supports_init)
+    _check_init(critic, supports_init)
     if policy_kwargs is not None:
         policy_kwargs["actor_model"] = actor
         policy_kwargs["critic_model"] = critic

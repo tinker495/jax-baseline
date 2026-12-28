@@ -16,7 +16,7 @@ from model_builder.utils import (
 
 def model_builder_maker(observation_space, action_size, policy_kwargs):
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
-        policy_kwargs, allowed_types=("mlp", "simba", "simbav2")
+        policy_kwargs, allowed_types=("mlp", "simba", "simbav2"), supports_init=True
     )
 
     def model_builder(key=None, print_model=False):
@@ -26,6 +26,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
                     compute_dtype=actor_kwargs["network"].compute_dtype,
+                    init_config=actor_kwargs["network"].init,
                     role="actor",
                 )
                 self.act = Actor(action_size, **actor_kwargs)
@@ -42,6 +43,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
                     compute_dtype=critic_kwargs["network"].compute_dtype,
+                    init_config=critic_kwargs["network"].init,
                     role="critic",
                 )
                 self.critics = critic_ensemble(Critic, 2, **critic_kwargs)

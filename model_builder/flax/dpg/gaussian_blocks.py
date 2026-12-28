@@ -4,12 +4,13 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
-from model_builder.flax.initializers import clip_factorized_uniform
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.layers import (
     LOG_STD_MEAN,
     LOG_STD_SCALE,
     Dense,
     SimbaV2Head,
+    log_std_init,
     network_body,
 )
 from model_builder.model_config import DEFAULT_MLP, ModelConfig, ResidualConfig
@@ -35,12 +36,9 @@ class Actor(nn.Module):
                 compute_dtype=self.network.compute_dtype,
             )(features)
         else:
-            mu = self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(features)
-            log_std = self.layer(
+            mu = self.layer(
                 self.action_size[0],
-                kernel_init=clip_factorized_uniform(3),
-                bias_init=lambda key, shape, dtype: jnp.full(shape, 10.0, dtype=dtype),
-            )(
-                features
-            )  # initialize std with high values
+                **layer_init(self.network.init, "policy", kernel_init=clip_factorized_uniform(3))
+            )(features)
+            log_std = self.layer(self.action_size[0], **log_std_init(self.network.init))(features)
         return mu, LOG_STD_MEAN + LOG_STD_SCALE * jax.nn.tanh(log_std / LOG_STD_SCALE)

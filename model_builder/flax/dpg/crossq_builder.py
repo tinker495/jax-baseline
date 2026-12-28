@@ -4,12 +4,13 @@ import jax.numpy as jnp
 import numpy as np
 
 from model_builder.flax.apply import get_apply_fn_flax_module
-from model_builder.flax.initializers import clip_factorized_uniform
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.layers import (
     LOG_STD_MEAN,
     LOG_STD_SCALE,
     Dense,
     SimbaV2Head,
+    log_std_init,
     network_body,
 )
 from model_builder.flax.Module import BatchReNorm, PreProcess, critic_ensemble
@@ -53,12 +54,11 @@ class Actor(nn.Module):
                 compute_dtype=self.network.compute_dtype,
             )(feature)
         else:
-            mu = self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(feature)
-            log_std = self.layer(
+            mu = self.layer(
                 self.action_size[0],
-                kernel_init=clip_factorized_uniform(3),
-                bias_init=lambda key, shape, dtype: jnp.full(shape, 10.0, dtype=dtype),
+                **layer_init(self.network.init, "policy", kernel_init=clip_factorized_uniform(3)),
             )(feature)
+            log_std = self.layer(self.action_size[0], **log_std_init(self.network.init))(feature)
         return mu, LOG_STD_MEAN + LOG_STD_SCALE * jax.nn.tanh(log_std / LOG_STD_SCALE)
 
 
@@ -79,13 +79,17 @@ class Critic(nn.Module):
         if isinstance(self.network, MLPConfig):
             for layer in self.network.layers:
                 feature = self.layer(
-                    layer.units, dot_general=dot_general_in(self.network.compute_dtype)
+                    layer.units,
+                    dot_general=dot_general_in(self.network.compute_dtype),
+                    **layer_init(self.network.init, "hidden"),
                 )(feature)
                 feature = BatchReNorm(use_running_average=not training)(feature)
                 feature = ACTIVATIONS[layer.activation](feature)
         else:
             feature = network_body(feature, self.network, self.layer)
-        return self.layer(1, kernel_init=clip_factorized_uniform(3))(feature)
+        return self.layer(
+            1, **layer_init(self.network.init, "value", kernel_init=clip_factorized_uniform(3))
+        )(feature)
 
 
 def model_builder_maker(observation_space, action_size, policy_kwargs):
@@ -93,6 +97,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
         policy_kwargs,
         critic_default=MLPConfig((LayerConfig(2048, "tanh"),) * 2),
         allowed_types=("mlp", "simba", "simbav2"),
+        supports_init=True,
     )
 
     def model_builder(key=None, print_model=False):
@@ -102,6 +107,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
                     compute_dtype=actor_kwargs["network"].compute_dtype,
+                    init_config=actor_kwargs["network"].init,
                     role="actor",
                 )
                 self.act = Actor(action_size, **actor_kwargs)
@@ -118,6 +124,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
                     compute_dtype=critic_kwargs["network"].compute_dtype,
+                    init_config=critic_kwargs["network"].init,
                     role="critic",
                 )
                 self.critics = critic_ensemble(Critic, 2, **critic_kwargs)

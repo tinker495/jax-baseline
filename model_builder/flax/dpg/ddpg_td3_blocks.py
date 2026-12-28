@@ -4,7 +4,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
-from model_builder.flax.initializers import clip_factorized_uniform
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.layers import Dense, SimbaV2Head, network_body
 from model_builder.model_config import DEFAULT_MLP, ModelConfig, ResidualConfig
 
@@ -24,9 +24,10 @@ class Actor(nn.Module):
                 compute_dtype=self.network.compute_dtype,
             )(features)
         else:
-            action = self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(
-                features
-            )
+            action = self.layer(
+                self.action_size[0],
+                **layer_init(self.network.init, "policy", kernel_init=clip_factorized_uniform(3))
+            )(features)
         return jax.nn.tanh(action)
 
 
@@ -43,4 +44,6 @@ class Critic(nn.Module):
             return SimbaV2Head(
                 self.network.blocks[-1], 1, compute_dtype=self.network.compute_dtype
             )(features)
-        return self.layer(1, kernel_init=clip_factorized_uniform(3))(features)
+        return self.layer(
+            1, **layer_init(self.network.init, "value", kernel_init=clip_factorized_uniform(3))
+        )(features)

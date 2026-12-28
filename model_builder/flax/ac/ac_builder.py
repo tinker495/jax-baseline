@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 
 from model_builder.flax.apply import get_apply_fn_flax_module
-from model_builder.flax.initializers import clip_factorized_uniform
+from model_builder.flax.initializers import clip_factorized_uniform, layer_init
 from model_builder.flax.layers import Dense, network_body
 from model_builder.flax.Module import PreProcess
 from model_builder.model_config import MLPConfig
@@ -26,11 +26,19 @@ class Actor(nn.Module):
         mlp = network_body(features, self.network, self.layer)
         if self.action_type == "discrete":
             action_probs = self.layer(
-                self.action_size[0], kernel_init=clip_factorized_uniform(0.01)
+                self.action_size[0],
+                **layer_init(
+                    self.network.init, "policy", kernel_init=clip_factorized_uniform(0.01)
+                ),
             )(mlp)
             return action_probs
         elif self.action_type == "continuous":
-            mu = self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(0.01))(mlp)
+            mu = self.layer(
+                self.action_size[0],
+                **layer_init(
+                    self.network.init, "policy", kernel_init=clip_factorized_uniform(0.01)
+                ),
+            )(mlp)
             log_std = jnp.clip(
                 self.param("log_std", nn.initializers.zeros, (1, self.action_size[0])),
                 -20,
@@ -47,11 +55,13 @@ class Critic(nn.Module):
     @nn.compact
     def __call__(self, features: jnp.ndarray) -> jnp.ndarray:
         net = network_body(features, self.network, self.layer)
-        return self.layer(1, kernel_init=clip_factorized_uniform(0.01))(net)
+        return self.layer(
+            1, **layer_init(self.network.init, "value", kernel_init=clip_factorized_uniform(0.01))
+        )(net)
 
 
 def model_builder_maker(observation_space, action_size, action_type, policy_kwargs):
-    actor_kwargs, critic_kwargs = split_actor_critic_kwargs(policy_kwargs)
+    actor_kwargs, critic_kwargs = split_actor_critic_kwargs(policy_kwargs, supports_init=True)
 
     def _model_builder(key=None, print_model=False):
         class ActorModel(nn.Module):
@@ -60,6 +70,7 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
                     compute_dtype=actor_kwargs["network"].compute_dtype,
+                    init_config=actor_kwargs["network"].init,
                     role="actor",
                     name="PreProcess_0",
                 )
@@ -79,6 +90,7 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
                         observation_space,
                         embedding_mode=critic_kwargs["network"].embedding_mode,
                         compute_dtype=critic_kwargs["network"].compute_dtype,
+                        init_config=critic_kwargs["network"].init,
                         role="critic",
                     )(x, shared_features)
                 )
