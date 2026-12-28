@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import warnings
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -296,7 +296,13 @@ UNKNOWN = "unknown"
 # turns some products into calls of cuBLAS or cuBLASLt with the same operands.
 _HLO_DOT = re.compile(r"\sdot\(")
 _CUBLAS = re.compile(r'custom_call_target="__cublas\$(?:gemm|lt\$matmul)')
-_HLO_OPERANDS = re.compile(r"\s(?:dot|custom-call)\((\w+)\[[^\]]*\](?:\{[^}]*\})? [^\s,]+, (\w+)\[")
+_HLO_OPERANDS = re.compile(
+    r"\s(?:dot|convolution|custom-call)\((\w+)\[[^\]]*\](?:\{[^}]*\})? [^\s,]+, (\w+)\["
+)
+# Convolutions have the same form, and a GPU runs them as calls of cuDNN.
+_HLO_CONVOLUTION = re.compile(r"\sconvolution\(")
+_CUDNN = re.compile(r'custom_call_target="__cudnn\$conv')
+_STABLEHLO_CONVOLUTION = re.compile(r"\bstablehlo\.convolution\b")
 # StableHLO: "stablehlo.dot_general %a, %b, ... : (tensor<8x4xf32>, tensor<4x2xf32>) -> ...".
 _STABLEHLO_DOT = re.compile(r'\bstablehlo\.dot(?:_general)?["\s]')
 _STABLEHLO_OPERANDS = re.compile(r": \(tensor<([^>]*)>+, tensor<([^>]*)>")
@@ -331,21 +337,47 @@ def matmul_operands(text: str) -> Counter[Matmul]:
     for line in text.splitlines():
         cublas = _CUBLAS.search(line) is not None
         if cublas or _HLO_DOT.search(line):
-            operands = _HLO_OPERANDS.search(line)
-            dtypes = operands.groups() if operands else (UNKNOWN, UNKNOWN)
+            dtypes = _hlo_dtypes(line)
         elif _STABLEHLO_DOT.search(line):
-            operands = _STABLEHLO_OPERANDS.search(line)
-            # The type comes after the sizes and before an encoding, as in "8x?x4xf32, #layout".
-            dtypes = (
-                tuple(item.split(",")[0].split("x")[-1] for item in operands.groups())
-                if operands
-                else (UNKNOWN, UNKNOWN)
-            )
+            dtypes = _stablehlo_dtypes(line)
         else:
             continue
-        if UNKNOWN in dtypes or any(_FLOAT.fullmatch(dtype) for dtype in dtypes):
+        if _floating(dtypes):
             found[Matmul(*dtypes, _operand_precision(line, cublas), _algorithm(line))] += 1
     return found
+
+
+def convolution_operands(text: str) -> Counter[tuple[str, str]]:
+    """Count the floating-point convolutions in the same texts by the dtypes of their operands."""
+    found: Counter[tuple[str, str]] = Counter()
+    for line in text.splitlines():
+        if _CUDNN.search(line) or _HLO_CONVOLUTION.search(line):
+            dtypes = _hlo_dtypes(line)
+        elif _STABLEHLO_CONVOLUTION.search(line):
+            dtypes = _stablehlo_dtypes(line)
+        else:
+            continue
+        if _floating(dtypes):
+            found[dtypes] += 1
+    return found
+
+
+def _hlo_dtypes(line: str) -> tuple[str, str]:
+    operands = _HLO_OPERANDS.search(line)
+    return (operands[1], operands[2]) if operands else (UNKNOWN, UNKNOWN)
+
+
+def _stablehlo_dtypes(line: str) -> tuple[str, str]:
+    operands = _STABLEHLO_OPERANDS.search(line)
+    if operands is None:
+        return UNKNOWN, UNKNOWN
+    # The type comes after the sizes and before an encoding, as in "8x?x4xf32, #layout".
+    lhs, rhs = (item.split(",")[0].split("x")[-1] for item in operands.groups())
+    return lhs, rhs
+
+
+def _floating(dtypes: tuple[str, str]) -> bool:
+    return UNKNOWN in dtypes or any(_FLOAT.fullmatch(dtype) for dtype in dtypes)
 
 
 def _operand_precision(line: str, cublas: bool) -> str:
@@ -374,17 +406,32 @@ def _algorithm(line: str) -> str | None:
 
 def compiled_matmuls(modules: Iterable[HloModule]) -> list[dict[str, Any]]:
     """The matrix products of compiled modules, under the keys of the JSON report."""
+    return [
+        {"function": function, **product._asdict(), "count": count}
+        for function, product, count in _count_operands(modules, matmul_operands)
+    ]
+
+
+def compiled_convolutions(modules: Iterable[HloModule]) -> list[dict[str, Any]]:
+    """The convolutions of compiled modules, under the keys of the JSON report."""
+    return [
+        {"function": function, "lhs_dtype": lhs, "rhs_dtype": rhs, "count": count}
+        for function, (lhs, rhs), count in _count_operands(modules, convolution_operands)
+    ]
+
+
+def _count_operands(
+    modules: Iterable[HloModule], count: Callable[[str], Counter]
+) -> Iterator[tuple[str, Any, int]]:
     options = HloPrintOptions()
     options.print_operand_shape = True
     options.print_metadata = False
-    found: dict[str, Counter[Matmul]] = defaultdict(Counter)
+    found: dict[str, Counter] = defaultdict(Counter)
     for module in modules:
-        found[_function(module.name)] += matmul_operands(module.to_string(options))
-    return [
-        {"function": function, **product._asdict(), "count": count}
-        for function, products in sorted(found.items())
-        for product, count in products.most_common()
-    ]
+        found[_function(module.name)] += count(module.to_string(options))
+    for function, operations in sorted(found.items()):
+        for operation, number in operations.most_common():
+            yield function, operation, number
 
 
 def traced_modules(path: Path) -> Iterator[HloModule]:

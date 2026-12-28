@@ -29,7 +29,7 @@ class Critic(nn.Module):
         )
         if isinstance(self.network, ResidualConfig) and self.network.kind == "simbav2":
             return SimbaV2Head(
-                self.network.blocks[-1], self.support_n, dtype=self.network.compute_dtype
+                self.network.blocks[-1], self.support_n, compute_dtype=self.network.compute_dtype
             )(features)
         return self.layer(self.support_n, kernel_init=clip_factorized_uniform(3 / self.support_n))(
             features

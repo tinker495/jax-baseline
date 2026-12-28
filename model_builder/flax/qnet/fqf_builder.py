@@ -6,6 +6,7 @@ import numpy as np
 from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.layers import Dense
 from model_builder.flax.Module import PreProcess
+from model_builder.flax.precision import dot_general_in
 from model_builder.flax.qnet.iqn_builder import Model
 from model_builder.utils import (
     dummy_observation,
@@ -26,7 +27,9 @@ class FractionProposal(nn.Module):
         log_probs = jax.nn.log_softmax(
             nn.Sequential(
                 [
-                    Dense(self.node, dtype=self.compute_dtype) if i % 2 == 0 else nn.relu
+                    Dense(self.node, dot_general=dot_general_in(self.compute_dtype))
+                    if i % 2 == 0
+                    else nn.relu
                     for i in range(2 * self.hidden_n)
                 ]
                 + [
@@ -35,7 +38,6 @@ class FractionProposal(nn.Module):
                         kernel_init=jax.nn.initializers.variance_scaling(
                             0.01, mode="fan_in", distribution="normal"
                         ),
-                        dtype=jnp.float32,
                     )
                 ],
             )(feature),
@@ -62,7 +64,9 @@ def model_builder_maker(
                     observation_space,
                     embedding_mode=policy_kwargs["network"].embedding_mode,
                     compute_dtype=policy_kwargs["network"].compute_dtype,
-                    pre_postprocess=nn.Dense(512, dtype=policy_kwargs["network"].compute_dtype),
+                    pre_postprocess=nn.Dense(
+                        512, dot_general=dot_general_in(policy_kwargs["network"].compute_dtype)
+                    ),
                 )
                 self.qnet = Model(
                     action_space, dueling=dueling_model, noisy=param_noise, **policy_kwargs

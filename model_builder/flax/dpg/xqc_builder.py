@@ -5,6 +5,7 @@ import numpy as np
 
 from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.Module import PreProcess, critic_ensemble
+from model_builder.flax.precision import dot_general_in
 from model_builder.model_config import ACTIVATIONS, LayerConfig, MLPConfig
 from model_builder.utils import (
     dummy_observation,
@@ -19,9 +20,7 @@ class Actor(nn.Module):
     network: MLPConfig = MLPConfig((LayerConfig(256),) * 4)
 
     def normalize(self, feature, training):
-        return nn.BatchNorm(use_running_average=not training, momentum=0.99, epsilon=0.001)(
-            feature.astype(jnp.float32)
-        )
+        return nn.BatchNorm(use_running_average=not training, momentum=0.99, epsilon=0.001)(feature)
 
     @nn.compact
     def __call__(self, features: jnp.ndarray, training: bool = True) -> tuple[jax.Array, jax.Array]:
@@ -32,7 +31,7 @@ class Actor(nn.Module):
                 layer.units,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(jnp.sqrt(2.0)),
-                dtype=self.network.compute_dtype,
+                dot_general=dot_general_in(self.network.compute_dtype),
             )(feature)
             feature = self.normalize(feature, training)
             feature = ACTIVATIONS[layer.activation](feature)
@@ -52,9 +51,7 @@ class Critic(nn.Module):
     n_atoms: int = 101
 
     def normalize(self, feature, training):
-        return nn.BatchNorm(use_running_average=not training, momentum=0.99, epsilon=0.001)(
-            feature.astype(jnp.float32)
-        )
+        return nn.BatchNorm(use_running_average=not training, momentum=0.99, epsilon=0.001)(feature)
 
     @nn.compact
     def __call__(
@@ -68,7 +65,7 @@ class Critic(nn.Module):
                 layer.units,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(jnp.sqrt(2.0)),
-                dtype=self.network.compute_dtype,
+                dot_general=dot_general_in(self.network.compute_dtype),
             )(feature)
             feature = self.normalize(feature, training)
             feature = ACTIVATIONS[layer.activation](feature)

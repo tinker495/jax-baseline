@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from jaxbl.math.param_updates import project_unit_norm_params
 from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.Module import PreProcess, critic_ensemble
+from model_builder.flax.precision import dot_general_in
 from model_builder.model_config import ACTIVATIONS, ResidualConfig
 from model_builder.utils import (
     dummy_observation,
@@ -19,8 +20,6 @@ from model_builder.utils import (
 class UnitBatchNorm(nn.Module):
     @nn.compact
     def __call__(self, inputs: jax.Array, training: bool) -> jax.Array:
-        # Statistics of a reduced-precision batch would lose most of their digits.
-        inputs = inputs.astype(jnp.float32)
         scale = self.param("scale", nn.initializers.ones_init(), (inputs.shape[-1],))
         bias = self.param("bias", nn.initializers.zeros_init(), (inputs.shape[-1],))
         running_mean = self.variable("batch_stats", "mean", jnp.zeros, (inputs.shape[-1],))
@@ -45,30 +44,30 @@ class Encoder(nn.Module):
 
     @nn.compact
     def __call__(self, feature: jax.Array, training: bool) -> jax.Array:
-        dtype = self.network.compute_dtype
+        dot_general = dot_general_in(self.network.compute_dtype)
         feature = UnitBatchNorm(name="input_norm")(feature, training)
         feature = nn.Dense(
             self.network.blocks[0],
             use_bias=False,
             kernel_init=nn.initializers.orthogonal(),
-            dtype=dtype,
+            dot_general=dot_general,
             name="embed",
-        )(feature).astype(jnp.float32)
+        )(feature)
         for block, width in enumerate(self.network.blocks):
             if feature.shape[-1] != width:
                 feature = nn.Dense(
                     width,
                     use_bias=False,
                     kernel_init=nn.initializers.orthogonal(),
-                    dtype=dtype,
+                    dot_general=dot_general,
                     name=f"block_{block}_project",
-                )(feature).astype(jnp.float32)
+                )(feature)
             residual = feature
             feature = nn.Dense(
                 width * 4,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(),
-                dtype=dtype,
+                dot_general=dot_general,
                 name=f"block_{block}_expand",
             )(feature)
             feature = UnitBatchNorm(name=f"block_{block}_norm1")(feature, training)
@@ -77,7 +76,7 @@ class Encoder(nn.Module):
                 width,
                 use_bias=False,
                 kernel_init=nn.initializers.orthogonal(),
-                dtype=dtype,
+                dot_general=dot_general,
                 name=f"block_{block}_contract",
             )(feature)
             feature = UnitBatchNorm(name=f"block_{block}_norm2")(feature, training)

@@ -22,6 +22,7 @@ from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -33,6 +34,8 @@ from experiments.cli._run import _build_agent
 from experiments.cli._validation import parse_runner_args
 from experiments.cli.exp import RUNNERS
 from jaxbl.math.param_updates import project_dense_kernels, project_unit_norm_params
+from model_builder.flax.layers import Dense, HypersphericalDense, NoisyDense
+from model_builder.flax.precision import conv_general_dilated_in, dot_general_in
 from model_builder.model_config import (
     LayerConfig,
     MLPConfig,
@@ -192,6 +195,8 @@ class Case:
     hidden: int
     heads: int
     convolutions: int = 0
+    # Those of them behind a ``stop_gradient``, whose kernels get no gradient.
+    constant_convolutions: int = 0
     # None is the default of the algorithm.
     network: Network = MLPConfig((LayerConfig(16),) * 2)
 
@@ -215,6 +220,10 @@ CASES = {
     "DQN dueling": Case(_qnet("dqn", dueling=True), 4, 2),
     "DQN dueling noisy": Case(_qnet("dqn", dueling=True, noisy=True), 4, 2),
     "DQN image": Case(_qnet("dqn", space=IMAGES), 2, 1, convolutions=3),
+    # The convolutions are the only hidden layers.
+    "DQN image without MLP": Case(
+        _qnet("dqn", space=IMAGES), 0, 1, convolutions=3, network=MLPConfig(())
+    ),
     "C51": Case(_qnet("c51", 7), 2, 1),
     "C51 dueling noisy": Case(_qnet("c51", 7, dueling=True, noisy=True), 4, 2),
     "QRDQN": Case(_qnet("qrdqn", QUANTILES), 2, 1),
@@ -241,8 +250,10 @@ CASES = {
     "TD3 simbav2": Case(_actor_critic("td3"), 14, 2, network=SIMBA_V2),
     # A Gaussian policy has two heads.
     "SAC": Case(_actor_critic("sac"), 4, 3),
-    # The critic runs the encoder of the actor for the image that they share.
-    "SAC image": Case(_actor_critic("sac", space=IMAGES), 4, 3, convolutions=6),
+    # The critic runs the encoder of the actor for the image that they share, but does not train it.
+    "SAC image": Case(
+        _actor_critic("sac", space=IMAGES), 4, 3, convolutions=6, constant_convolutions=3
+    ),
     "SAC simba": Case(_actor_critic("sac"), 12, 3, network=SIMBA),
     "SAC simbav2": Case(_actor_critic("sac"), 15, 3, network=SIMBA_V2),
     "TQC": Case(_actor_critic("tqc", QUANTILES), 4, 3),
@@ -333,7 +344,8 @@ def test_float32_is_the_default_and_has_no_reduced_operation(case):
 def test_bfloat16_reduces_the_hidden_layers_and_not_the_heads(case):
     text = _lower(case, "bfloat16")
 
-    assert _products(text) == {("bf16", "bf16"): case.hidden, ("f32", "f32"): case.heads}
+    expected = {("bf16", "bf16"): case.hidden, ("f32", "f32"): case.heads}
+    assert _products(text) == {operands: count for operands, count in expected.items() if count}
     convolutions = [line for line in text.splitlines() if "stablehlo.convolution" in line]
     assert [_result_dtype(line) for line in convolutions] == ["bf16"] * case.convolutions
 
@@ -372,6 +384,78 @@ def test_outputs_state_gradients_and_optimizer_stay_float32(case):
     for leaf in jax.tree.leaves((outputs, state, gradient, optimizer_state, updated)):
         assert np.isfinite(leaf).all()
     assert any(np.any(leaf) for leaf in jax.tree.leaves(gradient))
+
+
+def test_gradients_multiply_in_bfloat16_and_add_in_float32(case):
+    """A product of the backward pass has the dtypes of its forward one, and no sum is reduced.
+
+    Were the backward products in float32, most of an update would not become faster.
+    """
+    variables, forward = _model(case, "bfloat16")
+    gradient = jax.grad(lambda v: _loss(forward, v), has_aux=True)
+    text = jax.jit(gradient).lower(variables).as_text()
+
+    products = _products(text)
+    assert products.keys() <= {("bf16", "bf16"), ("f32", "f32")}
+    # Each hidden layer has at least the product for the gradient of its kernel beside its own.
+    assert products.get(("bf16", "bf16"), 0) >= 2 * case.hidden
+    convolutions = audit_trace.convolution_operands(text)
+    assert convolutions.keys() <= {("bf16", "bf16")}
+    trained = case.convolutions - case.constant_convolutions
+    assert convolutions[("bf16", "bf16")] >= case.convolutions + trained
+    sums = [line for line in text.splitlines() if re.search(r"stablehlo\.(add|reduce)\b", line)]
+    assert sums
+    assert not [line for line in sums if "bf16" in line]
+
+
+BIASED_LAYERS = {
+    "Dense": Dense(1, dot_general=dot_general_in("bfloat16")),
+    "NoisyDense": NoisyDense(1, dot_general=dot_general_in("bfloat16")),
+    "HypersphericalDense": HypersphericalDense(1, use_bias=True, compute_dtype="bfloat16"),
+    "Conv": nn.Conv(1, (1,), conv_general_dilated=conv_general_dilated_in("bfloat16")),
+}
+
+
+@pytest.mark.parametrize("name", BIASED_LAYERS)
+def test_biases_and_their_gradients_are_exact(name):
+    """The bias of a reduced layer is added in float32, and so is its gradient over a batch.
+
+    bfloat16 has 8 significant bits. It rounds 1.001 to 1, and 257, the first integer that it cannot
+    represent, to 256. Here each of 257 rows computes 1 * 1 + 0.001, and their sum has a gradient of
+    257 for the bias.
+    """
+    layer, rows = BIASED_LAYERS[name], 257
+    # One spatial dimension, which a dense layer treats like another batch dimension.
+    inputs = jnp.ones((rows, 1, 1))
+    weight, bias = jnp.float32(1), jnp.float32(0.001)
+
+    def value(path, leaf):
+        kind = path[-1].key
+        # NoisyDense without its noise, and the scale of HypersphericalDense.
+        constant = 0 if "sigma" in kind else bias if kind.startswith("bias") else weight
+        return jnp.full_like(leaf, constant)
+
+    # HypersphericalDense divides its kernel by sqrt(1 + eps), which bfloat16 rounds back to 1.
+    params = jax.tree_util.tree_map_with_path(value, layer.init(KEY, inputs))
+
+    def total(params):
+        outputs = layer.apply(params, inputs, rngs={"params": KEY})
+        return outputs.sum(), outputs
+
+    gradient, outputs = jax.grad(total, has_aux=True)(params)
+
+    assert outputs.dtype == jnp.float32
+    np.testing.assert_array_equal(outputs, np.full((rows, 1, 1), np.float32(1.001)))
+    [bias_gradient] = [
+        leaf
+        for path, leaf in jax.tree_util.tree_leaves_with_path(gradient)
+        if path[-1].key in ("bias", "bias_mu")
+    ]
+    np.testing.assert_array_equal(bias_gradient, [np.float32(257)])
+
+    text = jax.jit(jax.grad(total, has_aux=True)).lower(params).as_text()
+    operands = set(_products(text)) | set(audit_trace.convolution_operands(text))
+    assert operands == {("bf16", "bf16")}
 
 
 def test_checkpoints_are_interchangeable(case, tmp_path):
@@ -510,6 +594,44 @@ def test_other_dtypes_are_rejected(value):
         parse_runner_args(RUNNERS["qnet"], ["--compute_dtype", value])
 
 
+HAIKU_BUILDERS = {
+    "ac.ac": lambda make, options: make(VECTORS, (ACTIONS,), "discrete", options),
+    "dpg.ddpg": lambda make, options: make(VECTORS, (ACTIONS,), options),
+    "dpg.td3": lambda make, options: make(VECTORS, (ACTIONS,), options),
+    "dpg.sac": lambda make, options: make(VECTORS, (ACTIONS,), options),
+    "dpg.td7": lambda make, options: make(VECTORS, (ACTIONS,), options),
+    "dpg.tqc": lambda make, options: make(VECTORS, (ACTIONS,), QUANTILES, options),
+    "qnet.dqn": lambda make, options: make(VECTORS, [ACTIONS], False, False, options),
+    "qnet.iqn": lambda make, options: make(VECTORS, [ACTIONS], False, False, options),
+    "qnet.c51": lambda make, options: make(VECTORS, [ACTIONS], False, False, 7, options),
+    "qnet.qrdqn": lambda make, options: make(VECTORS, [ACTIONS], False, False, 7, options),
+    "qnet.fqf": lambda make, options: make(VECTORS, [ACTIONS], False, False, 7, options),
+    "qnet.spr": lambda make, options: make(VECTORS, [ACTIONS], False, False, 7, options),
+}
+
+
+def test_every_haiku_builder_is_under_test():
+    files = (ROOT / "model_builder" / "haiku").glob("*/*_builder.py")
+    names = {f"{file.parent.name}.{file.stem.removesuffix('_builder')}" for file in files}
+    assert names == HAIKU_BUILDERS.keys()
+
+
+@pytest.mark.parametrize("name", HAIKU_BUILDERS)
+def test_haiku_builders_reject_bfloat16(name):
+    """Without the command line as well, they must not build float32 layers silently."""
+    pytest.importorskip("haiku")
+    make = import_module(f"model_builder.haiku.{name}_builder").model_builder_maker
+    build = HAIKU_BUILDERS[name]
+    roles = ("model",) if name.startswith("qnet.") else ("actor_model", "critic_model")
+    reduced = MLPConfig(compute_dtype="bfloat16")
+
+    for options in ({"compute_dtype": "bfloat16"}, *({role: reduced} for role in roles)):
+        with pytest.raises(ValueError, match="compute dtypes .*'bfloat16'"):
+            build(make, options)
+    for options in (None, {}, {"compute_dtype": "float32"}):
+        assert callable(build(make, options))
+
+
 # --- Performance audit --------------------------------------------------------------------------
 
 
@@ -521,6 +643,10 @@ def _precision_report(text: str, *runner_args: str, matmul_precision: str | None
             "compiled": [
                 {"function": "_train_step", **product._asdict(), "count": count}
                 for product, count in audit_trace.matmul_operands(text).items()
+            ],
+            "convolutions": [
+                {"function": "_train_step", "lhs_dtype": lhs, "rhs_dtype": rhs, "count": count}
+                for (lhs, rhs), count in audit_trace.convolution_operands(text).items()
             ],
         },
     }
@@ -541,6 +667,51 @@ def test_audit_tells_whether_flashsac_computes_in_bfloat16(option):
     )
     assert evidence is not None
     assert evidence["matmuls"] == 13
+
+
+def test_audit_recognizes_convolutions_as_hidden_layers():
+    """An image DQN without an MLP reduces its three convolutions, and its head stays float32."""
+    case = CASES["DQN image without MLP"]
+    option = ("--compute_dtype", "bfloat16")
+
+    clean = _precision_report(_lower(case, "bfloat16"), *option)
+    assert {item["lhs_dtype"] for item in clean["matmul_precision"]["compiled"]} == {"f32"}
+    assert audit_diagnostics._matmul_precision_noop(clean) is None
+
+    evidence = audit_diagnostics._matmul_precision_noop(
+        _precision_report(_lower(case, "float32"), *option)
+    )
+    assert (evidence["matmuls"], evidence["convolutions"]) == (1, 3)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            "%c = bf16[4,8,8,32]{3,2,1,0} convolution(bf16[4,36,36,3]{3,2,1,0} %a, "
+            "bf16[8,8,3,32]{3,2,1,0} %b), window={size=8x8 stride=4x4}, dim_labels=b01f_01io->b01f",
+            ("bf16", "bf16"),
+        ),
+        # XLA:GPU turns convolutions into calls of cuDNN with the same operands.
+        (
+            "%c = (bf16[4,32,8,8]{3,2,1,0}, u8[0]{0}) custom-call(bf16[4,3,36,36]{3,2,1,0} %a, "
+            "bf16[32,3,8,8]{3,2,1,0} %b), window={size=8x8 stride=4x4}, "
+            'custom_call_target="__cudnn$convForward"',
+            ("bf16", "bf16"),
+        ),
+        (
+            "%c = (f32[32,3,8,8]{3,2,1,0}, u8[0]{0}) custom-call(f32[4,3,36,36]{3,2,1,0} %a, "
+            "f32[4,32,8,8]{3,2,1,0} %b), window={size=8x8 stride=4x4}, "
+            'custom_call_target="__cudnn$convBackwardFilter"',
+            ("f32", "f32"),
+        ),
+    ],
+)
+def test_forms_of_a_compiled_convolution(line, expected):
+    """Written by hand from the HLO grammar, as a CPU cannot compile the calls of cuDNN."""
+    assert audit_trace.convolution_operands(line) == {expected: 1}
+    # The matrix products of a report keep their meaning.
+    assert not audit_trace.matmul_operands(line)
 
 
 HIGH = "stablehlo.dot_general %a, %b, contracting_dims = [1] x [0], precision = [HIGH, HIGH] : "

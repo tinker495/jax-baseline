@@ -24,7 +24,12 @@ from audit_diagnostics import (
     reduced_compute_dtype,
     runner_options,
 )
-from audit_trace import compiled_matmuls, summarize, traced_modules
+from audit_trace import (
+    compiled_convolutions,
+    compiled_matmuls,
+    summarize,
+    traced_modules,
+)
 from jax.profiler import ProfileData
 
 
@@ -50,11 +55,13 @@ def load(path: Path) -> dict[str, Any]:
         requested = runner_options(report["runner_args"]).get("--matmul_precision")
         reduced = requested is not None or reduced_compute_dtype(report["runner_args"])
         if report.get("matmul_precision") is None and reduced:
-            products = _recover(
-                "matrix products", trace, lambda: compiled_matmuls(traced_modules(trace))
-            )
-            if products is not None:
-                report["matmul_precision"] = {"requested": requested, "compiled": products}
+            modules = _recover("matrix products", trace, lambda: list(traced_modules(trace)))
+            if modules is not None:
+                report["matmul_precision"] = {
+                    "requested": requested,
+                    "compiled": compiled_matmuls(modules),
+                    "convolutions": compiled_convolutions(modules),
+                }
     annotate(report)
     return report
 

@@ -17,6 +17,7 @@ from model_builder.flax.apply import get_apply_fn_flax_module
 from model_builder.flax.initializers import clip_factorized_uniform
 from model_builder.flax.layers import Dense, NoisyDense, network_body
 from model_builder.flax.Module import PreProcess
+from model_builder.flax.precision import conv_general_dilated_in, dot_general_in
 from model_builder.model_config import DEFAULT_MLP, MLPConfig
 from model_builder.utils import (
     dummy_observation,
@@ -37,18 +38,20 @@ class Projection(nn.Module):
         feature = jnp.reshape(feature, (feature.shape[0], -1))
         projection = nn.Sequential(
             [
-                self.layer(self.node, dtype=self.compute_dtype) if i % 2 == 0 else jax.nn.relu
+                self.layer(self.node, dot_general=dot_general_in(self.compute_dtype))
+                if i % 2 == 0
+                else jax.nn.relu
                 for i in range(2 * self.hidden_n)
             ]
         )(feature)
-        projection = self.layer(self.embed_size)(projection.astype(jnp.float32))
+        projection = self.layer(self.embed_size)(projection)
         return projection
 
 
 class Transition(nn.Module):
     node: int = 64
     hidden_n: int = 2
-    layer: Callable[[int, str], nn.Module] = lambda ch, dtype: nn.Sequential(
+    layer: Callable[[int, str], nn.Module] = lambda ch, compute_dtype: nn.Sequential(
         [
             nn.Conv(
                 ch,
@@ -56,20 +59,19 @@ class Transition(nn.Module):
                 strides=[1, 1],
                 padding="SAME",
                 kernel_init=nn.initializers.orthogonal(scale=1.0),
-                dtype=dtype,
+                conv_general_dilated=conv_general_dilated_in(compute_dtype),
             ),
-            lambda x: x.astype(jnp.float32),
             nn.GroupNorm(num_groups=4),
             nn.relu,
         ]
     )
-    last: Callable[[int, str], nn.Module] = lambda ch, dtype: nn.Conv(
+    last: Callable[[int, str], nn.Module] = lambda ch, compute_dtype: nn.Conv(
         ch,
         kernel_size=[3, 3],
         strides=[1, 1],
         padding="SAME",
         kernel_init=nn.initializers.orthogonal(scale=1.0),
-        dtype=dtype,
+        conv_general_dilated=conv_general_dilated_in(compute_dtype),
     )
     compute_dtype: str = "float32"
 
@@ -80,7 +82,7 @@ class Transition(nn.Module):
             [self.layer(self.node, self.compute_dtype) for _ in range(self.hidden_n)]
         )(concat)
         feature = self.last(feature.shape[-1], self.compute_dtype)(x)
-        return feature.astype(jnp.float32)
+        return feature
 
 
 class Prediction(nn.Module):
@@ -93,11 +95,13 @@ class Prediction(nn.Module):
     def __call__(self, feature: jnp.ndarray) -> jnp.ndarray:
         x = nn.Sequential(
             [
-                self.layer(self.node, dtype=self.compute_dtype) if i % 2 == 0 else jax.nn.relu
+                self.layer(self.node, dot_general=dot_general_in(self.compute_dtype))
+                if i % 2 == 0
+                else jax.nn.relu
                 for i in range(2 * self.hidden_n)
             ]
         )(feature)
-        feature = self.layer(feature.shape[-1])(x.astype(jnp.float32))
+        feature = self.layer(feature.shape[-1])(x)
         return feature
 
 

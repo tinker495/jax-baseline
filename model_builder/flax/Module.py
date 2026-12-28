@@ -3,7 +3,6 @@ from typing import Any, Literal
 
 import flax
 import flax.linen as nn
-import jax
 import jax.numpy as jnp
 from flax.linen.module import (  # pylint: disable=g-multiple-import
     Module,
@@ -14,12 +13,13 @@ from flax.linen.normalization import _canonicalize_axes, _compute_stats, _normal
 from jax import lax
 from jax.nn import initializers
 
+from model_builder.flax.precision import conv_general_dilated_in
 from model_builder.utils import observation_role_keys
 
 
 class ResBlock(nn.Module):
     filters: int
-    dtype: jax.typing.DTypeLike = jnp.float32
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, inputs):
@@ -29,9 +29,9 @@ class ResBlock(nn.Module):
             strides=(1, 1),
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
-            dtype=self.dtype,
+            conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(inputs)
-        x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x.astype(jnp.float32))
+        x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x)
         x = nn.relu(x)
         x = nn.Conv(
             self.filters,
@@ -39,16 +39,16 @@ class ResBlock(nn.Module):
             strides=(1, 1),
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
-            dtype=self.dtype,
+            conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(x)
-        x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x.astype(jnp.float32))
+        x = nn.GroupNorm(num_groups=max(self.filters // 32, 1))(x)
         x = nn.relu(x)
         return x + inputs
 
 
 class ImpalaBlock(nn.Module):
     filters: int
-    dtype: jax.typing.DTypeLike = jnp.float32
+    compute_dtype: str = "float32"
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
@@ -58,12 +58,11 @@ class ImpalaBlock(nn.Module):
             strides=1,
             padding="SAME",
             kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
-            dtype=self.dtype,
+            conv_general_dilated=conv_general_dilated_in(self.compute_dtype),
         )(x)
         x = nn.max_pool(x, window_shape=(3, 3), strides=(2, 2), padding="SAME")
-        x = x.astype(jnp.float32)
-        x = ResBlock(self.filters, dtype=self.dtype)(x)
-        x = ResBlock(self.filters, dtype=self.dtype)(x)
+        x = ResBlock(self.filters, compute_dtype=self.compute_dtype)(x)
+        x = ResBlock(self.filters, compute_dtype=self.compute_dtype)(x)
         return x
 
 
@@ -75,20 +74,16 @@ def visual_embedding(
     mode: str = "normal",
     flatten: bool = True,
     multiple: int = 1,
-    dtype: jax.typing.DTypeLike = jnp.float32,
+    compute_dtype: str = "float32",
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
-    """Image encoder whose convolutions compute in ``dtype`` and whose features are float32."""
-
-    def output(x: jnp.ndarray) -> jnp.ndarray:
-        return (flatten_fn(x) if flatten else x).astype(jnp.float32)
-
+    """Image encoder that convolves in ``compute_dtype`` and returns float32 features."""
     if mode == "resnet":
         net = nn.Sequential(
             [
-                ImpalaBlock(16 * multiple, dtype=dtype),
-                ImpalaBlock(32 * multiple, dtype=dtype),
-                ImpalaBlock(32 * multiple, dtype=dtype),
-                output,
+                ImpalaBlock(16 * multiple, compute_dtype=compute_dtype),
+                ImpalaBlock(32 * multiple, compute_dtype=compute_dtype),
+                ImpalaBlock(32 * multiple, compute_dtype=compute_dtype),
+                flatten_fn if flatten else lambda x: x,
             ]
         )
 
@@ -101,7 +96,7 @@ def visual_embedding(
                     strides=[4, 4],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
-                    dtype=dtype,
+                    conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
                 nn.Conv(
@@ -110,7 +105,7 @@ def visual_embedding(
                     strides=[2, 2],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
-                    dtype=dtype,
+                    conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
                 nn.Conv(
@@ -119,10 +114,10 @@ def visual_embedding(
                     strides=[1, 1],
                     padding="VALID",
                     kernel_init=flax.linen.initializers.orthogonal(scale=1.0),
-                    dtype=dtype,
+                    conv_general_dilated=conv_general_dilated_in(compute_dtype),
                 ),
                 nn.relu,
-                output,
+                flatten_fn if flatten else lambda x: x,
             ]
         )
 
@@ -148,7 +143,7 @@ class PreProcess(nn.Module):
                     self.embedding_mode,
                     self.flatten,
                     multiple=self.multiple,
-                    dtype=self.compute_dtype,
+                    compute_dtype=self.compute_dtype,
                 )
                 if len(st) == 3
                 else lambda x: x
@@ -166,7 +161,7 @@ class PreProcess(nn.Module):
             features.update(shared_features)
         return self.pre_postprocess(
             jnp.concatenate([features[key] for key in self.observation_keys], axis=1)
-        ).astype(jnp.float32)
+        )
 
     def shared_features(self, obses: dict[str, jnp.ndarray]):
         return {
@@ -263,8 +258,6 @@ class BatchReNorm(Module):
         use_running_average = merge_param(
             "use_running_average", self.use_running_average, use_running_average
         )
-        # Reduced-precision inputs would lose accuracy in the statistics and the correction.
-        x = x.astype(jnp.float32)
         feature_axes = _canonicalize_axes(x.ndim, self.axis)
         reduction_axes = tuple(i for i in range(x.ndim) if i not in feature_axes)
         feature_shape = [x.shape[ax] for ax in feature_axes]

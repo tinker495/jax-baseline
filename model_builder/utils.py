@@ -6,6 +6,7 @@ import jax
 import numpy as np
 
 from model_builder.model_config import (
+    COMPUTE_DTYPES,
     DEFAULT_MLP,
     EMBEDDING_MODES,
     MLPConfig,
@@ -14,8 +15,16 @@ from model_builder.model_config import (
 )
 
 
-def _with_compute_dtype(config: ModelConfig, compute_dtype: str | None) -> ModelConfig:
-    return config if compute_dtype is None else replace(config, compute_dtype=compute_dtype)
+def _with_compute_dtype(
+    config: ModelConfig, compute_dtype: str | None, allowed: tuple[str, ...]
+) -> ModelConfig:
+    if compute_dtype is not None:
+        config = replace(config, compute_dtype=compute_dtype)
+    if config.compute_dtype not in allowed:
+        raise ValueError(
+            f"This builder supports compute dtypes {allowed}, received {config.compute_dtype!r}"
+        )
+    return config
 
 
 def qnet_model_kwargs(
@@ -23,6 +32,7 @@ def qnet_model_kwargs(
     *,
     default: MLPConfig = DEFAULT_MLP,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
+    allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
 ) -> dict:
     options = {} if policy_kwargs is None else dict(policy_kwargs)
     if {"node", "hidden_n", "embedding_mode"} & options.keys():
@@ -32,6 +42,7 @@ def qnet_model_kwargs(
             options.pop("model", None), default, allowed_embeddings=allowed_embeddings
         ),
         options.pop("compute_dtype", None),
+        allowed_compute_dtypes,
     )
     if policy_kwargs is not None:
         policy_kwargs["model"] = options["network"]
@@ -99,6 +110,7 @@ def split_actor_critic_kwargs(
     critic_default: ModelConfig = DEFAULT_MLP,
     allowed_types: tuple[str, ...] | None = None,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
+    allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
 ) -> tuple[dict, dict]:
     """Resolve independent actor/critic descriptions at the builder boundary."""
     options = {} if policy_kwargs is None else dict(policy_kwargs)
@@ -117,8 +129,8 @@ def split_actor_critic_kwargs(
         allowed_embeddings=allowed_embeddings,
     )
     compute_dtype = options.pop("compute_dtype", None)
-    actor = _with_compute_dtype(actor, compute_dtype)
-    critic = _with_compute_dtype(critic, compute_dtype)
+    actor = _with_compute_dtype(actor, compute_dtype, allowed_compute_dtypes)
+    critic = _with_compute_dtype(critic, compute_dtype, allowed_compute_dtypes)
     if policy_kwargs is not None:
         policy_kwargs["actor_model"] = actor
         policy_kwargs["critic_model"] = critic

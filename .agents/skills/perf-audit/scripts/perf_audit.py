@@ -55,7 +55,7 @@ from audit_diagnostics import (  # noqa: E402
     print_timeline,
     reduced_compute_dtype,
 )
-from audit_trace import WINDOW, compiled_matmuls, summarize  # noqa: E402
+from audit_trace import WINDOW, compiled_convolutions, compiled_matmuls, summarize  # noqa: E402
 from jax.profiler import ProfileData, TraceAnnotation  # noqa: E402
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family  # noqa: E402
 from jaxbl.core.rollout_stats import DeviceEpisodeReports, TrainingProgress  # noqa: E402
@@ -437,13 +437,15 @@ class Audit:
         requested = jax.config.values["jax_default_matmul_precision"]
         if self._options.check_precision or requested is not None:
             # The programs are gone once the run has returned.
+            modules = [
+                module
+                for program in jax.local_devices()[0].client.live_executables()
+                for module in program.hlo_modules()
+            ]
             self._matmul_precision = {
                 "requested": requested,
-                "compiled": compiled_matmuls(
-                    module
-                    for program in jax.local_devices()[0].client.live_executables()
-                    for module in program.hlo_modules()
-                ),
+                "compiled": compiled_matmuls(modules),
+                "convolutions": compiled_convolutions(modules),
             }
 
     def _open_window(self) -> None:
@@ -795,6 +797,11 @@ def _print_matmuls(precision: dict[str, Any], reduced: bool) -> None:
         print(
             f"  {item['count']:5d}  {item['lhs_dtype']} x {item['rhs_dtype']} at "
             f"{item['operand_precision']}{algorithm}  {item['function']}"
+        )
+    for item in precision["convolutions"]:
+        print(
+            f"  {item['count']:5d}  {item['lhs_dtype']} * {item['rhs_dtype']} convolution  "
+            f"{item['function']}"
         )
 
 

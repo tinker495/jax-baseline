@@ -25,10 +25,14 @@ class Actor(nn.Module):
         features = network_body(features, self.network, self.layer)
         if isinstance(self.network, ResidualConfig) and self.network.kind == "simbav2":
             mu = SimbaV2Head(
-                self.network.blocks[-1], self.action_size[0], dtype=self.network.compute_dtype
+                self.network.blocks[-1],
+                self.action_size[0],
+                compute_dtype=self.network.compute_dtype,
             )(features)
             log_std = SimbaV2Head(
-                self.network.blocks[-1], self.action_size[0], dtype=self.network.compute_dtype
+                self.network.blocks[-1],
+                self.action_size[0],
+                compute_dtype=self.network.compute_dtype,
             )(features)
         else:
             mu = self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(features)

@@ -333,8 +333,9 @@ def _matmul_precision_noop(report: dict[str, Any]) -> Evidence | None:
     options = " or ".join(_REDUCED_PRECISION)
     need = f"needs --compute_dtype bfloat16, or --matmul_precision {options}"
     precision = _measured(report.get("matmul_precision"), need)
-    compute_dtype = reduced_compute_dtype(report["runner_args"])
-    if not compute_dtype and precision["requested"] not in _REDUCED_PRECISION:
+    if reduced_compute_dtype(report["runner_args"]):
+        return _compute_dtype_noop(precision)
+    if precision["requested"] not in _REDUCED_PRECISION:
         raise NotMeasured(need)
     products = precision["compiled"]
     if not products:
@@ -343,20 +344,38 @@ def _matmul_precision_noop(report: dict[str, Any]) -> Evidence | None:
         (item["lhs_dtype"], item["rhs_dtype"], item["operand_precision"], item["algorithm"])
         for item in products
     ]
-    if compute_dtype:
-        # Only this option changes the operands, whatever --matmul_precision does beside it.
-        effective = any(_BF16 in form[:2] for form in forms)
-    else:
-        effective = any(form != _PLAIN_PRODUCT and "unknown" not in form for form in forms)
-    if effective:
+    if any(form != _PLAIN_PRODUCT and "unknown" not in form for form in forms):
         return None
     if any("unknown" in form for form in forms):
         raise NotMeasured("cannot read the precision of some compiled matrix products")
     return {
         "subjects": sorted({item["function"] for item in products}),
-        "option": "--compute_dtype" if compute_dtype else "--matmul_precision",
-        "requested": "bfloat16" if compute_dtype else precision["requested"],
+        "option": "--matmul_precision",
+        "requested": precision["requested"],
         "matmuls": sum(item["count"] for item in products),
+    }
+
+
+def _compute_dtype_noop(precision: dict[str, Any]) -> Evidence | None:
+    """Only this option changes the dtype of operands, whatever --matmul_precision does beside it.
+
+    It also applies to convolutions, which can be the only hidden layers of a model.
+    """
+    products, convolutions = precision["compiled"], precision.get("convolutions", [])
+    operations = [*products, *convolutions]
+    if not operations:
+        raise NotMeasured("found no compiled matrix product or convolution")
+    dtypes = {item[key] for item in operations for key in ("lhs_dtype", "rhs_dtype")}
+    if _BF16 in dtypes:
+        return None
+    if "unknown" in dtypes:
+        raise NotMeasured("cannot read the dtype of some compiled products or convolutions")
+    return {
+        "subjects": sorted({item["function"] for item in operations}),
+        "option": "--compute_dtype",
+        "requested": "bfloat16",
+        "matmuls": sum(item["count"] for item in products),
+        "convolutions": sum(item["count"] for item in convolutions),
     }
 
 
@@ -428,7 +447,7 @@ _DETECTORS = (
     (
         "matmul_precision_noop",
         "#170",
-        "The requested precision has not reached any compiled matrix product. --matmul_precision "
+        "The requested precision has not reached any compiled product. --matmul_precision "
         "leaves float32 operands as they are; --compute_dtype bfloat16 sets the dtype of the hidden "
         "layers, unless the backend computes them in float32, as CPUs may.",
         _matmul_precision_noop,

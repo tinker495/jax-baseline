@@ -13,6 +13,7 @@ from model_builder.flax.layers import (
     network_body,
 )
 from model_builder.flax.Module import BatchReNorm, PreProcess, critic_ensemble
+from model_builder.flax.precision import dot_general_in
 from model_builder.model_config import (
     ACTIVATIONS,
     LayerConfig,
@@ -41,7 +42,7 @@ class Actor(nn.Module):
                 self.network.blocks[-1],
                 self.action_size[0],
                 kernel_init=clip_factorized_uniform(3),
-                dtype=self.network.compute_dtype,
+                compute_dtype=self.network.compute_dtype,
             )(feature)
             log_std = SimbaV2Head(
                 self.network.blocks[-1],
@@ -49,7 +50,7 @@ class Actor(nn.Module):
                 use_bias=True,
                 kernel_init=clip_factorized_uniform(3),
                 bias_init=lambda key, shape, dtype: jnp.full(shape, 10.0, dtype=dtype),
-                dtype=self.network.compute_dtype,
+                compute_dtype=self.network.compute_dtype,
             )(feature)
         else:
             mu = self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(feature)
@@ -71,13 +72,15 @@ class Critic(nn.Module):
     ) -> jnp.ndarray:
         concat = jnp.concatenate([features, actions], axis=1)
         if isinstance(self.network, ResidualConfig) and self.network.kind == "simbav2":
-            return SimbaV2Head(self.network.blocks[-1], 1, dtype=self.network.compute_dtype)(
-                network_body(concat, self.network)
-            )
+            return SimbaV2Head(
+                self.network.blocks[-1], 1, compute_dtype=self.network.compute_dtype
+            )(network_body(concat, self.network))
         feature = BatchReNorm(use_running_average=not training)(concat)
         if isinstance(self.network, MLPConfig):
             for layer in self.network.layers:
-                feature = self.layer(layer.units, dtype=self.network.compute_dtype)(feature)
+                feature = self.layer(
+                    layer.units, dot_general=dot_general_in(self.network.compute_dtype)
+                )(feature)
                 feature = BatchReNorm(use_running_average=not training)(feature)
                 feature = ACTIVATIONS[layer.activation](feature)
         else:
