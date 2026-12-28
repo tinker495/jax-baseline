@@ -126,7 +126,9 @@ class Model(hk.Module):
 def model_builder_maker(
     observation_space, action_space, dueling_model, param_noise, categorial_bar_n, policy_kwargs
 ):
-    policy_kwargs = qnet_model_kwargs(policy_kwargs, allowed_embeddings=("normal",))
+    policy_kwargs = qnet_model_kwargs(
+        policy_kwargs, allowed_embeddings=("normal",), allowed_compute_dtypes=("float32",)
+    )
 
     def _model_builder(key=None, print_model=False):
         preproc = hk.transform(

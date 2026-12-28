@@ -12,6 +12,7 @@ from env_builder.backends import TORCH_BACKENDS
 from experiments.cli._loggers import add_logger_args
 from experiments.optimizers import select_optimizer
 from model_builder.model_config import (
+    COMPUTE_DTYPES,
     DEFAULT_MLP,
     MLPConfig,
     load_model_config,
@@ -41,8 +42,17 @@ def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentP
     parser.add_argument(
         "--matmul_precision",
         choices=("bfloat16", "tensorfloat32", "float32"),
-        help="precision of float32 matmuls compiled in this process (default: JAX's); "
-        "bfloat16 trades accuracy for speed like mixed precision",
+        help="sets jax_default_matmul_precision, the precision of matrix products with float32 "
+        "operands (default: JAX's); tensorfloat32 speeds them up on recent NVIDIA GPUs, but the "
+        "operands stay float32 with every value: for mixed precision, use --compute_dtype",
+    )
+    parser.add_argument(
+        "--compute_dtype",
+        choices=COMPUTE_DTYPES,
+        default="float32",
+        help="dtype in which the hidden dense and convolution layers compute (default: float32); "
+        "bfloat16 is mixed precision: parameters, optimizer state, normalization and output heads "
+        "stay float32 (flax only)",
     )
     return parser
 
@@ -92,6 +102,8 @@ def parse_runner_args(
         parser.error(f"unknown algo {args.algo!r}, expected one of {sorted(runner.algos)}")
     if args.model_lib not in ("flax", "haiku"):
         parser.error("--model_lib must be flax or haiku")
+    if args.model_lib == "haiku" and args.compute_dtype != "float32":
+        parser.error(f"--compute_dtype {args.compute_dtype} requires --model_lib flax")
     module = (
         f"{runner.maker_pkg.format(lib=args.model_lib)}.{runner.algos[args.algo].builder}_builder"
     )

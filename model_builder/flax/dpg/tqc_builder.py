@@ -28,13 +28,15 @@ class Critic(nn.Module):
             jnp.concatenate([features, actions], axis=1), self.network, self.layer
         )
         if isinstance(self.network, ResidualConfig) and self.network.kind == "simbav2":
-            return SimbaV2Head(self.network.blocks[-1], self.support_n)(features)
+            return SimbaV2Head(
+                self.network.blocks[-1], self.support_n, compute_dtype=self.network.compute_dtype
+            )(features)
         return self.layer(self.support_n, kernel_init=clip_factorized_uniform(3 / self.support_n))(
             features
         )
 
 
-def model_builder_maker(observation_space, action_size, support_n, policy_kwargs):
+def model_builder_maker(observation_space, action_size, support_n, policy_kwargs, critic_num=2):
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
         policy_kwargs, allowed_types=("mlp", "simba", "simbav2")
     )
@@ -45,6 +47,7 @@ def model_builder_maker(observation_space, action_size, support_n, policy_kwargs
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
+                    compute_dtype=actor_kwargs["network"].compute_dtype,
                     role="actor",
                 )
                 self.act = Actor(action_size, **actor_kwargs)
@@ -60,9 +63,12 @@ def model_builder_maker(observation_space, action_size, support_n, policy_kwargs
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
+                    compute_dtype=critic_kwargs["network"].compute_dtype,
                     role="critic",
                 )
-                self.critics = critic_ensemble(Critic, 2, support_n=support_n, **critic_kwargs)
+                self.critics = critic_ensemble(
+                    Critic, critic_num, support_n=support_n, **critic_kwargs
+                )
 
             def __call__(self, observation, shared_features, action):
                 return self.critics(self.preproc(observation, shared_features), action)

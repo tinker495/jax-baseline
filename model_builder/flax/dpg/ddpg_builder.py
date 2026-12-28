@@ -24,6 +24,7 @@ def _make_model_builder(observation_space, action_size, policy_kwargs, *, twin_c
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
+                    compute_dtype=actor_kwargs["network"].compute_dtype,
                     role="actor",
                 )
                 self.act = Actor(action_size, **actor_kwargs)
@@ -39,6 +40,7 @@ def _make_model_builder(observation_space, action_size, policy_kwargs, *, twin_c
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
+                    compute_dtype=critic_kwargs["network"].compute_dtype,
                     role="critic",
                 )
                 self.critic = (

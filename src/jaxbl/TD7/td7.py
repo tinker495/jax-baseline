@@ -195,6 +195,14 @@ class TD7(Deterministic_Policy_Gradient_Family):
             self.opt_critic_state,
         ) = state
 
+    def _adopt_updates(self, changes, updates):
+        # The compiled select returns new encoder arrays after every update. Between two switches
+        # they hold the old values, so the behavior policy keeps the arrays it has.
+        encoder, period = self.fixed_actor_encoder_params, self.target_network_update_freq
+        super()._adopt_updates(changes, updates)
+        if self.train_steps_count // period == (self.train_steps_count - updates) // period:
+            self.fixed_actor_encoder_params = encoder
+
     def _aggregate_train_reports(self, reports):
         report = super()._aggregate_train_reports(reports)
         report.metrics.update(

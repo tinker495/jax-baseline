@@ -131,6 +131,12 @@ uv run --group dashboard python -m experiments.cli.dashboard
 
 [`.env.example`](.env.example) lists the settings for the logger and the log directory.
 
+### Mixed precision
+
+`--compute_dtype bfloat16` makes the hidden dense and convolution layers of the Flax models compute in bfloat16, for every runner. Parameters, optimizer state, normalization, and output heads stay float32, so checkpoints work with either setting. The default is `float32`; Haiku models do not support `bfloat16`.
+
+`--matmul_precision` is a separate option: `tensorfloat32` speeds up the remaining float32 matrix products on recent NVIDIA GPUs. It never changes the dtype of the operands, so `--matmul_precision bfloat16` is not mixed precision.
+
 ### Measure performance
 
 These options turn off everything around the training loop, so that a run measures training alone:

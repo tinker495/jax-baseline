@@ -58,11 +58,14 @@ def resolve_maker(runner: FamilyRunner, spec: AlgoSpec, args: Namespace):
 
 
 def default_policy_kwargs(args: Namespace) -> dict[str, object]:
-    return {} if args.model is None else {"model": load_model_config(args.model)}
+    options: dict[str, object] = {"compute_dtype": args.compute_dtype}
+    if args.model is not None:
+        options["model"] = load_model_config(args.model)
+    return options
 
 
 def actor_critic_policy_kwargs(args: Namespace) -> dict[str, object]:
-    options: dict[str, object] = {}
+    options: dict[str, object] = {"compute_dtype": args.compute_dtype}
     for name, path in (("actor_model", args.actor_model), ("critic_model", args.critic_model)):
         if path is not None:
             options[name] = load_model_config(path)

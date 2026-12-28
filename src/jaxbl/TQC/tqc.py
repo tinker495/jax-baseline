@@ -28,11 +28,17 @@ class TQC(SAC):
         mixture_type="truncated",
         **kwargs,
     ):
+        if critic_num < 1:
+            raise ValueError("critic_num must be at least 1")
 
         self.n_support = n_support
         self.delta = delta
         self.critic_num = critic_num
-        self.quantile_drop = int(max(round(critic_num * n_support * quantile_drop), 1))
+        # Drop at least one quantile, but always leave one to bootstrap from.
+        pooled_quantiles = critic_num * n_support
+        self.quantile_drop = min(
+            max(round(pooled_quantiles * quantile_drop), 1), pooled_quantiles - 1
+        )
         if mixture_type not in ("truncated", "min"):
             raise ValueError(
                 f"Invalid mixture_type '{mixture_type}', expected 'truncated' or 'min'"
@@ -47,6 +53,7 @@ class TQC(SAC):
             self.action_size,
             self.n_support,
             self.policy_kwargs,
+            critic_num=self.critic_num,
         )
         (
             self.actor,

@@ -9,6 +9,7 @@ from jaxbl.math.policy_math import (
     kl_divergence_continuous,
     kl_divergence_discrete,
 )
+from jaxbl.math.returns import masked_mean
 
 
 class SPO(SurrogatePolicyGradient):
@@ -40,7 +41,7 @@ class SPO(SurrogatePolicyGradient):
             **kwargs,
         )
 
-    def _actor_loss_discrete(self, actor_params, obses, actions, old_policy, adv, key):
+    def _actor_loss_discrete(self, actor_params, obses, actions, old_policy, adv, key, valid=None):
         old_prob, old_distribution = old_policy
         log_probs, log_prob = self.get_logprob(
             self.actor(actor_params, key, obses), actions, key, out_prob=True
@@ -59,8 +60,8 @@ class SPO(SurrogatePolicyGradient):
         # SPO loss: -E{r_t(θ)·Â(s_t,a_t) - |Â(s_t,a_t)|/(2ε)·[r_t(θ) - 1]²}
         spo_term1 = ratio * adv
         spo_term2 = jnp.abs(adv) / (2 * self.ppo_eps) * jnp.square(ratio - 1)
-        actor_loss = jnp.mean(-spo_term1 + spo_term2)
-        entropy_loss = -jnp.mean(entropy_h)
+        actor_loss = masked_mean(-spo_term1 + spo_term2, valid)
+        entropy_loss = -masked_mean(entropy_h, valid)
         if self.use_entropy_adv_shaping:
             actor_objective = actor_loss
         else:
@@ -68,13 +69,18 @@ class SPO(SurrogatePolicyGradient):
         return actor_objective, {
             "loss/actor_loss": actor_loss,
             "loss/entropy_loss": entropy_loss,
-            "loss/kl_divergence": jnp.mean(
-                jax.vmap(kl_divergence_discrete)(old_distribution, log_probs)
+            "loss/kl_divergence": masked_mean(
+                jax.vmap(kl_divergence_discrete)(old_distribution, log_probs).reshape(
+                    log_prob.shape
+                ),
+                valid,
             ),
-            **policy_ratio_metrics(log_prob, old_prob, self.ppo_eps),
+            **policy_ratio_metrics(log_prob, old_prob, self.ppo_eps, valid),
         }
 
-    def _actor_loss_continuous(self, actor_params, obses, actions, old_policy, adv, key):
+    def _actor_loss_continuous(
+        self, actor_params, obses, actions, old_policy, adv, key, valid=None
+    ):
         old_prob, old_distribution = old_policy
         prob, log_prob = self.get_logprob(
             self.actor(actor_params, key, obses), actions, key, out_prob=True
@@ -98,8 +104,8 @@ class SPO(SurrogatePolicyGradient):
         # SPO loss: -E{r_t(θ)·Â(s_t,a_t) - |Â(s_t,a_t)|/(2ε)·[r_t(θ) - 1]²}
         spo_term1 = ratio * adv
         spo_term2 = jnp.abs(adv) / (2 * self.ppo_eps) * jnp.square(ratio - 1)
-        actor_loss = jnp.mean(-spo_term1 + spo_term2)
-        entropy_loss = -jnp.mean(entropy_h)
+        actor_loss = masked_mean(-spo_term1 + spo_term2, valid)
+        entropy_loss = -masked_mean(entropy_h, valid)
         if self.use_entropy_adv_shaping:
             actor_objective = actor_loss
         else:
@@ -107,9 +113,9 @@ class SPO(SurrogatePolicyGradient):
         return actor_objective, {
             "loss/actor_loss": actor_loss,
             "loss/entropy_loss": entropy_loss,
-            "loss/kl_divergence": jnp.mean(
-                kl_divergence_continuous(old_distribution, (mu, jnp.exp(log_std)))
+            "loss/kl_divergence": masked_mean(
+                kl_divergence_continuous(old_distribution, (mu, jnp.exp(log_std))), valid
             ),
-            **policy_ratio_metrics(log_prob, old_prob, self.ppo_eps),
-            **gaussian_metrics(log_std),
+            **policy_ratio_metrics(log_prob, old_prob, self.ppo_eps, valid),
+            **gaussian_metrics(log_std, valid),
         }

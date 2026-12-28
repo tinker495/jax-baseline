@@ -565,7 +565,8 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
         return _real_reset_mask(self._is_atari, terminateds, truncateds, infos)
 
     def autoreset_mask(self, terminateds, truncateds, infos):
-        return _real_reset_mask(self._is_atari, terminateds, truncateds, infos)
+        # EnvPool ignores the next action after a life loss too, not only after a game over.
+        return _autoreset_mask(terminateds, truncateds)
 
     def _reorder_info(self, infos, order):
         """Re-sort per-env info arrays into the canonical 0..N-1 layout.

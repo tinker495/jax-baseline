@@ -111,6 +111,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
         policy_kwargs,
         critic_default=MLPConfig((LayerConfig(256, "elu"),) * 2),
         allowed_embeddings=("normal",),
+        allowed_compute_dtypes=("float32",),
     )
     if not actor_kwargs["network"].layers or not critic_kwargs["network"].layers:
         raise ValueError("TD7 actor_model and critic_model require at least one hidden layer")

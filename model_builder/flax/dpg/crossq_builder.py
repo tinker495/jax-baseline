@@ -13,6 +13,7 @@ from model_builder.flax.layers import (
     network_body,
 )
 from model_builder.flax.Module import BatchReNorm, PreProcess, critic_ensemble
+from model_builder.flax.precision import dot_general_in
 from model_builder.model_config import (
     ACTIVATIONS,
     LayerConfig,
@@ -38,7 +39,10 @@ class Actor(nn.Module):
         feature = network_body(features, self.network, self.layer)
         if isinstance(self.network, ResidualConfig) and self.network.kind == "simbav2":
             mu = SimbaV2Head(
-                self.network.blocks[-1], self.action_size[0], kernel_init=clip_factorized_uniform(3)
+                self.network.blocks[-1],
+                self.action_size[0],
+                kernel_init=clip_factorized_uniform(3),
+                compute_dtype=self.network.compute_dtype,
             )(feature)
             log_std = SimbaV2Head(
                 self.network.blocks[-1],
@@ -46,6 +50,7 @@ class Actor(nn.Module):
                 use_bias=True,
                 kernel_init=clip_factorized_uniform(3),
                 bias_init=lambda key, shape, dtype: jnp.full(shape, 10.0, dtype=dtype),
+                compute_dtype=self.network.compute_dtype,
             )(feature)
         else:
             mu = self.layer(self.action_size[0], kernel_init=clip_factorized_uniform(3))(feature)
@@ -67,11 +72,15 @@ class Critic(nn.Module):
     ) -> jnp.ndarray:
         concat = jnp.concatenate([features, actions], axis=1)
         if isinstance(self.network, ResidualConfig) and self.network.kind == "simbav2":
-            return SimbaV2Head(self.network.blocks[-1], 1)(network_body(concat, self.network))
+            return SimbaV2Head(
+                self.network.blocks[-1], 1, compute_dtype=self.network.compute_dtype
+            )(network_body(concat, self.network))
         feature = BatchReNorm(use_running_average=not training)(concat)
         if isinstance(self.network, MLPConfig):
             for layer in self.network.layers:
-                feature = self.layer(layer.units)(feature)
+                feature = self.layer(
+                    layer.units, dot_general=dot_general_in(self.network.compute_dtype)
+                )(feature)
                 feature = BatchReNorm(use_running_average=not training)(feature)
                 feature = ACTIVATIONS[layer.activation](feature)
         else:
@@ -92,6 +101,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=actor_kwargs["network"].embedding_mode,
+                    compute_dtype=actor_kwargs["network"].compute_dtype,
                     role="actor",
                 )
                 self.act = Actor(action_size, **actor_kwargs)
@@ -107,6 +117,7 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
                 self.preproc = PreProcess(
                     observation_space,
                     embedding_mode=critic_kwargs["network"].embedding_mode,
+                    compute_dtype=critic_kwargs["network"].compute_dtype,
                     role="critic",
                 )
                 self.critics = critic_ensemble(Critic, 2, **critic_kwargs)

@@ -19,7 +19,7 @@ from jaxbl.core.env_protocols import (
     log_environment_metrics,
     vector_autoreset_mask,
 )
-from jaxbl.core.epoch_buffer import EpochBuffer
+from jaxbl.core.epoch_buffer import EpochBuffer, encode_transition_flags
 from jaxbl.core.eval import (
     _normalize_action_for_step,
     eval_due,
@@ -73,12 +73,15 @@ def _continuous_old_policy(policy, actions):
 
 @jax.jit
 def _device_rollout_step(state, transitions, rewards, terminateds, truncateds, autoreset):
-    """Episode stats and live-transition count for one device vector step, compiled once."""
-    transitions = transitions + jnp.count_nonzero(~state[2])
-    state, rewards, terminateds, completed = device_episode_step(
+    """Episode stats, live-transition count and flags for one device vector step, compiled once."""
+    # Read before the episode step replaces it with the mask of the next step.
+    active = ~state[2]
+    transitions = transitions + jnp.count_nonzero(active)
+    flags = encode_transition_flags(terminateds, truncateds, active)
+    state, rewards, _, completed = device_episode_step(
         state, rewards, terminateds, truncateds, autoreset
     )
-    return state, transitions, rewards, terminateds, completed
+    return state, transitions, rewards, flags, completed
 
 
 class Actor_Critic_Policy_Gradient_Family:
@@ -175,6 +178,9 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.setup_model()
             # Behavior-policy PRNG carry; drawn after model init so initial params are unchanged.
             self._action_key = next(self.key_seq)
+        # Minibatches without a valid row since the last log download, counted on the device.
+        self._no_skipped_updates = jax.device_put(np.zeros((), dtype=np.int32), self.memory_device)
+        self._skipped_updates = self._no_skipped_updates
         if self._init_setup_model:
             # Updates return arrays committed to the rollout's device. Starting committed keeps
             # the first update from changing the signature of every compiled call.
@@ -364,13 +370,22 @@ class Actor_Critic_Policy_Gradient_Family:
     def _actor_loss_discrete(self):
         raise NotImplementedError
 
-    def description(self, eval_result=None):
+    def _download_progress(self, progress, losses=()):
+        """Download ``losses``, and in the same call the updates to take off ``progress``.
+
+        The loop counts every planned minibatch, but one without a valid row makes no update.
+        """
+        losses, skipped = jax.device_get((tuple(losses), self._skipped_updates))
+        progress.update_steps -= int(skipped)
+        self._skipped_updates = self._no_skipped_updates
+        return [float(loss) for loss in losses]
+
+    def description(self, losses, eval_result=None):
         description = ""
         if eval_result is not None:
             for k, v in eval_result.items():
                 description += f"{k} : {v:8.2f}, "
 
-        losses = [float(x) for x in jax.device_get(tuple(self.lossque))]
         description += f"loss : {statistics.fmean(losses):.3f}"
 
         description += self._rollout_pbar_suffix()
@@ -498,8 +513,8 @@ class Actor_Critic_Policy_Gradient_Family:
                 actions,
                 [reward],
                 next_obs,
-                [terminated],
-                [truncated],
+                # The explicit reset above leaves no reset-only row.
+                encode_transition_flags(np.array([terminated]), np.array([truncated]), True),
                 old_policy=old_policy,
             )
             score += float(reward)
@@ -527,10 +542,12 @@ class Actor_Critic_Policy_Gradient_Family:
                 eval_result = self.eval(ctx, steps)
 
             if log_due and len(self.lossque) > 0:
-                ctx.pbar.set_description(self.description(eval_result))
+                losses = self._download_progress(ctx.progress, self.lossque)
+                ctx.pbar.set_description(self.description(losses, eval_result))
             if log_due:
                 ctx.progress.log(ctx.logger_run, steps)
         log_environment_metrics(self.env, ctx.logger_run, steps)
+        self._download_progress(ctx.progress)
         ctx.progress.log(ctx.logger_run, steps)
 
     def learn_VectorizedEnv(self, ctx):
@@ -563,9 +580,9 @@ class Actor_Critic_Policy_Gradient_Family:
         # Workers that ended an episode last step emit an autoreset dummy step
         # (action ignored, reward 0, fresh obs). On-policy rollouts have a fixed
         # per-worker length, so the dummy can't be dropped; instead flag it
-        # terminal so it contributes a zero-value target and never bridges the
-        # two episodes in the return. prev_done chains off the *real* env dones,
-        # and the same mask keeps the dummy out of the rollout episode stats.
+        # invalid, and the learner excludes it from every loss and statistic.
+        # prev_done carries over rollout boundaries, chains off the *real* env dones,
+        # and also keeps the dummy out of the rollout episode stats.
         prev_done = np.zeros(self.worker_size, dtype=bool)
 
         # Pipeline the async env between updates. At an update boundary, delay
@@ -613,7 +630,7 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.env.step(next_step_actions)
 
             if device_rollout:
-                device_state, transitions, rewards, terminateds, completed = _device_rollout_step(
+                device_state, transitions, rewards, flags, completed = _device_rollout_step(
                     device_state,
                     transitions,
                     rewards,
@@ -626,8 +643,7 @@ class Actor_Critic_Policy_Gradient_Family:
                     actions,
                     rewards,
                     next_obses,
-                    terminateds,
-                    truncateds,
+                    flags,
                     old_policy=old_policy,
                 )
                 reports.add(steps, completed)
@@ -648,19 +664,13 @@ class Actor_Critic_Policy_Gradient_Family:
                 scores[active] += rewards[active]
                 eplens[active] += 1
 
-                if prev_done.any():
-                    # Flag the dummy step terminal AND zero its reward so it is fully
-                    # inert (zero-value target, no episode bridge), independent of
-                    # whatever the env reports on the discarded autoreset step.
-                    terminateds = np.where(prev_done, True, terminateds)
-                    rewards = np.where(prev_done, np.float32(0.0), rewards)
+                flags = encode_transition_flags(terminateds, truncateds, active)
                 self.buffer.add(
                     obs,
                     actions,
                     rewards,
                     next_obses,
-                    terminateds,
-                    truncateds,
+                    flags,
                     old_policy=old_policy,
                 )
 
@@ -699,10 +709,12 @@ class Actor_Critic_Policy_Gradient_Family:
                 eval_result = self.eval(ctx, steps)
 
             if log_due and len(self.lossque) > 0:
-                ctx.pbar.set_description(self.description(eval_result))
+                losses = self._download_progress(ctx.progress, self.lossque)
+                ctx.pbar.set_description(self.description(losses, eval_result))
             if log_due:
                 ctx.progress.log(ctx.logger_run, steps)
         log_environment_metrics(self.env, ctx.logger_run, steps)
+        self._download_progress(ctx.progress)
         ctx.progress.log(ctx.logger_run, steps)
 
     def eval(self, ctx, steps):

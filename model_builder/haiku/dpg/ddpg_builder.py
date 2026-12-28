@@ -14,7 +14,7 @@ from model_builder.utils import (
 
 def _make_model_builder(observation_space, action_size, policy_kwargs, *, twin_critic):
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
-        policy_kwargs, allowed_embeddings=("normal",)
+        policy_kwargs, allowed_embeddings=("normal",), allowed_compute_dtypes=("float32",)
     )
 
     def model_builder(key=None, print_model=False):

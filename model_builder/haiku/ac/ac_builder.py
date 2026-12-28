@@ -62,7 +62,7 @@ class Critic(hk.Module):
 
 def model_builder_maker(observation_space, action_size, action_type, policy_kwargs):
     actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
-        policy_kwargs, allowed_embeddings=("normal",)
+        policy_kwargs, allowed_embeddings=("normal",), allowed_compute_dtypes=("float32",)
     )
 
     def _model_builder(key=None, print_model=False):

@@ -53,14 +53,18 @@ from audit_diagnostics import (  # noqa: E402
     observation_bytes,
     print_diagnostics,
     print_timeline,
+    reduced_compute_dtype,
 )
-from audit_trace import WINDOW, compiled_matmuls, summarize  # noqa: E402
+from audit_trace import WINDOW, compiled_convolutions, compiled_matmuls, summarize  # noqa: E402
 from jax.profiler import ProfileData, TraceAnnotation  # noqa: E402
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family  # noqa: E402
 from jaxbl.core.rollout_stats import DeviceEpisodeReports, TrainingProgress  # noqa: E402
 from jaxbl.core.sebulba import Actor  # noqa: E402
 
 # isort: on
+
+# For the audit's own reads: the tracer replaces ``jax.device_get`` and must not count them.
+_device_get = jax.device_get
 
 RUNNERS = ("qnet", "dpg", "pg", "impala", "apex_qnet", "apex_dpg")
 
@@ -255,6 +259,11 @@ class Audit:
         # The on-policy loop of a device simulator counts its env steps on the device and adds
         # them to TrainingProgress only when it logs.
         self._counts_on_device = False
+        # The agent of an on-policy loop. It counts updates that it skipped for want of a valid
+        # transition on the device, and takes them off TrainingProgress only when it logs.
+        self._on_policy_agent: Actor_Critic_Policy_Gradient_Family | None = None
+        # The latest count read from the device, and the array that held it.
+        self._pending_skips: tuple[jax.Array | None, int] = None, 0
 
         self._logged_updates = 0
         self._begin: Mark | None = None
@@ -321,6 +330,7 @@ class Audit:
 
         def audited_learn_on_policy(agent, ctx):
             self._looks_ahead = True
+            self._on_policy_agent = agent
             learn_on_policy(agent, ctx)
 
         def audited_create_actor(actor, env, policy, *args, **kwargs):
@@ -436,13 +446,15 @@ class Audit:
         requested = jax.config.values["jax_default_matmul_precision"]
         if self._options.check_precision or requested is not None:
             # The programs are gone once the run has returned.
+            modules = [
+                module
+                for program in jax.local_devices()[0].client.live_executables()
+                for module in program.hlo_modules()
+            ]
             self._matmul_precision = {
                 "requested": requested,
-                "compiled": compiled_matmuls(
-                    module
-                    for program in jax.local_devices()[0].client.live_executables()
-                    for module in program.hlo_modules()
-                ),
+                "compiled": compiled_matmuls(modules),
+                "convolutions": compiled_convolutions(modules),
             }
 
     def _open_window(self) -> None:
@@ -493,12 +505,24 @@ class Audit:
             raise RuntimeError("The run has not created its TrainingProgress")
         return self._progress
 
+    def _applied_updates(self) -> int:
+        """Updates that changed the parameters, also between two logs."""
+        updates = self._run_progress.update_steps
+        if self._on_policy_agent is None:
+            return updates
+        skipped = self._on_policy_agent._skipped_updates
+        if skipped is not self._pending_skips[0]:
+            # An array never changes. Reading each one once keeps the read before a window out of it.
+            self._pending_skips = skipped, int(_device_get(skipped))
+        return updates - self._pending_skips[1]
+
     def _mark(self) -> Mark:
         progress = self._run_progress
+        update_steps = self._applied_updates()
         return Mark(
             time.perf_counter(),
             progress.env_steps,
-            progress.update_steps,
+            update_steps,
             self._completed_steps,
             len(self._compile_events),
             {} if self._tracer is None else self._tracer.snapshot(),
@@ -725,7 +749,7 @@ def print_report(results: dict[str, Any]) -> None:
     if results["explicit_transfers"] is not None:
         _print_transfers(results["explicit_transfers"])
     if results["matmul_precision"] is not None:
-        _print_matmuls(results["matmul_precision"])
+        _print_matmuls(results["matmul_precision"], reduced_compute_dtype(results["runner_args"]))
     print_diagnostics(results)
 
 
@@ -785,14 +809,20 @@ def _print_transfers(transfers: dict[str, Any]) -> None:
         )
 
 
-def _print_matmuls(precision: dict[str, Any]) -> None:
+def _print_matmuls(precision: dict[str, Any], reduced: bool) -> None:
     requested = precision["requested"] or "JAX's default"
-    print(f"\nCompiled matrix products, requested precision {requested}")
+    layers = ", hidden layers in bfloat16" if reduced else ""
+    print(f"\nCompiled matrix products, requested precision {requested}{layers}")
     for item in precision["compiled"]:
         algorithm = "" if item["algorithm"] is None else f", {item['algorithm']}"
         print(
             f"  {item['count']:5d}  {item['lhs_dtype']} x {item['rhs_dtype']} at "
             f"{item['operand_precision']}{algorithm}  {item['function']}"
+        )
+    for item in precision["convolutions"]:
+        print(
+            f"  {item['count']:5d}  {item['lhs_dtype']} * {item['rhs_dtype']} convolution  "
+            f"{item['function']}"
         )
 
 
@@ -848,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
         "--check_precision",
         action="store_true",
         help="after training, list the operand types and precision of the compiled matrix "
-        "products; always on with --matmul_precision",
+        "products; always on with --matmul_precision and --compute_dtype bfloat16",
     )
     parser.add_argument(
         "--profile_steps",
@@ -874,7 +904,7 @@ def main(argv: list[str] | None = None) -> int:
             strict_transfers=args.strict_transfers,
             strict_compiles=args.strict_compiles,
             trace_transfers=args.trace_transfers,
-            check_precision=args.check_precision,
+            check_precision=args.check_precision or reduced_compute_dtype(runner_argv),
             window=args.profile_steps,
             profile_dir=args.profile_dir,
         )
