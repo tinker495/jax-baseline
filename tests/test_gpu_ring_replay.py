@@ -75,7 +75,7 @@ def test_completed_returns_through_wrap_and_reset(horizon, prioritized):
             queue.append((current[w], rewards[w]))
             while queue and (len(queue) == horizon or done[w]):
                 total = sum(0.5**i * reward for i, (_, reward) in enumerate(queue))
-                ready[w].append((queue[0][0], total, nxt[w], terminated[w], len(queue)))
+                ready[w].append((queue[0][0], total, nxt[w], terminated[w]))
                 queue.popleft()
             current[w] = current[w] + 100 if done[w] else nxt[w]
         if tick not in (0, 4, 18, 39, 82):
@@ -83,22 +83,21 @@ def test_completed_returns_through_wrap_and_reset(horizon, prioritized):
 
         expected = {start: row for lane in ready for start, *row in lane}
         assert len(replay) == len(expected)
+        # Use the same key on all paths. The original replay returns the final
+        # binary termination flag even when a timeout shortens the return.
+        peek = jax.device_get(replay.peek(1024))
+        _, fused = jax.device_get(fused_sample(replay.state, replay._key, 1024, 0.4))
         sample = jax.device_get(replay.sample(1024))
         starts = sample["obses"]["policy"][:, 0]
         assert set(starts) == set(expected)
-        returns, successors, flags, _ = np.array([expected[s] for s in starts]).T
+        returns, successors, flags = np.array([expected[s] for s in starts]).T
         _assert_obs(sample["obses"], starts)
         _assert_obs(sample["nxtobses"], successors)
         np.testing.assert_array_equal(sample["actions"][:, 0], starts + 2)
         np.testing.assert_array_equal(sample["rewards"][:, 0], returns)
-        np.testing.assert_array_equal(sample["terminateds"][:, 0], flags)
-        # Fused learners multiply the returned continuation by gamma**n.
-        # A timeout after k rewards must bootstrap with gamma**k, a death with zero.
-        _, fused = jax.device_get(fused_sample(replay.state, replay._key, 128, 0.4))
-        targets = [
-            (1 - expected[s][2]) * 0.5 ** expected[s][3] for s in fused["obses"]["policy"][:, 0]
-        ]
-        np.testing.assert_array_equal((1 - fused["terminateds"][:, 0]) * 0.5**horizon, targets)
+        for batch in (sample, peek, fused):
+            np.testing.assert_array_equal(batch["obses"]["policy"][:, 0], starts)
+            np.testing.assert_array_equal(batch["terminateds"][:, 0], flags)
 
 
 # Author: ksjung (tinker495). A timeout completes the pending starts but must
@@ -186,14 +185,14 @@ def test_prediction_sequences_stop_at_resets_and_newest_row(prioritized):
 # action, reward and float termination per old row. Count every new device array,
 # including the terminal reserve, unfinished rows, PRNG, masks and cursor metadata.
 @pytest.mark.parametrize(
-    "size,space,actions,old_row",
+    "size,space,actions,old_row,target_mib",
     [
-        (5_000_000, {"policy": (99,), "critic": (111,)}, 29, 1804),
-        (5_000_000, {"policy": (123,)}, 37, 1140),
-        (10_000_000, {"policy": (123,)}, 37, 1140),
+        (5_000_000, {"policy": (99,), "critic": (111,)}, 29, 1804, 4597),
+        (5_000_000, {"policy": (123,)}, 37, 1140, 3090),
+        (10_000_000, {"policy": (123,)}, 37, 1140, 6180),
     ],
 )
-def test_g1_storage_budget(size, space, actions, old_row):
+def test_g1_storage_budget(size, space, actions, old_row, target_mib):
     need = LocalReplayNeed(
         buffer_size=size,
         observation_space=space,
@@ -211,6 +210,8 @@ def test_g1_storage_budget(size, space, actions, old_row):
     arrays = jax.tree.leaves(jax.eval_shape(allocation))
     total = sum(x.size * np.dtype(x.dtype).itemsize for x in arrays)
     assert total * 5 <= size * old_row * 3
+    target_bytes = target_mib * 2**20
+    assert abs(total - target_bytes) * 20 <= target_bytes
 
 
 # Author: ksjung (tinker495). An update delayed until after eviction must not

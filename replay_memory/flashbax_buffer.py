@@ -1,6 +1,5 @@
 """Device-resident replay with per-worker observation rings and Flashbax priority trees."""
 
-from functools import partial
 from math import prod
 from typing import NamedTuple
 
@@ -84,6 +83,10 @@ def _stratified_indexes(tree, key, batch_size):
 
 class FlashbaxReplayBuffer:
     """Replay on a device that takes its transitions from the host or from the same device.
+
+    Each worker supplies a sequential trajectory. Consecutive active rows share
+    an observation slot, so obs[t+1] must equal nxtobs[t] unless row t is marked
+    terminated or truncated. Mark any discontinuity on the row before the jump.
 
     Batched insertion: ``add`` only copies host transitions into a staging block. Reading
     ``state`` first inserts the staged steps in their order, so a reader always sees every
@@ -171,9 +174,7 @@ class FlashbaxReplayBuffer:
         self._insert_ready = False
         self._add_compiled = jax.jit(self._add, donate_argnums=(0, 1))
         self._insert_compiled = jax.jit(self._insert, donate_argnums=(0, 1))
-        self._sample_compiled = jax.jit(
-            partial(self._sample, adjust_discount=False), static_argnums=(2, 3)
-        )
+        self._sample_compiled = jax.jit(self._sample, static_argnums=(2, 3))
         self._update_compiled = jax.jit(self._update_priorities, donate_argnums=(0,))
         self.clear()
 
@@ -238,6 +239,12 @@ class FlashbaxReplayBuffer:
         truncated=False,
         store_mask=None,
     ):
+        """Append one transition per active worker.
+
+        The worker's next active obs_t must equal this nxtobs_t unless terminated
+        or truncated is set. A false store_mask entry pauses the stream without
+        ending the episode.
+        """
         inputs = self._inputs(obs_t, action, reward, nxtobs_t, terminated, truncated, store_mask)
         if any(isinstance(value, jax.Array) for value in jax.tree.leaves(inputs)):
             self.state, self._pending = self._add_compiled(
@@ -344,7 +351,12 @@ class FlashbaxReplayBuffer:
         )
 
     def _insert(self, state, pending, batch, truncated, active):
-        """Append a time-major block. Inactive workers and staging padding consume no slots."""
+        """Append a time-major block, skipping inactive workers and staging padding.
+
+        Within and across blocks, a worker's next active observation overwrites
+        its previous successor slot. They must match unless the previous row
+        marked a termination or truncation, which reserves a separate slot.
+        """
         workers = jnp.arange(self.worker_size)
         terminated = batch["terminateds"][..., 0].astype(bool)
         ends = active & (terminated | truncated)
@@ -486,7 +498,7 @@ class FlashbaxReplayBuffer:
         starts = (state.write[workers] - state.pending[workers] - available) % self._times
         return starts, workers
 
-    def _sample(self, state, key, batch_size, beta, *, adjust_discount=True):
+    def _sample(self, state, key, batch_size, beta):
         key, sample_key = jax.random.split(key)
         extra = {}
         if self.priority is None:
@@ -522,11 +534,6 @@ class FlashbaxReplayBuffer:
         )
         last = (starts + steps - 1) % self._times
         terminated = state.terminated[last, workers].astype(jnp.float32)
-        if adjust_discount and self.n_step > 1 and 0 < self.gamma < 1:
-            # Fused learners multiply (1 - terminateds) by gamma**n. For an early
-            # timeout encode gamma**k in that product without adding a batch key.
-            # Public sample/peek expose the original binary termination flag.
-            terminated = 1 - (1 - terminated) * self.gamma ** (steps - self.n_step)
         return key, {
             "obses": jax.tree.map(lambda x: x[positions, workers], state.observations),
             "actions": state.actions[starts, workers],
