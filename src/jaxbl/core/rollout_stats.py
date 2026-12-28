@@ -72,6 +72,42 @@ def device_episode_step(state, rewards, terminateds, truncateds, autoreset):
     )
 
 
+class HostEpisodes:
+    """Host counterpart of :func:`device_episode_step` that records the completed episodes.
+
+    ``state`` is ``(scores, lengths, prev_done)``, as on the device.
+    """
+
+    def __init__(self, record, state):
+        """``record`` is :meth:`EpisodeTracker.record`."""
+        self._record = record
+        scores, lengths, prev_done = state
+        self.state = (
+            np.array(scores, dtype=np.float64),
+            np.array(lengths, dtype=np.int32),
+            np.array(prev_done, dtype=bool),
+        )
+
+    def step(self, steps, rewards, terminateds, truncateds, autoreset):
+        """Accumulate one vector step; return the workers whose transition was real."""
+        scores, lengths, prev_done = self.state
+        active = ~prev_done
+        done = np.logical_or(terminateds, truncateds) & active
+        scores[active] += rewards[active]
+        lengths[active] += 1
+        for idx in np.where(done)[0]:
+            self._record(
+                steps,
+                episode_reward=float(scores[idx]),
+                episode_length=int(lengths[idx]),
+                timeout=float(truncateds[idx]),
+            )
+            scores[idx] = 0.0
+            lengths[idx] = 0
+        self.state = scores, lengths, done & autoreset
+        return active
+
+
 @jax.jit
 def _stack_report_block(rows):
     return jnp.stack(rows)

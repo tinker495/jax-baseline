@@ -207,6 +207,10 @@ class CompiledVectorizedEnv(VectorizedEnv, Protocol):
     methods work again after the latter, and continue from the last compiled step.
     """
 
+    # Resets of all workers so far. As long as it stays the same, a new run continues the episodes
+    # of the last one. Other vectorized environments may provide it too.
+    reset_count: int
+
     def supports_compiled_steps(self, platform: str) -> bool:
         """Whether programs for this JAX platform can step the environment."""
         ...

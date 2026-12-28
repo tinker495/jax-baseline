@@ -11,7 +11,9 @@ references written here, never from the compiled path.
 
 from __future__ import annotations
 
+import sys
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import jax
@@ -22,17 +24,25 @@ import pytest
 from env_builder.env_builder import EnvPoolVectorizedEnv
 from env_builder.metrics import GymEnvMetrics
 from experiments.optimizers import make_optimizer_factory
+from jaxbl.A2C import base_class
 from jaxbl.A2C.a2c import A2C
+from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
 from jaxbl.core.env_protocols import (
     CompiledVectorizedEnv,
     PreparedEnvSpec,
     log_environment_metrics,
 )
 from jaxbl.core.epoch_buffer import decode_transition_flags
-from jaxbl.core.rollout_stats import TrainingProgress
+from jaxbl.core.rollout_stats import DeviceEpisodeReports, TrainingProgress
+from jaxbl.core.sebulba import Actor
 from jaxbl.PPO.ppo import PPO
 from jaxbl.SPO.spo import SPO
 from jaxbl.TPPO.tppo import TPPO
+
+SCRIPTS = Path(__file__).parents[1] / ".agents" / "skills" / "perf-audit" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import perf_audit  # noqa: E402
 
 envpool = pytest.importorskip("envpool")
 
@@ -238,12 +248,12 @@ def small_model(observation_space, action_size, action_type, policy_kwargs):
     def build(key, print_model=False):
         shapes = ((size, 8), (8, action_size[0]), (8, 1))
         shared, out, value = (
-            jax.random.normal(k, shape)
+            jax.random.normal(k, shape, dtype=jnp.float32)
             for k, shape in zip(jax.random.split(key, 3), shapes, strict=True)
         )
         params = {"shared": shared, "out": out}
         if action_type == "continuous":
-            params["log_std"] = jnp.zeros((1, action_size[0]))
+            params["log_std"] = jnp.zeros((1, action_size[0]), dtype=jnp.float32)
         return actor, critic, params, {"out": value}
 
     return build
@@ -504,8 +514,9 @@ def test_a_rollout_is_one_compiled_call_without_transfers(monkeypatch, tmp_path)
         for line in plane.lines
         for event in line.events
     ]
-    # Two for each rollout, and one for each log that stacks the episode rows.
-    assert names.count("CommonPjRtLoadedExecutable::ExecutePrepare") == 2 * 12 + 3
+    # Two for each rollout, one for each log that stacks the episode rows, and at the start the
+    # acting of steps that may be left over at the end.
+    assert names.count("CommonPjRtLoadedExecutable::ExecutePrepare") == 2 * 12 + 3 + 1
 
 
 # Policy and value share the CNN, whose features a step needs once: three convolutions for the steps
@@ -515,7 +526,7 @@ def test_acting_evaluates_the_shared_cnn_once():
 
     agent = make_agent("PPO", model=model_builder_maker)
     env_state, obs = agent.env.begin_compiled_steps(None)
-    carry = env_state, obs, agent._action_key, *agent._initial_episode_state()
+    carry = env_state, obs, agent._action_key, *agent._device_episode_state()
     program = type(agent)._compiled_rollout.lower(
         agent, agent.actor_params, agent.critic_params, carry
     )
@@ -537,24 +548,135 @@ def test_evaluation_inside_a_rollout_matches_the_step_by_step_loop():
     assert_close(params, expected_params)
 
 
-# Steps after the last whole rollout could not train, so they do not run and are not counted.
-def test_leftover_steps_do_not_run():
-    agent = make_agent("PPO", "CartPole-v1")
-    batches, _, progress = run_loop(agent, 2 * ROLLOUT + 3 * WORKERS)
-    assert len(batches) == 2
-    valid = [decode_transition_flags(batch["flags"])[2] for batch in batches]
-    assert progress.env_steps == np.sum(valid)
-    assert progress.update_steps == agent.actor_opt_state.count
+def assert_same_run(agent, twin, slots, **options):
+    """Train both agents; they must agree in everything that a run leaves behind or reports."""
+    batches, log, progress = run_loop(agent, slots, **options)
+    expected, expected_log, expected_progress = run_loop(twin, slots, **options)
+    assert len(batches) == len(expected) == slots // ROLLOUT
+    assert progress.env_steps == expected_progress.env_steps
+    assert progress.update_steps == expected_progress.update_steps
+    assert_close(learner_state(agent), learner_state(twin))
+    assert_identical(agent._action_key, twin._action_key)
+    assert_identical(agent.env.current_obs(), twin.env.current_obs())
+
+    def reported(log, *prefixes):
+        return [entry for entry in log if entry[0].startswith(prefixes)]
+
+    prefixes = "rollout/episode", "rollout/timeout", "eval/"
+    actual, reference = reported(log, *prefixes), reported(expected_log, *prefixes)
+    assert sorted((n, s) for n, _, s in actual) == sorted((n, s) for n, _, s in reference)
+    for (_, value, _), (_, other, _) in zip(sorted(actual), sorted(reference), strict=True):
+        assert value == pytest.approx(other, rel=1e-4, abs=1e-4)
+    return progress, log
 
 
-# A second run continues from the environment that the first one left.
-def test_training_continues_across_runs():
-    agent = make_agent("PPO", "CartPole-v1")
-    first, *_ = run_loop(agent, ROLLOUT)
-    last = agent.env.current_obs()["unified_obs"]
-    second, *_ = run_loop(agent, ROLLOUT)
-    assert_identical(second[0]["obses"]["unified_obs"][:, 0], last)
-    assert (first[0]["obses"]["unified_obs"][:, 0] != last).any()
+# Steps after the last whole rollout cannot train, but they are part of the requested run: they move
+# the simulator and count as env steps and episodes, also when there is no whole rollout at all.
+@pytest.mark.parametrize("slots", [248, 120])
+@pytest.mark.parametrize("env_id", [BREAKOUT, "Pendulum-v1"])
+def test_leftover_steps_match_the_step_by_step_loop(env_id, slots, horizon):
+    horizon(12)
+    agent, twin = (make_agent("PPO", env_id, compiled=compiled) for compiled in (True, False))
+    progress, log = assert_same_run(agent, twin, slots, eval_freq=5 * WORKERS, log_interval=WORKERS)
+    # The time limit alone gives 12 real steps and a reset; a lost life ends an episode earlier.
+    steps = slots // WORKERS
+    if env_id == "Pendulum-v1":
+        assert progress.env_steps == slots - WORKERS * (steps // 13)
+    assert {"rollout/episode_length", "eval/episode_length"} <= {name for name, *_ in log}
+    assert progress.update_steps == agent.actor_opt_state.count == 4 * (slots // ROLLOUT)
+
+
+# The program for leftover steps is compiled at the start: a compile at the end of training would
+# count as a late one.
+def test_leftover_steps_compile_nothing_at_the_end(monkeypatch):
+    agent = make_agent("PPO", "Pendulum-v1")
+    events = []
+
+    def on_compile(event, seconds, **metadata):
+        if event == "/jax/core/compile/backend_compile_duration":
+            events.append(metadata["fun_name"])
+
+    rollout = agent._compiled_rollout
+    monkeypatch.setattr(
+        agent, "_compiled_rollout", lambda *args: (events.append("rollout"), rollout(*args))[1]
+    )
+    leftover = agent._step_without_training
+    monkeypatch.setattr(
+        agent, "_step_without_training", lambda *a: (events.append("leftover"), leftover(*a))[1]
+    )
+    jax.monitoring.register_event_duration_secs_listener(on_compile)
+    try:
+        run_loop(agent, 4 * ROLLOUT + 3 * WORKERS)
+    finally:
+        jax.monitoring.unregister_event_duration_listener(on_compile)
+    assert events[-1] == "leftover"
+    assert any("_sample_actions" in name for name in events[: events.index("rollout")])
+
+
+# --- Consecutive runs ---------------------------------------------------------------------------
+
+
+# The environment goes on where the last run left it, so splitting a run changes nothing. With a
+# limit of 16 steps, every episode ends with a rollout, and the first row of the next one only
+# resets: of 32 steps per worker, 31 are real.
+@pytest.mark.parametrize("compiled", [True, False])
+@pytest.mark.parametrize("algo", ["A2C", "PPO"])
+def test_two_runs_equal_one_run_of_both_lengths(algo, compiled, horizon):
+    horizon(STEPS)
+    whole, split = (make_agent(algo, compiled=compiled) for _ in range(2))
+    # Without logs, all updates run the same program, so even rounding agrees.
+    batches, _, progress = run_loop(whole, 2 * ROLLOUT, log_interval=10**9)
+    first, _, first_progress = run_loop(split, ROLLOUT, log_interval=10**9)
+    second, _, second_progress = run_loop(split, ROLLOUT, log_interval=10**9)
+
+    assert progress.env_steps == 248
+    assert (first_progress.env_steps, second_progress.env_steps) == (128, 120)
+    assert not decode_transition_flags(second[0]["flags"])[2][:, 0].any()
+    assert_identical(first + second, batches)
+    assert_identical(learner_state(split), learner_state(whole))
+    assert_identical(split.env.current_obs(), whole.env.current_obs())
+
+
+# An episode that spans two runs is reported whole. The split may also fall into leftover steps.
+@pytest.mark.parametrize("slots", [ROLLOUT, ROLLOUT + 3 * WORKERS])
+def test_an_episode_across_two_runs_keeps_its_length(slots, horizon):
+    horizon(30)
+    agent = make_agent("PPO", "Pendulum-v1")
+    _, log, _ = run_loop(agent, slots, log_interval=WORKERS)
+    assert not [name for name, *_ in log if name.startswith("rollout/episode")]
+    _, log, _ = run_loop(agent, ROLLOUT, log_interval=WORKERS)
+    assert {value for name, value, _ in log if name == "rollout/episode_length"} == {30.0}
+
+
+# A reset starts new episodes: no row of the next run only resets, and no score carries over.
+@pytest.mark.parametrize("compiled", [True, False])
+def test_a_reset_between_runs_starts_new_episodes(compiled, horizon):
+    horizon(STEPS)
+    agent = make_agent("PPO", "Pendulum-v1", compiled=compiled)
+    run_loop(agent, ROLLOUT)
+    agent.env.reset()
+    batches, log, progress = run_loop(agent, ROLLOUT, log_interval=WORKERS)
+    assert decode_transition_flags(batches[0]["flags"])[2].all()
+    assert progress.env_steps == ROLLOUT
+    assert {value for name, value, _ in log if name == "rollout/episode_length"} == {16.0}
+
+
+# --- Choice of the loop -------------------------------------------------------------------------
+
+
+# "cpu" asks for rollouts in host memory, which a compiled rollout does not have.
+@pytest.mark.parametrize("backend, compiled", [("auto", True), ("gpu", True), ("cpu", False)])
+def test_an_explicit_cpu_memory_backend_steps_from_the_host(backend, compiled, monkeypatch):
+    if backend == "gpu":
+        # Stand in for the GPU; a compiled rollout does not use the buffer.
+        device = jax.devices("cpu")[0]
+        monkeypatch.setattr(base_class, "select_replay_device", lambda *_, **__: device)
+        monkeypatch.setattr(base_class, "EpochBuffer", lambda *_, **__: None)
+    agent = make_agent("PPO", "CartPole-v1", memory_backend=backend)
+    assert agent.memory_backend == ("gpu" if backend == "gpu" else "cpu")
+    batches, _, progress = run_loop(agent, 2 * ROLLOUT)
+    assert [batch["nxtobses"] is None for batch in batches] == [compiled] * 2
+    assert progress.update_steps == agent.actor_opt_state.count == 8
 
 
 # Running observation statistics change with every step, so this option keeps the other loop.
@@ -564,3 +686,105 @@ def test_observation_normalization_keeps_the_step_by_step_loop():
     batches, _, progress = run_loop(agent, 2 * ROLLOUT)
     assert len(batches) == 2 and batches[0]["nxtobses"] is not None
     assert progress.env_steps > 0
+
+
+# --- 64-bit mode --------------------------------------------------------------------------------
+
+
+# With 64-bit types enabled, a count without an explicit type becomes int64 and no longer fits the
+# carry of the scan.
+@pytest.mark.parametrize("algo, env_id", [("A2C", "CartPole-v1"), ("PPO", "Pendulum-v1")])
+def test_compiled_rollouts_run_with_x64_enabled(algo, env_id, horizon):
+    horizon(12)
+    with jax.enable_x64(True):
+        agent, twin = (make_agent(algo, env_id, compiled=compiled) for compiled in (True, False))
+        assert_same_run(agent, twin, 2 * ROLLOUT)
+
+
+# --- Performance audit --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def audited_run(monkeypatch, tmp_path):
+    """Train under the audit's own hooks with a profiled window; they are gone after the test."""
+    for owner, name in (
+        (perf_audit._run, "_build_agent"),
+        (perf_audit._run, "make_progress"),
+        (TrainingProgress, "__init__"),
+        (TrainingProgress, "log"),
+        (DeviceEpisodeReports, "flush"),
+        (Actor, "__init__"),
+        (Actor_Critic_Policy_Gradient_Family, "learn_VectorizedEnv"),
+    ):
+        # Records the original, which the teardown puts back over the hook.
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    installed = []
+
+    def run(agent, slots, window):
+        audit = perf_audit.Audit(
+            perf_audit.Options(
+                strict_transfers=False,
+                strict_compiles=False,
+                trace_transfers=True,
+                check_precision=False,
+                window=window,
+                profile_dir=tmp_path,
+            )
+        )
+        audit.install()
+        installed.append(audit)
+        ctx = SimpleNamespace(
+            pbar=perf_audit._run.make_progress(0, slots, WORKERS),
+            logger_run=SimpleNamespace(log_metric=lambda *_: None),
+            # Logs after rollouts 4, 7, 10, ...: every third one.
+            log_interval=3 * ROLLOUT,
+            eval_freq=None,
+            progress=TrainingProgress(),
+        )
+        with audit._traced_transfers():
+            agent.run_training_loop(ctx)
+        return audit.report()[0], ctx.progress
+
+    yield run
+    for audit in installed:
+        jax.monitoring.unregister_event_duration_listener(audit._on_compile)
+        jax.monitoring.unregister_event_listener(audit._on_event)
+
+
+# A rollout runs at once, so a window covers every rollout that it touches, and it counts the real
+# transitions, which the loop itself downloads only when it logs. With a limit of 16 steps, a worker
+# spends every 17th step on a reset.
+@pytest.mark.parametrize(
+    "window, covered",
+    [
+        ((256, 320), (256, 384)),
+        ((256, 384), (256, 384)),
+        ((300, 310), (256, 384)),
+        # Beyond a log, inside the steady state, which starts after rollout 7.
+        ((1200, 1300), (1152, 1408)),
+        # The leftover steps run one by one.
+        ((1552, 1560), (1536, 1560)),
+    ],
+)
+def test_performance_audit_counts_whole_rollouts(window, covered, audited_run, horizon):
+    horizon(STEPS)
+    agent = make_agent("PPO", "Pendulum-v1")
+    report, progress = audited_run(agent, 1560, window)
+
+    def real(start, end):
+        return WORKERS * sum(step % 17 != 16 for step in range(start // WORKERS, end // WORKERS))
+
+    profile, steady = report["profile"], report["steady_state"]
+    rollouts = (covered[1] - covered[0]) // ROLLOUT
+    assert profile["requested_steps"] == list(window)
+    assert profile["steps"] == list(covered)
+    assert not profile["cut_short"]
+    assert profile["env_steps"] == report["explicit_transfers"]["env_steps"] == real(*covered)
+    assert profile["update_steps"] == 4 * rollouts
+    if covered == (256, 384):
+        assert profile["env_steps"] == 120 and profile["dispatches"] == 2
+    assert progress.env_steps == real(0, 1560)
+    start = 7 * ROLLOUT
+    inside = covered[0] >= start
+    assert steady["env_steps"] == real(start, 1560) - inside * real(*covered)
+    assert steady["update_steps"] == 4 * (12 - 7) - inside * 4 * rollouts

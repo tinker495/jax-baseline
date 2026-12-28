@@ -475,6 +475,7 @@ class EnvPoolVectorizedEnv(CompiledVectorizedEnv):
         self._all_env_ids = np.arange(worker_num, dtype=np.int32)
         self._awaiting_recv = False
         self._xla: tuple[Any, ...] | None = None
+        self.reset_count = 0
 
         self.reset()
 
@@ -506,6 +507,7 @@ class EnvPoolVectorizedEnv(CompiledVectorizedEnv):
             raise RuntimeError("reset() called while a step is in flight")
         if seed is not None:
             raise ValueError("EnvPool seeds are fixed at construction; recreate the env to reseed")
+        self.reset_count += 1
         self.env.async_reset()
         raw_obs, _, _, _, info = self.env.recv()
         order = np.argsort(info["env_id"])
