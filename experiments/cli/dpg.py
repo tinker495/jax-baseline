@@ -219,8 +219,7 @@ ALGOS = {
         TQC,
         "tqc",
         lambda a: {
-            **_common(a),
-            "target_network_update_tau": a.target_update_tau,
+            **_sac(a),
             "ent_coef": a.ent_coef if a.ent_coef is not None else "auto",
             "quantile_drop": a.quantile_drop,
             "n_support": a.n_support,
