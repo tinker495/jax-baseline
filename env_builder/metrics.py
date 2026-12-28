@@ -108,6 +108,22 @@ class EnvMetrics:
         self._weights.clear()
 
 
+def track_games(state: Any, rewards: jax.Array, done: jax.Array, game_over: jax.Array) -> Any:
+    """Compiled counterpart of ``GymEnvMetrics.log`` for the unclipped returns of whole games.
+
+    ``state`` comes from :meth:`GymEnvMetrics.device_state`.
+    """
+    returns, resetting, totals, games = state
+    returns = returns + jnp.where(resetting, 0, rewards)
+    finished = game_over & ~resetting
+    return (
+        jnp.where(finished, 0, returns),
+        done & ~resetting,
+        totals + jnp.where(finished, returns, 0),
+        games + finished,
+    )
+
+
 class GymEnvMetrics:
     """Unclipped game returns and explicit ``info['log']`` diagnostics.
 
@@ -149,6 +165,27 @@ class GymEnvMetrics:
         self._present.fill(False)
         self._autoreset.fill(False)
         self._pending = None
+
+    def device_state(self) -> tuple[np.ndarray, ...]:
+        """Per worker: return of the running game, whether the next step only resets the worker,
+        and the summed return and the number of the games that finish in :func:`track_games`."""
+        return (
+            self._returns.astype(np.float32),
+            self._autoreset.copy(),
+            np.zeros(self._workers, dtype=np.float32),
+            np.zeros(self._workers, dtype=np.int32),
+        )
+
+    def load_device_state(self, state: tuple[np.ndarray, ...]) -> None:
+        """Continue from the state that :func:`track_games` returned last."""
+        returns, resetting, totals, games = state
+        self._returns[:] = returns
+        self._autoreset[:] = resetting
+        for suffix, members in self._groups.items():
+            count = int(games[members].sum())
+            if count:
+                mean = totals[members].sum(dtype=np.float64) / count
+                self._metrics.add({f"original_reward{suffix}": mean}, weight=count)
 
     def _vector(self, value: Any, dtype: Any) -> np.ndarray:
         array = np.asarray(value, dtype=dtype)

@@ -15,6 +15,7 @@ from jaxbl.core.checkpoint_state import ACCheckpointState
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
 from jaxbl.core.env_info import get_local_env_info, infer_action_meta
 from jaxbl.core.env_protocols import (
+    CompiledVectorizedEnv,
     batch_observation,
     log_environment_metrics,
     vector_autoreset_mask,
@@ -279,7 +280,8 @@ class Actor_Critic_Policy_Gradient_Family:
     def setup_model(self):
         pass
 
-    def train_step(self, steps, logger_run=None, log_interval=None):
+    def train_step(self, steps, logger_run=None, log_interval=None, batch=None):
+        """Update from ``batch``, or from the rollout in ``self.buffer`` without one."""
         raise NotImplementedError
 
     def _metrics_due(self, steps, logger_run, log_interval):
@@ -334,6 +336,57 @@ class Actor_Critic_Policy_Gradient_Family:
             old_policy = _continuous_old_policy(policy, actions)
             step_actions = self.conv_action(actions)
         return actions, step_actions, old_policy if self._store_old_policy else None, key
+
+    def _evaluate(self, critic_params, actor_params, key, obses, nxtobses):
+        """Values of a rollout's normalized observations and of their raw successors."""
+        critic = jax.vmap(self.critic, in_axes=(None, None, None, 0))
+        return (
+            critic(critic_params, actor_params, key, obses),
+            critic(critic_params, actor_params, key, convert_normalized_obs(nxtobses)),
+        )
+
+    @jax.jit(static_argnums=0)
+    def _compiled_rollout(self, actor_params, critic_params, carry):
+        """Act and step the environment ``batch_size`` times.
+
+        Returns the carry, the worker-major batch of the learner and the episode rows. Policy and
+        value read each observation once. The next action's observation is the successor of a
+        transition, also after a timeout, so its value serves as the bootstrap and the batch needs
+        no successor observations.
+        """
+
+        def value(obs):
+            return self.critic(critic_params, actor_params, None, convert_normalized_obs(obs))
+
+        def step(carry, _):
+            env_state, obs, key, episode_state, transitions = carry
+            actions, step_actions, old_policy, key = self._sample_actions(actor_params, obs, key)
+            env_state, result = self.env.compiled_step(env_state, step_actions)
+            episode_state, transitions, rewards, flags, completed = _device_rollout_step(
+                episode_state,
+                transitions,
+                result.rewards,
+                result.terminateds,
+                result.truncateds,
+                result.autoreset,
+            )
+            batch = {
+                "obses": obs,
+                "actions": actions,
+                "rewards": rewards,
+                "nxtobses": None,
+                "flags": flags,
+                "values": value(obs),
+            }
+            if old_policy is not None:
+                batch["old_policy"] = old_policy
+            carry = env_state, result.next_obs, key, episode_state, transitions
+            return carry, (batch, completed)
+
+        carry, (batch, completed) = jax.lax.scan(step, carry, None, length=self.batch_size)
+        values = batch["values"]
+        batch["values"] = values, jnp.concatenate((values[1:], value(carry[1])[None]))
+        return carry, jax.tree.map(lambda x: jnp.swapaxes(x, 0, 1), batch), completed
 
     def _policy_actions(self, obs):
         """Deterministic env-ready actions for evaluation and testing.
@@ -550,7 +603,88 @@ class Actor_Critic_Policy_Gradient_Family:
         self._download_progress(ctx.progress)
         ctx.progress.log(ctx.logger_run, steps)
 
+    def _initial_episode_state(self):
+        """Zeroed device state of ``device_episode_step``, and the zero of the transition count."""
+        return jax.device_put(
+            (
+                (
+                    np.zeros(self.worker_size, dtype=np.float32),
+                    np.zeros(self.worker_size, dtype=np.int32),
+                    np.zeros(self.worker_size, dtype=bool),
+                ),
+                np.zeros((), dtype=np.int32),
+            ),
+            self.memory_device,
+        )
+
+    def _learn_compiled_rollouts(self, ctx):
+        """``learn_VectorizedEnv`` with one compiled call for each whole rollout.
+
+        A rollout runs at its last step, right before its update, and logs follow whole rollouts.
+        Steps left over after the last whole rollout could not train and do not run.
+        """
+        self.rollout_tracker = EpisodeTracker(ctx.logger_run.log_metric, ctx.log_interval)
+        self.lossque = deque(maxlen=10)
+        reports = DeviceEpisodeReports(
+            self.rollout_tracker.record,
+            self.worker_size,
+            ctx.log_interval,
+            self.memory_device,
+            rollout_steps=self.batch_size,
+        )
+        episode_state, no_transitions = self._initial_episode_state()
+        transitions = no_transitions
+        env_state, obs = self.env.begin_compiled_steps(self.memory_device)
+        eval_result = None
+        last_log_step = 0
+        end = object()
+        for steps, next_step in pairwise(chain(ctx.pbar, (end,))):
+            train_due = (steps + self.worker_size) % (self.batch_size * self.worker_size) == 0
+            if train_due:
+                carry = env_state, obs, self._action_key, episode_state, transitions
+                carry, batch, completed = self._compiled_rollout(
+                    self.actor_params, self.critic_params, carry
+                )
+                env_state, obs, self._action_key, episode_state, transitions = carry
+                first_step = steps - (self.batch_size - 1) * self.worker_size
+                reports.add(np.arange(first_step, steps + 1, self.worker_size), completed)
+                loss = self.train_step(
+                    steps, logger_run=ctx.logger_run, log_interval=ctx.log_interval, batch=batch
+                )
+                # Free the frames before the next rollout allocates its own.
+                del batch
+                ctx.progress.update_steps += self._optimizer_updates_per_train_step()
+                self.lossque.append(loss)
+
+            # Before the last step of a rollout, the policy is still the one that acts in it.
+            if eval_due(steps, ctx.eval_freq):
+                eval_result = self.eval(ctx, steps)
+
+            log_due = train_due and steps - last_log_step >= ctx.log_interval
+            if log_due or next_step is end:
+                last_log_step = steps
+                # One download for the episodes and everything that the environment measured.
+                count, env_state = reports.flush((transitions, env_state))
+                ctx.progress.env_steps += int(count)
+                transitions = no_transitions
+                self.env.end_compiled_steps(env_state, obs)
+                log_environment_metrics(self.env, ctx.logger_run, steps)
+                losses = self._download_progress(ctx.progress, self.lossque)
+                if losses:
+                    ctx.pbar.set_description(self.description(losses, eval_result))
+                ctx.progress.log(ctx.logger_run, steps)
+                if next_step is not end:
+                    env_state, obs = self.env.begin_compiled_steps(self.memory_device)
+
     def learn_VectorizedEnv(self, ctx):
+        # Running observation statistics change with every step, so they need the loop below.
+        if (
+            self.obs_rms is None
+            and isinstance(self.env, CompiledVectorizedEnv)
+            and self.env.supports_compiled_steps(self._action_key.device.platform)
+        ):
+            self._learn_compiled_rollouts(ctx)
+            return
         self.rollout_tracker = EpisodeTracker(ctx.logger_run.log_metric, ctx.log_interval)
         raw_obs = self.env.current_obs()
         device_rollout = self.memory_backend == "gpu" and isinstance(
@@ -558,17 +692,7 @@ class Actor_Critic_Policy_Gradient_Family:
         )
         if device_rollout:
             # Episode state and the live-transition count stay on device between log downloads.
-            device_state, no_transitions = jax.device_put(
-                (
-                    (
-                        np.zeros(self.worker_size, dtype=np.float32),
-                        np.zeros(self.worker_size, dtype=np.int32),
-                        np.zeros(self.worker_size, dtype=bool),
-                    ),
-                    np.zeros((), dtype=np.int32),
-                ),
-                self.memory_device,
-            )
+            device_state, no_transitions = self._initial_episode_state()
             transitions = no_transitions
             reports = DeviceEpisodeReports(
                 self.rollout_tracker.record, self.worker_size, ctx.log_interval, self.memory_device

@@ -12,9 +12,11 @@ write their own measurements. It reuses the shared
 average their episodes in :class:`jaxbl.core.sebulba.RolloutMetrics` instead.
 """
 
+import math
 import statistics
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import islice
 from time import perf_counter
 
 import jax
@@ -83,12 +85,16 @@ class DeviceEpisodeReports:
     compile a new program for every length.
     """
 
-    def __init__(self, record, worker_size, log_interval, device):
-        """``record`` is :meth:`EpisodeTracker.record`."""
+    def __init__(self, record, worker_size, log_interval, device, rollout_steps=None):
+        """``record`` is :meth:`EpisodeTracker.record`.
+
+        With ``rollout_steps``, each :meth:`add` takes the rows of that many steps, stacked.
+        """
         self._record = record
         # One block holds the steps of a log interval, unless that would waste device memory.
-        self._block = min(256, log_interval // worker_size + 2)
-        self._padding = jax.device_put(np.zeros((worker_size, 4), dtype=np.float32), device)
+        self._block = math.ceil(min(256, log_interval // worker_size + 2) / (rollout_steps or 1))
+        shape = (worker_size, 4) if rollout_steps is None else (rollout_steps, worker_size, 4)
+        self._padding = jax.device_put(np.zeros(shape, dtype=np.float32), device)
         self._steps = []
         self._rows = []
 
@@ -108,11 +114,14 @@ class DeviceEpisodeReports:
                 extra,
             )
         )
-        for start, block in zip(range(0, len(padded), self._block), blocks, strict=True):
-            for time_idx, worker_idx in np.argwhere(block[..., 0]):
-                _, reward, length, timeout = block[time_idx, worker_idx]
+        steps = iter(np.ravel(self._steps).tolist())
+        for block in blocks:
+            rows = block.reshape(-1, *block.shape[-2:])
+            row_steps = list(islice(steps, len(rows)))
+            for time_idx, worker_idx in np.argwhere(rows[..., 0]):
+                _, reward, length, timeout = rows[time_idx, worker_idx]
                 self._record(
-                    self._steps[start + time_idx],
+                    row_steps[time_idx],
                     episode_reward=float(reward),
                     episode_length=int(length),
                     timeout=float(timeout),

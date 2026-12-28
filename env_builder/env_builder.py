@@ -1,4 +1,5 @@
 import random
+import sys
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -7,6 +8,8 @@ from importlib.util import find_spec
 from typing import Any, Literal
 
 import gymnasium as gym
+import jax
+import jax.numpy as jnp
 import numpy as np
 from gymnasium import spaces
 from gymnasium.vector.utils import concatenate, iterate
@@ -14,7 +17,7 @@ from gymnasium.wrappers.utils import rescale_box
 
 from env_builder.backends import ENV_BACKENDS, TORCH_BACKENDS
 from env_builder.gym_rendering import GymRenderingWrapper
-from env_builder.metrics import GymEnvMetrics, GymLoggingWrapper
+from env_builder.metrics import GymEnvMetrics, GymLoggingWrapper, track_games
 from env_builder.observations import (
     flatten_observation_space,
     normalize_observation,
@@ -22,6 +25,8 @@ from env_builder.observations import (
 )
 from env_builder.seeding import seed_env
 from jaxbl.core.env_protocols import (
+    CompiledStep,
+    CompiledVectorizedEnv,
     Env,
     EnvInfo,
     EnvironmentMetadata,
@@ -358,7 +363,7 @@ def _is_envpool_supported(env_name: str) -> bool:
         return False
 
 
-class EnvPoolVectorizedEnv(VectorizedEnv):
+class EnvPoolVectorizedEnv(CompiledVectorizedEnv):
     """High-performance vectorized environment using EnvPool.
 
     EnvPool steps all environments in C++ threads instead of one Python process each.
@@ -367,6 +372,7 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
     - Auto-reset: Environments automatically reset when done
     - Synchronous API: Compatible with existing training loops
     - High performance: Up to 1M FPS for Atari, 3M FPS for MuJoCo
+    - Compiled steps: EnvPool's XLA binding runs whole rollouts inside one JAX program
     """
 
     def __init__(
@@ -468,6 +474,7 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
         # the training loop indexes by (scores, prev_done, replay rows).
         self._all_env_ids = np.arange(worker_num, dtype=np.int32)
         self._awaiting_recv = False
+        self._xla: tuple[Any, ...] | None = None
 
         self.reset()
 
@@ -482,6 +489,8 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
         return self.env_info
 
     def current_obs(self):
+        # Compiled steps leave it on their device.
+        self.obs = jax.device_get(self.obs)
         return self.obs
 
     def render(self):
@@ -550,6 +559,45 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
 
         return next_obs, rewards, terminateds, truncateds, infos
 
+    def supports_compiled_steps(self, platform):
+        # With one player per environment, a synchronous pool (batch_size == num_envs) returns its
+        # results in the order of the actions, so ``compiled_step`` need not sort them by env_id.
+        return (
+            sys.platform == "linux"
+            and platform in ("cpu", "gpu")
+            and self.env.config.get("max_num_players", 1) == 1
+        )
+
+    def begin_compiled_steps(self, device):
+        if self._awaiting_recv:
+            raise RuntimeError("begin_compiled_steps() called while a step is in flight")
+        if self._xla is None:
+            self._xla = self.env.xla()
+        games = self._metrics.device_state() if self._is_atari else None
+        return jax.device_put(((self._xla[0], games), self.obs), device)
+
+    def compiled_step(self, state, actions):
+        handle, games = state
+        *_, step = self._xla
+        handle, (obs, rewards, terminateds, truncateds, infos) = step(
+            handle, self.action_conv(actions)
+        )
+        # Every episode end is followed by a step that only resets, as in ``autoreset_mask``.
+        autoreset = terminateds | truncateds
+        if self._is_atari:
+            # As in ``real_reset_mask``: a life loss ends an episode, but not the game.
+            game_over = truncateds | (terminateds & (infos["lives"] == 0))
+            games = track_games(games, infos["reward"], autoreset, game_over)
+        obs = self._process_observations(obs, None, array_converter=jnp.asarray)
+        return (handle, games), CompiledStep(obs, rewards, terminateds, truncateds, autoreset)
+
+    def end_compiled_steps(self, state, obs):
+        # Reading the state also waits until the environments are idle.
+        _, games = jax.device_get(state)
+        if games is not None:
+            self._metrics.load_device_state(games)
+        self.obs = obs
+
     def log_metrics(
         self,
         logger: MetricLogger,
@@ -590,14 +638,14 @@ class EnvPoolVectorizedEnv(VectorizedEnv):
         """Close the environment."""
         self.env.close()
 
-    def _process_observations(self, obs, order):
+    def _process_observations(self, obs, order, **options):
         """Convert EnvPool outputs to channel-last format expected by models."""
-        normalized = normalize_observation(obs, self._observation_key)
+        normalized = normalize_observation(obs, self._observation_key, **options)
         if order is not None:
             normalized = {key: value[order] for key, value in normalized.items()}
         if self._is_atari:
             normalized = {
-                key: np.transpose(value, (0, 2, 3, 1)) if value.ndim == 4 else value
+                key: value.transpose(0, 2, 3, 1) if value.ndim == 4 else value
                 for key, value in normalized.items()
             }
         return normalized

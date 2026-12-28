@@ -31,8 +31,9 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         self._get_actions = jax.jit(self._get_actions)
         self._train_step = jax.jit(self._train_step, static_argnames="diagnostics")
 
-    def train_step(self, steps, logger_run=None, log_interval=None):
+    def train_step(self, steps, logger_run=None, log_interval=None, batch=None):
         diagnostics = self._metrics_due(steps, logger_run, log_interval)
+        batch = self.buffer.get_buffer() if batch is None else batch
         (
             self.actor_params,
             self.critic_params,
@@ -48,7 +49,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             None,
             self._skipped_updates,
             diagnostics=diagnostics,
-            **jax.device_put(self.buffer.get_buffer(), self.memory_device),
+            **jax.device_put(batch, self.memory_device),
         )
         if diagnostics:
             self._log_train_metrics(metrics, steps, logger_run)
@@ -67,21 +68,20 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         rewards,
         nxtobses,
         flags,
+        values=None,
         *,
         diagnostics,
     ):
         old_state = (actor_params, critic_params, actor_opt_state, critic_opt_state)
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        obses, actions, rewards, nxtobses = clear_invalid_rows(
-            valid, (obses, actions, rewards, nxtobses)
+        obses, actions, rewards, nxtobses, values = clear_invalid_rows(
+            valid, (obses, actions, rewards, nxtobses, values)
         )
         obses = convert_normalized_obs(obses)
-        nxtobses = convert_normalized_obs(nxtobses)
-        value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
-            critic_params, actor_params, key, obses
-        )
-        next_value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
-            critic_params, actor_params, key, nxtobses
+        value, next_value = (
+            self._evaluate(critic_params, actor_params, key, obses, nxtobses)
+            if values is None
+            else values
         )
         targets = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, None, 0))(
             rewards, terminateds, truncateds, next_value, self.gamma, valid
