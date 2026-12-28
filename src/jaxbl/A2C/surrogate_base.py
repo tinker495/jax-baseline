@@ -5,12 +5,14 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
+from jaxbl.core.epoch_buffer import clear_invalid_rows, decode_transition_flags
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import rollout_metrics
-from jaxbl.math.param_updates import add_shared_critic_grad
+from jaxbl.math.param_updates import add_shared_critic_grad, select_update
 from jaxbl.math.returns import (
     get_gaes,
+    masked_mean,
     normalize_advantage,
     validate_advantage_normalize_scope,
 )
@@ -107,6 +109,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             self.actor_opt_state,
             self.critic_opt_state,
             self._train_key,
+            self._skipped_updates,
             metrics,
         ) = self._train_step(
             self.actor_params,
@@ -114,6 +117,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             self.actor_opt_state,
             self.critic_opt_state,
             self._train_key,
+            self._skipped_updates,
             diagnostics=diagnostics,
             **jax.device_put(self.buffer.get_buffer(), self.memory_device),
         )
@@ -130,10 +134,13 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         actions,
         rewards,
         nxtobses,
-        terminateds,
-        truncateds,
+        flags,
         old_policy,
     ):
+        terminateds, truncateds, valid = decode_transition_flags(flags)
+        obses, actions, rewards, nxtobses, old_policy = clear_invalid_rows(
+            valid, (obses, actions, rewards, nxtobses, old_policy)
+        )
         obses = convert_normalized_obs(obses)
         nxtobses = convert_normalized_obs(nxtobses)
         value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
@@ -146,19 +153,20 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         if self.action_type == "continuous":
             old_mu, old_log_std = old_distribution
             old_distribution = (old_mu, jnp.exp(old_log_std))
-        adv = jax.vmap(get_gaes, in_axes=(0, 0, 0, 0, 0, None, None))(
-            rewards, terminateds, truncateds, value, next_value, self.gamma, self.lamda
+        adv = jax.vmap(get_gaes, in_axes=(0, 0, 0, 0, 0, None, None, 0))(
+            rewards, terminateds, truncateds, value, next_value, self.gamma, self.lamda, valid
         )
         obses = {key: jnp.vstack(value) for key, value in obses.items()}
         actions = jnp.vstack(actions)
         value = jnp.vstack(value)
         old_policy = (jnp.vstack(pi_prob), jax.tree.map(jnp.vstack, old_distribution))
         adv = jnp.vstack(adv)
+        valid = valid.reshape(-1, 1)
         targets = value + adv
-        metrics = rollout_metrics(value, targets, adv)
+        metrics = rollout_metrics(value, targets, adv, valid)
         if self.gae_normalize and self.gae_normalize_scope == "batch":
-            adv = normalize_advantage(adv)
-        return obses, actions, value, targets, old_policy, adv, metrics
+            adv = normalize_advantage(adv, valid)
+        return obses, actions, value, targets, old_policy, adv, valid, metrics
 
     def _train_step(
         self,
@@ -167,17 +175,17 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         actor_opt_state,
         critic_opt_state,
         key,
+        skipped_updates,
         obses,
         actions,
         rewards,
         nxtobses,
-        terminateds,
-        truncateds,
+        flags,
         old_policy,
         *,
         diagnostics,
     ):
-        obses, actions, old_values, targets, old_policy, adv, metrics = self._preprocess(
+        obses, actions, old_values, targets, old_policy, adv, valid, metrics = self._preprocess(
             actor_params,
             critic_params,
             key,
@@ -185,8 +193,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             actions,
             rewards,
             nxtobses,
-            terminateds,
-            truncateds,
+            flags,
             old_policy,
         )
 
@@ -202,19 +209,20 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             targets_batch = targets[batch_idxes]
             old_policy_batch = jax.tree.map(lambda value: value[batch_idxes], old_policy)
             adv_batch = adv[batch_idxes]
+            valid_batch = valid[batch_idxes]
 
             def f(updates, input):
                 actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
-                obs, act, oldv, target, old_policy, adv = input
+                obs, act, oldv, target, old_policy, adv, valid = input
                 if self.gae_normalize and self.gae_normalize_scope == "minibatch":
-                    adv = normalize_advantage(adv)
+                    adv = normalize_advantage(adv, valid)
                 use_key, key = jax.random.split(key)
                 (actor_objective, batch_metrics), actor_grad = jax.value_and_grad(
                     self._actor_loss, has_aux=True
-                )(actor_params, obs, act, old_policy, adv, use_key)
+                )(actor_params, obs, act, old_policy, adv, use_key, valid)
                 c_loss, (critic_grad, shared_grad) = jax.value_and_grad(
                     self._critic_loss, argnums=(0, 1)
-                )(critic_params, actor_params, obs, oldv, target, use_key)
+                )(critic_params, actor_params, obs, oldv, target, use_key, valid)
                 actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
                 if self.desired_kl is not None:
                     kl = batch_metrics["loss/kl_divergence"]
@@ -242,16 +250,22 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                 )
                 actor_params = optax.apply_updates(actor_params, actor_updates)
                 critic_params = optax.apply_updates(critic_params, critic_updates)
+                has_valid = jnp.any(valid)
+                actor_params, critic_params, actor_opt_state, critic_opt_state = select_update(
+                    has_valid,
+                    (actor_params, critic_params, actor_opt_state, critic_opt_state),
+                    updates[:-1],
+                )
                 updates = (actor_params, critic_params, actor_opt_state, critic_opt_state, key)
                 if not diagnostics:
-                    return updates, {"loss/critic_loss": c_loss}
+                    return updates, ({"loss/critic_loss": c_loss}, has_valid)
                 batch_metrics["loss/critic_loss"] = c_loss
                 batch_metrics["loss/actor_objective"] = actor_objective
                 batch_metrics.update(optimizer_metrics(actor_opt_state, "actor"))
                 batch_metrics.update(optimizer_metrics(critic_opt_state, "critic"))
-                return updates, batch_metrics
+                return updates, (batch_metrics, has_valid)
 
-            updates, losses = jax.lax.scan(
+            return jax.lax.scan(
                 f,
                 (actor_params, critic_params, actor_opt_state, critic_opt_state, key),
                 (
@@ -261,12 +275,12 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                     targets_batch,
                     old_policy_batch,
                     adv_batch,
+                    valid_batch,
                 ),
                 unroll=SCAN_UNROLL,
             )
-            return updates, jax.tree.map(jnp.mean, losses)
 
-        updates, epoch_metrics = jax.lax.scan(
+        updates, (losses, has_valid) = jax.lax.scan(
             i_f,
             (actor_params, critic_params, actor_opt_state, critic_opt_state, key),
             None,
@@ -276,19 +290,23 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
         if not diagnostics:
             metrics = {}
-        metrics.update(jax.tree.map(jnp.mean, epoch_metrics))
+        # Minibatches without a valid row made no update and have no loss to report. The others count
+        # the same in whichever epoch they are.
+        metrics.update(jax.tree.map(lambda loss: masked_mean(loss, has_valid), losses))
+        skipped_updates = skipped_updates + jnp.sum(~has_valid)
         return (
             actor_params,
             critic_params,
             actor_opt_state,
             critic_opt_state,
             key,
+            skipped_updates,
             metrics,
         )
 
-    def _critic_loss(self, critic_params, actor_params, obses, old_value, targets, key):
+    def _critic_loss(self, critic_params, actor_params, obses, old_value, targets, key, valid):
         values = self.critic(critic_params, actor_params, key, obses)
         clipped_values = old_value + jnp.clip(values - old_value, -self.value_clip, self.value_clip)
-        return jnp.mean(
-            jnp.maximum(jnp.square(values - targets), jnp.square(clipped_values - targets))
+        return masked_mean(
+            jnp.maximum(jnp.square(values - targets), jnp.square(clipped_values - targets)), valid
         )

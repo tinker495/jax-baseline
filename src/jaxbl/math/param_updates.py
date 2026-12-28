@@ -17,6 +17,15 @@ def add_shared_critic_grad(actor_grad: PyTree, critic_loss_grad: PyTree, val_coe
     return jax.tree.map(lambda g, shared: g + val_coef * shared, actor_grad, critic_loss_grad)
 
 
+def select_update(applied: jax.Array, new: PyTree, old: PyTree) -> PyTree:
+    """``new`` learner state if ``applied``, else ``old``.
+
+    Zero gradients do not keep a state unchanged: momentum and weight decay still move it. A select,
+    not ``lax.cond``: a GPU conditional copies its predicate to the host on every update.
+    """
+    return jax.tree.map(lambda new, old: jnp.where(applied, new, old), new, old)
+
+
 def random_split_like_tree(rng_key: jax.Array, target: PyTree):
     treedef = jax.tree.structure(target)
     keys = jax.random.split(rng_key, treedef.num_leaves)

@@ -17,9 +17,43 @@ class EpochBatch(TypedDict):
     actions: np.ndarray | jax.Array
     rewards: np.ndarray | jax.Array
     nxtobses: dict[str, np.ndarray | jax.Array]
-    terminateds: np.ndarray | jax.Array
-    truncateds: np.ndarray | jax.Array
+    flags: np.ndarray | jax.Array
     old_policy: NotRequired[OldPolicy]
+
+
+_TERMINATED, _TRUNCATED, _VALID = np.uint8(1), np.uint8(2), np.uint8(4)
+
+
+def encode_transition_flags(terminated, truncated, valid):
+    """Pack the boolean flags of each transition into one ``uint8``, so they transfer as one array.
+
+    ``valid`` is false for the row of a ``NEXT_STEP`` environment that only resets a worker: the
+    environment ignored its action, so the learner must too.
+    """
+    return terminated * _TERMINATED | truncated * _TRUNCATED | valid * _VALID
+
+
+def decode_transition_flags(flags):
+    """Unpack ``(terminated, truncated, valid)`` inside the compiled learner.
+
+    A reset-only row reads as terminal, so it neither bootstraps nor joins the two episodes.
+    """
+    valid = (flags & _VALID) != 0
+    return ((flags & _TERMINATED) != 0) | ~valid, (flags & _TRUNCATED) != 0, valid
+
+
+def clear_invalid_rows(valid, rollout):
+    """Zero the rows of ``rollout`` that are not ``valid``, before a model or a loss reads them.
+
+    A masked loss alone does not keep them out of its gradient: the zero cotangent of a row still
+    multiplies the derivatives at its values, and ``0 * NaN`` is NaN.
+    """
+
+    def clear(value):
+        mask = valid.reshape(valid.shape + (1,) * (value.ndim - valid.ndim))
+        return jnp.where(mask, value, jnp.zeros_like(value))
+
+    return jax.tree.map(clear, rollout)
 
 
 def _per_worker(value, dtype, worker_size):
@@ -77,8 +111,7 @@ class EpochBuffer:
         action,
         reward,
         nxtobs_t,
-        terminated,
-        truncated,
+        flags,
         *,
         old_policy: OldPolicy | None = None,
     ):
@@ -113,8 +146,7 @@ class EpochBuffer:
             "actions": action,
             "rewards": _per_worker(reward, None, self.worker_size),
             "nxtobses": nxtobs_t,
-            "terminateds": _per_worker(terminated, bool, self.worker_size),
-            "truncateds": _per_worker(truncated, bool, self.worker_size),
+            "flags": _per_worker(flags, np.uint8, self.worker_size),
         }
         if old_policy is not None:
             transition["old_policy"] = old_policy
