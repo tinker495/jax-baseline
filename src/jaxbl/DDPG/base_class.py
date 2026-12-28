@@ -17,6 +17,7 @@ from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.eval import evaluate_policy, record_and_test
 from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
 from jaxbl.core.normalization import RewardNormalizer, RunningMeanStd
+from jaxbl.core.replay_batching import learner_batches
 from jaxbl.core.replay_protocol import (
     DeviceReplayBuffer,
     LocalReplayNeed,
@@ -29,9 +30,9 @@ from jaxbl.core.rollout import ActionSelection, CheckpointTrainPulse, RolloutSpe
 from jaxbl.core.rollout_stats import EpisodeTracker
 from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.core.training_session import TrainingSession, off_policy_loop
-from jaxbl.core.update_schedule import SCAN_UNROLL
+from jaxbl.core.update_schedule import SCAN_UNROLL, steps_per_update_group
 from jaxbl.DDPG.metrics import stochastic_actor_metrics
-from jaxbl.DDPG.training import DPGTrainingLifecycle, DPGTrainReport
+from jaxbl.DDPG.training import DPGTrainingLifecycle, DPGTrainReport, changed_leaves
 from jaxbl.math.metrics import MetricTotals, reduce_metrics
 from jaxbl.optim import (
     OptimizerFactory,
@@ -221,6 +222,9 @@ class Deterministic_Policy_Gradient_Family:
             )
         self._compiled_actions = jax.jit(self._get_actions)
         self._compiled_eval_actions = jax.jit(self._get_eval_actions)
+        self._compiled_sample_update = jax.jit(self._update_from_sample, static_argnums=4)
+        # A host rollout queues this many reward rows between two regular pulses.
+        self._reward_rows = steps_per_update_group(self.worker_size, self.train_freq)
 
         self.eval_snapshot = None
         if self.obs_rms_norm:
@@ -561,6 +565,45 @@ class Deterministic_Policy_Gradient_Family:
         self._train_state, self._train_key, self._update_count = jax.tree.map(
             lambda old, new: old if new is None else new, self._learner, changes
         )
+
+    def _obs_stats(self):
+        return self._policy_update_obs_rms().stats if self.obs_rms_norm else None
+
+    def _update_from_sample(self, learner, reward_state, inputs, obs_stats, plan):
+        batches, pending_rewards = inputs
+        reward_stats = None
+        if self.reward_normalizer is not None:
+            reward_state = self.reward_normalizer.fold(reward_state, pending_rewards)
+            reward_stats = self.reward_normalizer.stats_of(reward_state)
+        batches = learner_batches(
+            batches,
+            agent=self,
+            chunk_size=len(batches["rewards"]),
+            obs_stats=obs_stats,
+            reward_stats=reward_stats,
+        )
+        old_leaves = jax.tree.leaves(learner)
+        learner, outputs = self._planned_updates(learner, batches, plan)
+        return changed_leaves(learner, old_leaves), reward_state, outputs
+
+    def _train_chunk(self, batches, plan):
+        """Train on host ``(chunk, batch, ...)`` arrays with one upload and one compiled call."""
+        normalizer = self.reward_normalizer
+        inputs = (
+            batches,
+            None if normalizer is None else normalizer.take_pending(self._reward_rows),
+        )
+        changes, reward_state, (priorities, metrics, counts) = self._compiled_sample_update(
+            self._learner,
+            None if normalizer is None else normalizer.rollout_state,
+            jax.device_put(inputs),
+            self._obs_stats(),
+            plan,
+        )
+        self._adopt_updates(changes, len(batches["rewards"]))
+        if normalizer is not None:
+            normalizer.rollout_state = reward_state
+        return DPGTrainReport(metrics, counts, priorities)
 
     def _aggregate_train_reports(self, reports):
         if len(reports) == 1:
