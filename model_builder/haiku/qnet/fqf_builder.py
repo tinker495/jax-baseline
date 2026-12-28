@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from model_builder.haiku.Module import PreProcess
+from model_builder.haiku.Module import HAIKU_MODEL_OPTIONS, PreProcess
 from model_builder.haiku.qnet.iqn_builder import Model
 from model_builder.utils import (
     dummy_observation,
@@ -43,9 +43,7 @@ class FractionProposal(hk.Module):
 def model_builder_maker(
     observation_space, action_space, dueling_model, param_noise, n_support, policy_kwargs
 ):
-    policy_kwargs = qnet_model_kwargs(
-        policy_kwargs, allowed_embeddings=("normal",), allowed_compute_dtypes=("float32",)
-    )
+    policy_kwargs = qnet_model_kwargs(policy_kwargs, **HAIKU_MODEL_OPTIONS)
 
     def _model_builder(key=None, print_model=False):
         preproc = hk.transform(

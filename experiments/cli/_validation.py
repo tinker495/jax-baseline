@@ -194,6 +194,8 @@ def parse_runner_args(
                     allowed_embeddings=("normal",)
                     if args.model_lib == "haiku" or builder == "flashsac"
                     else ("normal", "resnet"),
+                    allow_visual_projection=args.model_lib == "flax"
+                    and builder not in ("spr", "bbf", "xqc"),
                 )
                 if builder == "td7" and isinstance(model, MLPConfig) and not model.layers:
                     raise ValueError("TD7 models require at least one hidden layer")

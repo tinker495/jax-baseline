@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 
 from model_builder.haiku.layers import NoisyLinear, network_body
-from model_builder.haiku.Module import PreProcess
+from model_builder.haiku.Module import HAIKU_MODEL_OPTIONS, PreProcess
 from model_builder.model_config import MLPConfig
 from model_builder.utils import (
     dummy_observation,
@@ -45,9 +45,7 @@ def make_qnet_builder(
     policy_kwargs,
     **head_kwargs
 ):
-    policy_kwargs = qnet_model_kwargs(
-        policy_kwargs, allowed_embeddings=("normal",), allowed_compute_dtypes=("float32",)
-    )
+    policy_kwargs = qnet_model_kwargs(policy_kwargs, **HAIKU_MODEL_OPTIONS)
 
     def _model_builder(key=None, print_model=False):
         preproc = hk.transform(

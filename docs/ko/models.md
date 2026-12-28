@@ -91,6 +91,32 @@ XQC와 Haiku 빌더는 MLP를 사용합니다.
 critic 손실이 actor 손실과 함께 인코더를 학습시키며, 가중치는 `--val_coef`(기본값 0.25)입니다.
 `dpg`에서는 critic 손실이 인코더를 학습시키지 않습니다.
 
+### CNN 출력 투영층
+
+Flax MLP에서 `visual_projection`을 지정하면 각 이미지의 CNN 출력을 평탄화한 뒤
+이미지별로 독립된 밀집층과 활성화 함수를 적용합니다. 이후 다른 관측과 결합합니다.
+`embedding_mode`와 마찬가지로 `unified_` 이미지의 투영층은 `actor_model`에서만
+설정합니다. 벡터 관측에는 투영층을 적용하지 않습니다.
+
+Atari PPO에서 `actor_model`과 `critic_model`을 모두
+[mlp_visual_512_relu.json](../../experiments/configs/models/mlp_visual_512_relu.json)으로
+지정하면 공유 이미지 하나에서 얻은 512개 특성을 두 선형 헤드가 함께 사용합니다.
+
+```json
+{
+  "type": "mlp",
+  "layers": [],
+  "visual_projection": { "units": 512, "activation": "relu" }
+}
+```
+
+`visual_projection`에 정수를 지정하면 모델의 `activation` 이름(기본값 `relu`)을
+사용합니다. `activation`이 배열이면 위와 같이 객체로 지정합니다. 이 옵션을 생략하면
+기존 구조와 체크포인트 형식이 유지됩니다.
+
+Haiku와 공간 차원을 유지하는 SPR 및 BBF는 이 옵션을 지원하지 않습니다.
+XQC는 이미지 인코더 내부의 밀집층에 단위 노름 제약을 적용할 수 없어 이 옵션을 허용하지 않습니다.
+
 ## 경로와 입출력
 
 `exp`는 모든 모델 상대 경로를 **YAML 파일이 있는 디렉터리** 기준으로 해석합니다.

@@ -2,7 +2,7 @@ import haiku as hk
 import jax
 import jax.numpy as jnp
 
-from model_builder.haiku.Module import PreProcess
+from model_builder.haiku.Module import HAIKU_MODEL_OPTIONS, PreProcess
 from model_builder.model_config import ACTIVATIONS, DEFAULT_MLP, MLPConfig
 from model_builder.utils import (
     dummy_observation,
@@ -61,9 +61,7 @@ class Critic(hk.Module):
 
 
 def model_builder_maker(observation_space, action_size, action_type, policy_kwargs):
-    actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
-        policy_kwargs, allowed_embeddings=("normal",), allowed_compute_dtypes=("float32",)
-    )
+    actor_kwargs, critic_kwargs = split_actor_critic_kwargs(policy_kwargs, **HAIKU_MODEL_OPTIONS)
 
     def _model_builder(key=None, print_model=False):
         actor = hk.transform(

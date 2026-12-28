@@ -33,13 +33,17 @@ def qnet_model_kwargs(
     default: MLPConfig = DEFAULT_MLP,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
     allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
+    allow_visual_projection: bool = True,
 ) -> dict:
     options = {} if policy_kwargs is None else dict(policy_kwargs)
-    if {"node", "hidden_n", "embedding_mode"} & options.keys():
-        raise ValueError("Use model JSON to configure the Q-network layers and embedding_mode")
+    if {"node", "hidden_n", "embedding_mode", "visual_projection"} & options.keys():
+        raise ValueError("Use model JSON to configure the Q-network layers and image encoder")
     options["network"] = _with_compute_dtype(
         resolve_model_config(
-            options.pop("model", None), default, allowed_embeddings=allowed_embeddings
+            options.pop("model", None),
+            default,
+            allowed_embeddings=allowed_embeddings,
+            allow_visual_projection=allow_visual_projection,
         ),
         options.pop("compute_dtype", None),
         allowed_compute_dtypes,
@@ -111,22 +115,32 @@ def split_actor_critic_kwargs(
     allowed_types: tuple[str, ...] | None = None,
     allowed_embeddings: tuple[str, ...] = EMBEDDING_MODES,
     allowed_compute_dtypes: tuple[str, ...] = COMPUTE_DTYPES,
+    allow_visual_projection: bool = True,
 ) -> tuple[dict, dict]:
     """Resolve independent actor/critic descriptions at the builder boundary."""
     options = {} if policy_kwargs is None else dict(policy_kwargs)
-    if set(options) & {"node", "actor_node", "critic_node", "hidden_n", "embedding_mode"}:
+    if set(options) & {
+        "node",
+        "actor_node",
+        "critic_node",
+        "hidden_n",
+        "embedding_mode",
+        "visual_projection",
+    }:
         raise ValueError("Use actor_model and critic_model JSON descriptions for network settings")
     actor = resolve_model_config(
         options.pop("actor_model", None),
         actor_default,
         allowed_types=allowed_types,
         allowed_embeddings=allowed_embeddings,
+        allow_visual_projection=allow_visual_projection,
     )
     critic = resolve_model_config(
         options.pop("critic_model", None),
         critic_default,
         allowed_types=allowed_types,
         allowed_embeddings=allowed_embeddings,
+        allow_visual_projection=allow_visual_projection,
     )
     compute_dtype = options.pop("compute_dtype", None)
     actor = _with_compute_dtype(actor, compute_dtype, allowed_compute_dtypes)

@@ -3,7 +3,7 @@ import jax
 import numpy as np
 
 from model_builder.haiku.dpg.ddpg_td3_blocks import Actor, Critic
-from model_builder.haiku.Module import PreProcess, critic_ensemble
+from model_builder.haiku.Module import HAIKU_MODEL_OPTIONS, PreProcess, critic_ensemble
 from model_builder.utils import (
     dummy_observation,
     get_critic_apply_fn,
@@ -13,9 +13,7 @@ from model_builder.utils import (
 
 
 def _make_model_builder(observation_space, action_size, policy_kwargs, *, twin_critic):
-    actor_kwargs, critic_kwargs = split_actor_critic_kwargs(
-        policy_kwargs, allowed_embeddings=("normal",), allowed_compute_dtypes=("float32",)
-    )
+    actor_kwargs, critic_kwargs = split_actor_critic_kwargs(policy_kwargs, **HAIKU_MODEL_OPTIONS)
 
     def model_builder(key=None, print_model=False):
         def actor_forward(observation):

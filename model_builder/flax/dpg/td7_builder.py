@@ -126,10 +126,9 @@ def model_builder_maker(observation_space, action_size, policy_kwargs):
             network: ModelConfig
 
             def setup(self):
-                self.preproc = PreProcess(
+                self.preproc = PreProcess.from_network(
                     observation_space,
-                    embedding_mode=self.network.embedding_mode,
-                    compute_dtype=self.network.compute_dtype,
+                    self.network,
                     role=self.role,
                 )
                 self.enc = Encoder(network=self.network)
