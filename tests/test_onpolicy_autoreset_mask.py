@@ -36,6 +36,7 @@ from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
 from jaxbl.math.returns import (
     discount_with_terminated,
+    get_gaes,
     masked_mean,
     normalize_advantage,
 )
@@ -229,7 +230,12 @@ def learner_state(agent):
 def update(agent, batch):
     """One update from the current state of ``agent``: ``(new state, next key, metrics)``."""
     key = None if isinstance(agent, A2C) else jax.random.key_data(agent._train_key)
-    *state, metrics = agent._train_step(*learner_state(agent), key, diagnostics=True, **batch)
+    *state, skipped, metrics = agent._train_step(
+        *learner_state(agent), key, jnp.zeros((), dtype=jnp.int32), diagnostics=True, **batch
+    )
+    # Every planned update was either applied, which the optimizer counts, or skipped.
+    applied = state[2].count - agent.actor_opt_state.count
+    assert applied + skipped == agent._optimizer_updates_per_train_step()
     if key is None:
         return tuple(state), None, metrics
     return tuple(state[:-1]), state[-1], metrics
@@ -333,6 +339,26 @@ def test_flags_are_one_byte_and_round_trip():
 # --- Rollout loops ------------------------------------------------------------------------------
 
 
+class Bar(list):
+    def set_description(self, description):
+        pass
+
+
+def run_loop(agent, loop, iterations, log_metric=lambda *_: None, log_interval=10**9):
+    """Run a rollout loop outside a training session and return its progress."""
+    progress = TrainingProgress()
+    getattr(agent, loop)(
+        SimpleNamespace(
+            pbar=Bar(iterations),
+            logger_run=SimpleNamespace(log_metric=log_metric),
+            log_interval=log_interval,
+            eval_freq=None,
+            progress=progress,
+        )
+    )
+    return progress
+
+
 def collect(agent, loop, iterations):
     """Run a rollout loop without updates and return its batches."""
     batches = []
@@ -342,17 +368,7 @@ def collect(agent, loop, iterations):
         return 0.0
 
     agent.train_step = train_step
-    progress = TrainingProgress()
-    getattr(agent, loop)(
-        SimpleNamespace(
-            pbar=iterations,
-            logger_run=SimpleNamespace(log_metric=lambda *_: None),
-            log_interval=10**9,
-            eval_freq=None,
-            progress=progress,
-        )
-    )
-    return batches, progress
+    return batches, run_loop(agent, loop, iterations)
 
 
 # The flag outlives the rollout: worker 0 ends an episode on the last row of the first rollout, so
@@ -459,6 +475,16 @@ def test_advantages_bootstrap_timeouts_and_stop_at_resets(algo):
     np.testing.assert_allclose(out["adv"][:, 0], adv.ravel(), rtol=1e-5, atol=1e-6)
     targets = (values + adv)[VALID]
     np.testing.assert_allclose(out["targets"][VALID.ravel(), 0], targets, rtol=1e-5, atol=1e-6)
+
+
+# The mask alone ends the recursion: the caller need not mark an ignored row as terminal.
+def test_gae_stops_at_ignored_rows_without_a_terminal_flag():
+    no = np.zeros(3, dtype=bool)
+    values = np.zeros((3, 1), dtype=np.float32)
+    rewards = np.array([1.0, 5.0, 2.0], dtype=np.float32)
+    valid = np.array([True, False, True])
+    adv = get_gaes(rewards, no, no, values, values, 1.0, 1.0, valid)
+    assert adv[:, 0].tolist() == [1.0, 0.0, 2.0]
 
 
 # A2C uses the discounted return, which bootstraps after the last row as well.
@@ -578,6 +604,39 @@ def test_ignored_rows_do_not_change_the_update(algo, action_type, variant):
     assert differs(real, changed)
 
 
+def poison_ignored_rows(batch):
+    """Make everything stored for the ignored rows unusable: NaN, or an action out of range."""
+
+    def poison(value):
+        value = value.copy()
+        value[~VALID] = 99 if value.dtype.kind == "i" else np.nan
+        return value
+
+    return {
+        key: value if key == "flags" else jax.tree.map(poison, value)
+        for key, value in batch.items()
+    }
+
+
+# A zero weight in the loss is not enough: the gradient multiplies it by the derivative at the row,
+# and 0 * NaN is NaN. The minibatches here mix valid and ignored rows.
+@pytest.mark.parametrize("variant", VARIANTS)
+@both_action_types
+@every_algo
+def test_invalid_numbers_in_ignored_rows_do_not_reach_the_update(algo, action_type, variant):
+    kwargs = dict(VARIANTS[variant])
+    if variant == "shaped" and algo in SURROGATES:
+        kwargs |= {"gae_normalize": True}
+    agent = make_agent(algo, action_type, **kwargs)
+    batch = make_batch(agent)
+    poisoned = poison_ignored_rows(batch)
+    assert np.isnan(poisoned["obses"]["unified_x"][~VALID]).all()
+    result = update(agent, poisoned)
+    assert all(np.isfinite(value).all() for value in jax.tree.leaves(result))
+    # The test below ties the losses and gradients of this batch to those without the rows.
+    assert_identical(result, update(agent, batch))
+
+
 # Exclusion means that losses, metrics and gradients are those of the batch without the rows.
 @both_action_types
 @every_algo
@@ -654,6 +713,21 @@ def test_gaussian_metrics_skip_ignored_rows():
         np.testing.assert_allclose(actual[name], value, rtol=1e-5, err_msg=name)
 
 
+# Without a valid row there is nothing to describe: every statistic is 0 instead of NaN or the
+# exponential of a made-up 0. Constant targets still have no explained variance.
+def test_an_empty_rollout_logs_zeros():
+    agent = make_agent("A2C", "continuous")
+    *_, metrics = update(agent, make_batch(agent, valid=np.zeros_like(VALID)))
+    losses = {name: float(value) for name, value in metrics.items() if name.startswith("loss/")}
+    assert {"loss/explained_variance", "loss/policy_std_min", "loss/policy_std_max"} <= set(losses)
+    assert losses == dict.fromkeys(losses, 0.0)
+    assert all(np.isfinite(value) for value in metrics.values())
+
+    ones = np.ones((4, 1), dtype=np.float32)
+    metrics = rollout_metrics(ones, ones, ones, np.array([[True], [False], [True], [True]]))
+    assert np.isnan(metrics["loss/explained_variance"])
+
+
 # [B] against [B, 1] would broadcast to [B, B] without an error.
 def test_masked_mean_rejects_a_misaligned_mask():
     with pytest.raises(ValueError, match="align"):
@@ -714,3 +788,84 @@ def test_empty_minibatches_make_no_update_and_do_not_dilute_the_losses(algo):
     )
     np.testing.assert_allclose(metrics["loss/critic_loss"], delta**2, rtol=1e-4)
     np.testing.assert_allclose(metrics["loss/advantage_mean"], delta, rtol=1e-4)
+
+
+def planned_minibatches(agent):
+    """Rows of every minibatch, ``(epoch, minibatch, row)``.
+
+    The learner splits its key once for the shuffle of an epoch and once for each minibatch.
+    """
+    key, epochs = agent._train_key, []
+    rows = WORKERS * STEPS
+    for _ in range(agent.epoch_num):
+        shuffle, key = jax.random.split(key)
+        epochs.append(np.asarray(jax.random.permutation(shuffle, rows)))
+        for _ in range(rows // agent.minibatch_size):
+            _, key = jax.random.split(key)
+    return np.stack(epochs).reshape(agent.epoch_num, -1, agent.minibatch_size)
+
+
+# Shuffling spreads the valid rows differently in every epoch. Each applied update has the same
+# weight in the logged loss: 30 updates in epochs of 7, 7, 8 and 8 are not 4 equal epochs.
+@every_surrogate
+def test_logged_losses_average_the_applied_updates_over_all_epochs(algo):
+    # A learning rate of 0 makes the loss of a row the same in every epoch.
+    agent = with_known_critic(
+        make_agent(algo, optimizer="adam", learning_rate=0.0, minibatch_size=4, epoch_num=4)
+    )
+    valid = np.arange(WORKERS * STEPS).reshape(WORKERS, STEPS) % 2 == 0
+    for seed in range(500):
+        agent._train_key = jax.random.PRNGKey(seed)
+        minibatches = planned_minibatches(agent)
+        weights = valid.ravel()[minibatches]
+        applied = weights.any(-1)
+        if sorted(applied.sum(-1)) == [7, 7, 8, 8]:
+            break
+    else:
+        pytest.fail("No seed gives epochs of 7, 7, 8 and 8 updates")
+
+    batch = make_batch(agent, valid=valid)
+    # The value equals the old value, so the loss of a row is the square of its advantage.
+    adv = reference_gae(
+        batch["rewards"],
+        TERMINATED,
+        TRUNCATED,
+        valid,
+        batch["obses"]["unified_x"][..., 0],
+        batch["nxtobses"]["unified_x"][..., 0],
+    )
+    row_losses = np.square(adv.ravel()[minibatches]) * weights
+    losses = row_losses.sum(-1) / np.maximum(weights.sum(-1), 1)
+    expected = losses[applied].mean()
+    epoch_means = losses.sum(-1) / applied.sum(-1)
+    assert abs(epoch_means.mean() - expected) > 1e-3 * expected
+    state, _, metrics = update(agent, batch)
+    assert state[2].count == state[3].count == 30
+    np.testing.assert_allclose(metrics["loss/critic_loss"], expected, rtol=1e-5)
+
+
+# --- Progress -----------------------------------------------------------------------------------
+
+
+# With one worker, one step per rollout and an episode end on every step, every second rollout holds
+# only a reset. The reported updates are those that the optimizer has made at that moment, at every
+# log boundary and at the end of the run.
+@pytest.mark.parametrize("log_interval", [1, 3, 10**9])
+@every_algo
+def test_progress_counts_only_the_applied_updates(algo, log_interval):
+    steps = 5
+    ends = np.ones((steps, 1), dtype=bool)
+    kwargs = {"minibatch_size": 1} if algo in SURROGATES else {}
+    agent = make_agent(algo, env=NextStepEnv(ends, ~ends), batch_size=1, **kwargs)
+    reported = []
+
+    def log_metric(name, value, step):
+        if name == "progress/update_steps":
+            assert value == agent.actor_opt_state.count == agent.critic_opt_state.count
+            reported.append(value)
+
+    progress = run_loop(agent, "learn_VectorizedEnv", range(steps), log_metric, log_interval)
+    # Rollouts 0, 2 and 4 hold a real step.
+    assert progress.update_steps == 3 * agent._optimizer_updates_per_train_step()
+    assert reported[-1] == progress.update_steps
+    assert len(reported) == {1: steps, 3: 2}.get(log_interval, 1)

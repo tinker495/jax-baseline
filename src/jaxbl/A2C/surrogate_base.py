@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
-from jaxbl.core.epoch_buffer import decode_transition_flags
+from jaxbl.core.epoch_buffer import clear_invalid_rows, decode_transition_flags
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import rollout_metrics
@@ -109,6 +109,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             self.actor_opt_state,
             self.critic_opt_state,
             self._train_key,
+            self._skipped_updates,
             metrics,
         ) = self._train_step(
             self.actor_params,
@@ -116,6 +117,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             self.actor_opt_state,
             self.critic_opt_state,
             self._train_key,
+            self._skipped_updates,
             diagnostics=diagnostics,
             **jax.device_put(self.buffer.get_buffer(), self.memory_device),
         )
@@ -136,6 +138,9 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         old_policy,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
+        obses, actions, rewards, nxtobses, old_policy = clear_invalid_rows(
+            valid, (obses, actions, rewards, nxtobses, old_policy)
+        )
         obses = convert_normalized_obs(obses)
         nxtobses = convert_normalized_obs(nxtobses)
         value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
@@ -170,6 +175,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         actor_opt_state,
         critic_opt_state,
         key,
+        skipped_updates,
         obses,
         actions,
         rewards,
@@ -259,7 +265,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                 batch_metrics.update(optimizer_metrics(critic_opt_state, "critic"))
                 return updates, (batch_metrics, has_valid)
 
-            updates, (losses, has_valid) = jax.lax.scan(
+            return jax.lax.scan(
                 f,
                 (actor_params, critic_params, actor_opt_state, critic_opt_state, key),
                 (
@@ -273,10 +279,8 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                 ),
                 unroll=SCAN_UNROLL,
             )
-            # Minibatches without a valid row made no update and have no loss to report.
-            return updates, jax.tree.map(lambda loss: masked_mean(loss, has_valid), losses)
 
-        updates, epoch_metrics = jax.lax.scan(
+        updates, (losses, has_valid) = jax.lax.scan(
             i_f,
             (actor_params, critic_params, actor_opt_state, critic_opt_state, key),
             None,
@@ -286,13 +290,17 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
         if not diagnostics:
             metrics = {}
-        metrics.update(jax.tree.map(jnp.mean, epoch_metrics))
+        # Minibatches without a valid row made no update and have no loss to report. The others count
+        # the same in whichever epoch they are.
+        metrics.update(jax.tree.map(lambda loss: masked_mean(loss, has_valid), losses))
+        skipped_updates = skipped_updates + jnp.sum(~has_valid)
         return (
             actor_params,
             critic_params,
             actor_opt_state,
             critic_opt_state,
             key,
+            skipped_updates,
             metrics,
         )
 

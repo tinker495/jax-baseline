@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
-from jaxbl.core.epoch_buffer import decode_transition_flags
+from jaxbl.core.epoch_buffer import clear_invalid_rows, decode_transition_flags
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
 from jaxbl.math.param_updates import add_shared_critic_grad, select_update
@@ -38,6 +38,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             self.critic_params,
             self.actor_opt_state,
             self.critic_opt_state,
+            self._skipped_updates,
             metrics,
         ) = self._train_step(
             self.actor_params,
@@ -45,6 +46,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             self.actor_opt_state,
             self.critic_opt_state,
             None,
+            self._skipped_updates,
             diagnostics=diagnostics,
             **jax.device_put(self.buffer.get_buffer(), self.memory_device),
         )
@@ -59,6 +61,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         actor_opt_state,
         critic_opt_state,
         key,
+        skipped_updates,
         obses,
         actions,
         rewards,
@@ -69,6 +72,9 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
     ):
         old_state = (actor_params, critic_params, actor_opt_state, critic_opt_state)
         terminateds, truncateds, valid = decode_transition_flags(flags)
+        obses, actions, rewards, nxtobses = clear_invalid_rows(
+            valid, (obses, actions, rewards, nxtobses)
+        )
         obses = convert_normalized_obs(obses)
         nxtobses = convert_normalized_obs(nxtobses)
         value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
@@ -101,24 +107,27 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         )
         actor_params = optax.apply_updates(actor_params, actor_updates)
         critic_params = optax.apply_updates(critic_params, critic_updates)
+        has_valid = jnp.any(valid)
+        skipped_updates = skipped_updates + ~has_valid
         actor_params, critic_params, actor_opt_state, critic_opt_state = select_update(
-            jnp.any(valid),
+            has_valid,
             (actor_params, critic_params, actor_opt_state, critic_opt_state),
             old_state,
         )
         if not diagnostics:
-            metrics = {"loss/critic_loss": critic_loss}
-            return actor_params, critic_params, actor_opt_state, critic_opt_state, metrics
-        metrics.update(rollout_metrics(value, targets, adv, valid))
-        metrics.update(optimizer_metrics(actor_opt_state, "actor"))
-        metrics.update(optimizer_metrics(critic_opt_state, "critic"))
-        metrics["loss/actor_objective"] = actor_objective
+            metrics = {}
+        else:
+            metrics.update(rollout_metrics(value, targets, adv, valid))
+            metrics.update(optimizer_metrics(actor_opt_state, "actor"))
+            metrics.update(optimizer_metrics(critic_opt_state, "critic"))
+            metrics["loss/actor_objective"] = actor_objective
         metrics["loss/critic_loss"] = critic_loss
         return (
             actor_params,
             critic_params,
             actor_opt_state,
             critic_opt_state,
+            skipped_updates,
             metrics,
         )
 

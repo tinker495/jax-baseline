@@ -178,6 +178,9 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.setup_model()
             # Behavior-policy PRNG carry; drawn after model init so initial params are unchanged.
             self._action_key = next(self.key_seq)
+        # Minibatches without a valid row since the last log download, counted on the device.
+        self._no_skipped_updates = jax.device_put(np.zeros((), dtype=np.int32), self.memory_device)
+        self._skipped_updates = self._no_skipped_updates
         if self._init_setup_model:
             # Updates return arrays committed to the rollout's device. Starting committed keeps
             # the first update from changing the signature of every compiled call.
@@ -367,13 +370,22 @@ class Actor_Critic_Policy_Gradient_Family:
     def _actor_loss_discrete(self):
         raise NotImplementedError
 
-    def description(self, eval_result=None):
+    def _download_progress(self, progress, losses=()):
+        """Download ``losses``, and in the same call the updates to take off ``progress``.
+
+        The loop counts every planned minibatch, but one without a valid row makes no update.
+        """
+        losses, skipped = jax.device_get((tuple(losses), self._skipped_updates))
+        progress.update_steps -= int(skipped)
+        self._skipped_updates = self._no_skipped_updates
+        return [float(loss) for loss in losses]
+
+    def description(self, losses, eval_result=None):
         description = ""
         if eval_result is not None:
             for k, v in eval_result.items():
                 description += f"{k} : {v:8.2f}, "
 
-        losses = [float(x) for x in jax.device_get(tuple(self.lossque))]
         description += f"loss : {statistics.fmean(losses):.3f}"
 
         description += self._rollout_pbar_suffix()
@@ -530,10 +542,12 @@ class Actor_Critic_Policy_Gradient_Family:
                 eval_result = self.eval(ctx, steps)
 
             if log_due and len(self.lossque) > 0:
-                ctx.pbar.set_description(self.description(eval_result))
+                losses = self._download_progress(ctx.progress, self.lossque)
+                ctx.pbar.set_description(self.description(losses, eval_result))
             if log_due:
                 ctx.progress.log(ctx.logger_run, steps)
         log_environment_metrics(self.env, ctx.logger_run, steps)
+        self._download_progress(ctx.progress)
         ctx.progress.log(ctx.logger_run, steps)
 
     def learn_VectorizedEnv(self, ctx):
@@ -695,10 +709,12 @@ class Actor_Critic_Policy_Gradient_Family:
                 eval_result = self.eval(ctx, steps)
 
             if log_due and len(self.lossque) > 0:
-                ctx.pbar.set_description(self.description(eval_result))
+                losses = self._download_progress(ctx.progress, self.lossque)
+                ctx.pbar.set_description(self.description(losses, eval_result))
             if log_due:
                 ctx.progress.log(ctx.logger_run, steps)
         log_environment_metrics(self.env, ctx.logger_run, steps)
+        self._download_progress(ctx.progress)
         ctx.progress.log(ctx.logger_run, steps)
 
     def eval(self, ctx, steps):

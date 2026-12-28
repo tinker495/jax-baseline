@@ -108,13 +108,16 @@ def td_metrics(
 
 
 def rollout_metrics(values, targets, raw_advantages, valid) -> dict[str, jax.Array]:
-    """Statistics of the valid rows of a rollout; every array has the shape of ``valid``."""
+    """Statistics of the valid rows of a rollout; every array has the shape of ``valid``.
+
+    The explained variance is NaN for constant targets, but 0 like the rest without a valid row.
+    """
     target_std = masked_std(targets, valid)
     return {
         "loss/explained_variance": jnp.where(
             target_std > 0,
             1 - jnp.square(masked_std(targets - values, valid) / target_std),
-            jnp.nan,
+            jnp.where(jnp.any(valid), jnp.nan, 0.0),
         ),
         "loss/value_mean": masked_mean(values, valid),
         "loss/value_std": masked_std(values, valid),
@@ -126,13 +129,15 @@ def rollout_metrics(values, targets, raw_advantages, valid) -> dict[str, jax.Arr
 
 
 def gaussian_metrics(log_std: jax.Array, valid: jax.Array | None = None) -> dict[str, jax.Array]:
-    log_std_mean = masked_mean(log_std, valid)
-    if valid is not None:
-        # The mean takes the place of the other rows, so the valid ones set the extrema.
-        log_std = jnp.where(valid, log_std, log_std_mean)
     std = jnp.exp(log_std)
+    std_mean, log_std_mean = masked_mean(std, valid), masked_mean(log_std, valid)
+    if valid is not None:
+        # The mean takes the place of the other rows, so the valid ones set the extrema. Without a
+        # valid row it is 0.
+        std = jnp.where(valid, std, std_mean)
+        log_std = jnp.where(valid, log_std, log_std_mean)
     return {
-        "loss/policy_std_mean": masked_mean(std, valid),
+        "loss/policy_std_mean": std_mean,
         "loss/policy_std_min": jnp.min(std),
         "loss/policy_std_max": jnp.max(std),
         "loss/log_std_mean": log_std_mean,

@@ -44,13 +44,11 @@ def get_gaes(rewards, terminateds, truncateds, values, next_values, gamma, lamda
     terminateds = terminateds.reshape(values.shape).astype(bool)
     truncateds = truncateds.reshape(values.shape).astype(bool)
     bootstrap = jnp.where(terminateds, jnp.zeros_like(next_values), next_values)
-    deltas = jnp.where(
-        valid.reshape(values.shape), rewards + gamma * bootstrap - values, jnp.zeros_like(values)
-    )
+    valid = valid.reshape(values.shape)
+    deltas = jnp.where(valid, rewards + gamma * bootstrap - values, jnp.zeros_like(values))
 
     def f(last_gae_lam, info):
-        delta, term, trunc = info
-        boundary = jnp.logical_or(term, trunc)
+        delta, boundary = info
         continuation = jnp.where(boundary, jnp.zeros_like(last_gae_lam), last_gae_lam)
         last_gae_lam = delta + gamma * lamda * continuation
         return last_gae_lam, last_gae_lam
@@ -58,7 +56,7 @@ def get_gaes(rewards, terminateds, truncateds, values, next_values, gamma, lamda
     _, advs = jax.lax.scan(
         f,
         jnp.zeros_like(deltas[0]),
-        (deltas, terminateds, truncateds),
+        (deltas, terminateds | truncateds | ~valid),
         reverse=True,
     )
     return advs

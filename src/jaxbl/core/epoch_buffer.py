@@ -42,6 +42,20 @@ def decode_transition_flags(flags):
     return ((flags & _TERMINATED) != 0) | ~valid, (flags & _TRUNCATED) != 0, valid
 
 
+def clear_invalid_rows(valid, rollout):
+    """Zero the rows of ``rollout`` that are not ``valid``, before a model or a loss reads them.
+
+    A masked loss alone does not keep them out of its gradient: the zero cotangent of a row still
+    multiplies the derivatives at its values, and ``0 * NaN`` is NaN.
+    """
+
+    def clear(value):
+        mask = valid.reshape(valid.shape + (1,) * (value.ndim - valid.ndim))
+        return jnp.where(mask, value, jnp.zeros_like(value))
+
+    return jax.tree.map(clear, rollout)
+
+
 def _per_worker(value, dtype, worker_size):
     """One value per worker; free for device arrays that are already canonical."""
     xp = jnp if isinstance(value, jax.Array) else np
