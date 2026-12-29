@@ -1,0 +1,383 @@
+"""Regression coverage for #210. Author: ksjung (tinker495).
+
+The legacy replay and sequential algorithm updates specify the samples and training results.
+The series layout, gather count and scan dtypes come from the contract in #207.
+"""
+
+import re
+from dataclasses import replace
+from importlib import import_module
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from test_offpolicy_hotpath import (
+    BATCH,
+    CPU,
+    MLP,
+    IdleEnv,
+    assert_close,
+    assert_same,
+    make_agent,
+)
+
+from experiments.optimizers import make_optimizer_factory
+from jaxbl.core.env_protocols import PreparedEnvSpec, make_env_info
+from jaxbl.core.normalization import RunningMeanStd
+from jaxbl.core.replay_batching import learner_batches, split_batch
+from jaxbl.core.replay_protocol import (
+    LocalReplayNeed,
+    PriorityNeed,
+    SelfPredictionReplayNeed,
+    SeriesReplay,
+)
+from jaxbl.core.timeseries import LeafView, SeriesSpec, extract_obs_pair
+from jaxbl.DDPG.ddpg import DDPG
+from jaxbl.DQN.base_class import Q_Network_Family
+from jaxbl.DQN.dqn import DQN
+from model_builder.flax.dpg import ddpg_builder
+from model_builder.flax.qnet import dqn_builder
+from replay_memory.flashbax_buffer import FlashbaxReplayBuffer
+from replay_memory.replay_factory import make_replay_buffer
+
+
+def ring(n_step, prioritized, *, sequences=False):
+    need = dict(
+        buffer_size=7,
+        observation_space={"policy": (3,), "pixels": (3, 4, 1)},
+        action_shape_or_n=1,
+        n_step=n_step,
+        priority=PriorityNeed(0.6, 0.0) if prioritized else None,
+        memory_backend="gpu",
+        device=CPU,
+    )
+    if sequences:
+        return FlashbaxReplayBuffer(SelfPredictionReplayNeed(**need, prediction_depth=n_step))
+    return FlashbaxReplayBuffer(LocalReplayNeed(**need))
+
+
+def fill_ring(replay):
+    def obs(i):
+        return {
+            "policy": np.full((1, 3), i, np.float32),
+            "pixels": np.full((1, 3, 4, 1), i, np.uint8),
+        }
+
+    # Wrap twice. The observation after a timeout or termination differs from the reset.
+    for t in range(24):
+        end = t % 5 in (1, 4)
+        replay.add(obs(t), [t], [t], obs(t + (100 if end else 1)), [t % 5 == 4], [t % 5 == 1])
+    if replay.priority is not None:
+        rows = np.flatnonzero(replay.state.live)
+        replay.update_priorities(rows, np.arange(1, len(rows) + 1, dtype=np.float32))
+
+
+# Author: ksjung (tinker495). A new layout must preserve the RNG stream, PER metadata,
+# returns and exact terminal observations even when the sampled window wraps around.
+@pytest.mark.parametrize("prioritized", [False, True])
+@pytest.mark.parametrize("n_step", [1, 3])
+def test_series_matches_legacy_draw(n_step, prioritized):
+    replay = ring(n_step, prioritized)
+    fill_ring(replay)
+    assert isinstance(replay, SeriesReplay)
+    spec = SeriesSpec.from_mapping(replay.series_spec())
+    assert dict(spec) == {"policy": LeafView(), "pixels": LeafView()}
+    sample = jax.jit(replay._sample_series, static_argnums=(2, 3))
+    with jax.transfer_guard("disallow"):
+        key, legacy = replay._sample_compiled(replay.state, replay._key, 128, 0.7)
+        series_key, data = sample(replay.state, replay._key, 128, 0.7)
+    assert_same(series_key, key)
+    series = data.pop("obs_series")
+    assert series["pixels"].shape == (128, 2, 3, 4, 1)
+    assert series["pixels"].dtype == jnp.uint8
+    data["obses"], data["nxtobses"] = extract_obs_pair(series, spec)
+    assert_same(data, legacy)
+    # A truncated endpoint is exact even though the learner will bootstrap from it.
+    successors = np.asarray(series["pixels"][:, 1, 0, 0, 0])
+    assert np.any((successors >= 100) & (np.asarray(data["terminateds"][:, 0]) == 0))
+    assert_same(
+        replay.sample_series(128, 0.7),
+        {
+            "obs_series": series,
+            **{k: v for k, v in legacy.items() if k not in ("obses", "nxtobses")},
+        },
+    )
+    assert_same(replay._key, key)
+
+
+# Author: ksjung (tinker495). Sequence padding repeats the last state, with K steps and K+1
+# states. A uniform override on prioritized storage must omit both PER fields.
+@pytest.mark.parametrize("prioritized", [False, True])
+def test_series_sequences_and_uniform_override(prioritized):
+    replay = ring(5, prioritized, sequences=True)
+    fill_ring(replay)
+    expected = replay.peek(32)
+    expected["obs_series"] = expected.pop("obses")
+    assert replay.series_spec(sequence_length=5) == {"policy": (1, None), "pixels": (1, None)}
+    assert_same(replay.sample_series(32, sequence_length=5), expected)
+    batch = replay.sample_series(32, uniform=True, sequence_length=3)
+    assert set(batch) == {"obs_series", "filled", "actions", "rewards", "terminateds"}
+    assert batch["obs_series"]["policy"].shape == (32, 4, 3)
+    assert batch["filled"].shape == (32, 3)
+    start = np.asarray(batch["actions"][:, 0, 0])
+    for i, t in enumerate(start):
+        values = [t]
+        while len(values) <= 3:
+            if values[-1] % 5 in (1, 4):
+                values.extend([values[-1] + 100] * (4 - len(values)))
+            else:
+                values.append(values[-1] + 1)
+        np.testing.assert_array_equal(batch["obs_series"]["policy"][i, :, 0], values)
+
+
+# Author: ksjung (tinker495). #194: neither a traced input nor its bitcast may be copied
+# unchanged. #210 also requires exactly one two-endpoint observation gather per key.
+@pytest.mark.parametrize("prioritized", [False, True])
+def test_series_gathers_once_without_copying_inputs(prioritized):
+    replay = ring(3, prioritized)
+    lowered = replay._sample_series_compiled.lower(replay.state, replay._key, 32, 0.4)
+    for shape in ("3xf32", "3x4x1xui8"):
+        pattern = rf"stablehlo.gather.*\(tensor<1x10x{shape}>, .*\) -> tensor<(.+)x{shape}>"
+        assert re.findall(pattern, lowered.as_text()) == ["32x2"]
+    entry = lowered.compile().as_text().split("\nENTRY ")[1]
+    views = set(re.findall(r"(%\S+) = \S+ parameter\(", entry))
+    assert views
+    for name, operation, source in re.findall(r"(%\S+) = \S+ (bitcast|copy)\((%[^,)]+)", entry):
+        if source in views:
+            assert operation == "bitcast", f"{source} is copied"
+            views.add(name)
+
+
+class Builder:
+    def __init__(self, shape=(3,), action_type="discrete"):
+        self.action_type = action_type
+        self.shape = shape
+
+    def prepare_envs(self, **kwargs):
+        info = make_env_info({"unified_obs": self.shape}, [2], self.action_type)
+        return PreparedEnvSpec(IdleEnv(), IdleEnv(), info)
+
+
+def device_replay(need):
+    return FlashbaxReplayBuffer(replace(need, device=CPU, memory_backend="gpu"))
+
+
+def fill_agent(agent):
+    replay = agent.replay_buffer
+    shape = agent.observation_space["unified_obs"]
+    rng = np.random.default_rng(70)
+
+    def obs():
+        if len(shape) == 3:
+            x = rng.integers(0, 256, (1, *shape), dtype=np.uint8)
+        else:
+            x = rng.normal(size=(1, *shape)).astype(np.float32)
+        return {"unified_obs": x}
+
+    now = obs()
+    for i in range(32):
+        nxt = obs()
+        action = [[i % 2]] if isinstance(agent, Q_Network_Family) else [[0.2, -0.4]]
+        replay.add(now, np.float32(action), np.float32([i % 3]), nxt, [False], [i % 7 == 0])
+        now = nxt
+
+
+def q_agent(replay):
+    return DQN(
+        Builder(),
+        dqn_builder.model_builder_maker,
+        policy_kwargs={"model": MLP},
+        batch_size=BATCH,
+        buffer_size=64,
+        gradient_steps=2,
+        n_step=3,
+        memory_backend="cpu",
+        use_checkpointing=False,
+        optimizer_factory=make_optimizer_factory("adam", eps=1e-3),
+        replay_factory=replay,
+    )
+
+
+# Author: ksjung (tinker495). Two actual DQN updates must equal sequential applications of
+# the unchanged update rule on the legacy sample, including the device replay's second draw.
+@pytest.mark.parametrize("factory", [make_replay_buffer, device_replay])
+def test_dqn_trains_on_series(factory):
+    agent = q_agent(factory)
+    fill_agent(agent)
+    replay = agent.replay_buffer
+    assert agent._series_spec == SeriesSpec.from_mapping({"unified_obs": (1, 1)})
+    if factory is device_replay:
+        key = replay._key
+        batches = []
+        for _ in range(2):
+            key, batch = replay._sample_compiled(replay.state, key, BATCH, 0.4)
+            batches.append(batch)
+    else:
+        reference = q_agent(factory)
+        fill_agent(reference)
+        rows = reference.replay_buffer.sample(2 * BATCH)
+        batches = [jax.tree.map(lambda x, i=i: x[i : i + BATCH], rows) for i in (0, BATCH)]
+    state = agent._train_state
+    update = jax.jit(agent._train_step, static_argnames="diagnostics")
+    for step, batch in enumerate(batches, 1):
+        state = update(*state, np.int32(step), None, **batch, diagnostics=False)[:3]
+    legacy_method = "_sample" if factory is device_replay else "sample"
+    with patch.object(replay, legacy_method, side_effect=AssertionError("legacy sample")):
+        assert np.isfinite(agent.train_step(1, 2))
+    assert_close(agent._train_state, state)
+    if factory is device_replay:
+        assert_same(replay._key, key)
+
+
+# Author: ksjung (tinker495). Compare real host series against the same seeded legacy ferrb
+# draws and sequential pure updates, including the delayed policy and PRNG schedules.
+@pytest.mark.parametrize("name", ["TD3", "SAC", "TQC", "FlashSAC", "TD7"])
+def test_dpg_trains_on_series(name):
+    def build():
+        agent = make_agent(
+            name, replay=make_replay_buffer, gradient_steps=2, reward_normalization=False
+        )
+        fill_agent(agent)
+        return agent
+
+    agent, reference = build(), build()
+    assert agent._series_spec == SeriesSpec.from_mapping({"unified_obs": (1, 1)})
+    rows = reference.replay_buffer.sample(2 * BATCH)
+    state, key = agent._train_state, agent._train_key
+    update = jax.jit(agent._train_step, static_argnums=3)
+    for step in (1, 2):
+        batch = jax.tree.map(lambda x, step=step: x[(step - 1) * BATCH : step * BATCH], rows)
+        key, subkey = jax.random.split(key)
+        state, _ = update(state, subkey, np.int32(step), agent._update_flags(step, False), **batch)
+    with patch.object(agent.replay_buffer, "sample", side_effect=AssertionError("legacy sample")):
+        assert np.isfinite(agent.train_step(1, 2))
+    assert_same(agent._train_key, key)
+    assert_close(agent._train_state, state)
+
+
+# Author: ksjung (tinker495). Existing callers may still pass statistics for whole-state
+# pairs. The same call on a series must leave both the byte dtype and the time axis intact.
+def test_prepare_legacy_pairs_and_raw_series_with_stats():
+    agent = SimpleNamespace(batch_size=2, obs_rms=RunningMeanStd(shapes={"x": (1,)}))
+    stats = ({"x": np.float32([2])}, {"x": np.float32([4])})
+    options = dict(agent=agent, chunk_size=2, obs_stats=stats, reward_stats=None)
+    pixels = np.arange(8, dtype=np.uint8).reshape(2, 2, 2, 1)
+    data = {"obses": {"x": pixels[:, :, 0]}, "nxtobses": {"x": pixels[:, :, 1]}}
+    pairs = learner_batches(data, **options)
+    for i, field in enumerate(("obses", "nxtobses")):
+        np.testing.assert_array_equal(
+            pairs[field]["x"], (pixels[:, :, i].astype(np.float32) - 2) / 2
+        )
+    spec = SeriesSpec.from_mapping({"x": (1, 1)})
+    raw = learner_batches({"obs_series": {"x": pixels}}, series_spec=spec, **options)
+    assert raw["obs_series"]["x"].dtype == jnp.uint8
+    np.testing.assert_array_equal(raw["obs_series"]["x"], pixels)
+
+
+class FrameReplay:
+    def __init__(self, shift):
+        self.shift = shift
+
+    def series_spec(self, *, sequence_length=None):
+        return {"unified_obs": (4, self.shift)}
+
+    def sample_series(self, batch_size, beta=0.4, *, sequence_length=None, uniform=False):
+        rng = np.random.default_rng(17)
+        shape = (batch_size, 4 + self.shift, 36, 36, 1)
+        return {
+            "obs_series": {"unified_obs": rng.integers(256, size=shape, dtype=np.uint8)},
+            "actions": np.zeros((batch_size, 1), np.float32),
+            "rewards": np.ones((batch_size, 1), np.float32),
+            "terminateds": np.zeros((batch_size, 1), np.float32),
+        }
+
+
+# Author: ksjung (tinker495). #207 requires raw frames in the scan, including with RMS.
+# NumPy concatenation independently specifies both windows and the oldest-first order.
+@pytest.mark.parametrize("shift", [1, 4])
+@pytest.mark.parametrize("cls", [DQN, DDPG])
+def test_compressed_frames_enter_the_scan_unchanged(cls, shift):
+    replay = FrameReplay(shift)
+    options = dict(
+        batch_size=2,
+        buffer_size=32,
+        gradient_steps=2,
+        use_checkpointing=False,
+        optimizer_factory=make_optimizer_factory("adam"),
+        memory_backend="cpu",
+        replay_factory=lambda need: replay,
+    )
+    if cls is DQN:
+        agent = DQN(
+            Builder((36, 36, 4)),
+            dqn_builder.model_builder_maker,
+            policy_kwargs={"model": MLP},
+            **options,
+        )
+
+        def run(data):
+            batch = agent.training_lifecycle._prepare_batch(data, 2)
+            return agent._chunk_scan(
+                agent._train_state, agent._train_key, agent._update_count, batch, False
+            )
+
+    else:
+        agent = DDPG(
+            Builder((36, 36, 4), "continuous"),
+            ddpg_builder.model_builder_maker,
+            obs_rms_norm=True,
+            policy_kwargs={"actor_model": MLP, "critic_model": MLP},
+            **options,
+        )
+        seen = np.zeros((2, 36, 36, 4), np.float32)
+        seen[1] = 200
+        agent.obs_rms.update({"unified_obs": seen})
+        plan = agent._update_plan([agent._update_flags(i, False) for i in (1, 2)])
+
+        def run(data):
+            return agent._update_from_sample(
+                agent._learner, None, (split_batch(data, 2), None), agent._obs_stats(), plan
+            )
+
+    assert agent._series_spec["unified_obs"] == LeafView(4, shift)
+    data = replay.sample_series(4)
+    if cls is DDPG:
+        data["actions"] = np.zeros((4, 2), np.float32)
+    jaxpr = jax.make_jaxpr(run)(data).jaxpr
+    [scan] = [eqn for eqn in jaxpr.eqns if eqn.primitive.name == "scan"]
+    [frames] = [v.aval for v in scan.invars if v.aval.ndim >= 6]
+    assert frames.dtype == jnp.uint8
+    assert frames.shape == ((2, 2) if cls is DQN else (2, 1, 2)) + (4 + shift, 36, 36, 1)
+    legacy = dict(data)
+    pixels = legacy.pop("obs_series")["unified_obs"]
+    for name, start in (("obses", 0), ("nxtobses", shift)):
+        legacy[name] = {"unified_obs": np.concatenate([pixels[:, start + i] for i in range(4)], -1)}
+    compiled = jax.jit(run)
+    assert_close(compiled(data), compiled(legacy))
+
+
+# Author: ksjung (tinker495). Until #214 the two self-prediction learners must receive
+# flat (B, K+1, ...) sequences from both shared sampling paths and complete an update.
+@pytest.mark.parametrize("name,factory", [("SPR", make_replay_buffer), ("BBF", device_replay)])
+def test_self_prediction_still_trains_on_sequences(name, factory):
+    cls = getattr(import_module(f"jaxbl.{name}.{name.lower()}"), name)
+    maker = import_module(f"model_builder.flax.qnet.{name.lower()}_builder").model_builder_maker
+    agent = cls(
+        Builder((36, 36, 1)),
+        maker,
+        batch_size=2,
+        buffer_size=64,
+        categorial_bar_n=7,
+        param_noise=False,
+        policy_kwargs={"model": MLP},
+        use_checkpointing=False,
+        memory_backend="cpu",
+        optimizer_factory=make_optimizer_factory("adam"),
+        replay_factory=factory,
+    )
+    fill_agent(agent)
+    assert np.isfinite(agent.train_step(1, 1))
+    assert int(agent._update_count) == 1

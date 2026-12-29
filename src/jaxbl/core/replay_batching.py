@@ -8,6 +8,24 @@ its own minibatch inside the compiled call.
 import jax
 import numpy as np
 
+from jaxbl.core.replay_protocol import SeriesReplay
+from jaxbl.core.timeseries import SeriesSpec, extract_obs_pair
+
+
+def transition_spec(replay) -> SeriesSpec | None:
+    """Resolve the transition layout once, when the learner creates its replay."""
+    if isinstance(replay, SeriesReplay):
+        return SeriesSpec.from_mapping(replay.series_spec())
+    return None
+
+
+def sample_batch(agent, batch_size):
+    replay = agent.replay_buffer
+    sample = replay.sample_series if agent._series_spec is not None else replay.sample
+    if agent.prioritized_replay:
+        return sample(batch_size, agent.prioritized_replay_beta0)
+    return sample(batch_size)
+
 
 def resize_batch(data, rows):
     """Repeat a host replay sample up to ``rows`` rows."""
@@ -29,8 +47,22 @@ def host_priority_values(values):
 
 @jax.jit(static_argnames=("chunk_size", "batch_size", "flat", "obs_apply", "reward_apply"))
 def _prepare_batch(
-    batch, obs_stats, reward_stats, chunk_size, batch_size, flat, obs_apply, reward_apply
+    batch,
+    obs_stats,
+    reward_stats,
+    chunk_size,
+    batch_size,
+    flat,
+    obs_apply,
+    reward_apply,
+    series_spec: SeriesSpec | None = None,
 ):
+    if "obs_series" in batch:
+        if series_spec is None:
+            raise ValueError("obs_series requires a SeriesSpec")
+        # Registered static: the spec follows the batch through reshape and scan with no
+        # array leaves. The observations stay in their stored dtype until a single update.
+        batch["series_spec"] = series_spec
     if "weights" in batch:
         # The scale that a replay gives its weights depends on the backend and on the sample size.
         # Every update divides them by the largest weight of its own minibatch instead.
@@ -41,16 +73,32 @@ def _prepare_batch(
         batch = jax.tree.map(
             lambda value: value.reshape((chunk_size, batch_size, *value.shape[1:])), batch
         )
-    if obs_apply is not None:
-        batch["obses"] = obs_apply(batch["obses"], obs_stats)
-        batch["nxtobses"] = obs_apply(batch["nxtobses"], obs_stats)
+    # Legacy callers can still request normalized whole states. Series callers apply
+    # the same frozen statistics inside each update, after selecting its windows.
+    if obs_apply is not None and "obs_series" not in batch:
+        batch = unpack_minibatch(batch, obs_apply=obs_apply, obs_stats=obs_stats)
     if reward_apply is not None:
         batch["rewards"] = reward_apply(batch["rewards"], reward_stats)
     return batch
 
 
-def learner_batches(data, *, agent, chunk_size, obs_stats, reward_stats):
-    """Pure: normalize what a chunk of updates reads, for use inside its compiled call."""
+def unpack_minibatch(batch, *, obs_apply=None, obs_stats=None):
+    """Read and normalize just one update's observations inside the learner scan."""
+    batch = dict(batch)
+    if "obs_series" in batch:
+        batch["obses"], batch["nxtobses"] = extract_obs_pair(
+            batch.pop("obs_series"), batch.pop("series_spec")
+        )
+    if obs_stats is not None:
+        batch["obses"] = obs_apply(batch["obses"], obs_stats)
+        batch["nxtobses"] = obs_apply(batch["nxtobses"], obs_stats)
+    return batch
+
+
+def learner_batches(
+    data, *, agent, chunk_size, obs_stats=None, reward_stats, series_spec: SeriesSpec | None = None
+):
+    """Prepare weights and rewards without expanding observation windows."""
     return _prepare_batch(
         {name: value for name, value in data.items() if name != "indexes"},
         obs_stats,
@@ -59,11 +107,14 @@ def learner_batches(data, *, agent, chunk_size, obs_stats, reward_stats):
         batch_size=agent.batch_size,
         flat=True,
         obs_apply=None if obs_stats is None else agent.obs_rms.apply,
+        series_spec=series_spec,
         reward_apply=None if reward_stats is None else agent.reward_normalizer.apply,
     )
 
 
-def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
+def update_from_replay(
+    carry, update, *, agent, obs_stats, reward_stats, series_spec: SeriesSpec | None = None
+):
     """One update on a device replay: draw a minibatch, train, write its priorities back.
 
     ``carry`` is ``(learner, replay_state, replay_key)``. A scan over this step draws every
@@ -72,15 +123,19 @@ def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
     """
     learner, replay_state, replay_key = carry
     replay = agent.replay_buffer
-    replay_key, data = replay._sample(
+    sample = replay._sample_series if series_spec is not None else replay._sample
+    replay_key, data = sample(
         replay_state, replay_key, agent.batch_size, agent.prioritized_replay_beta0
     )
     batch = learner_batches(
         data,
         agent=agent,
         chunk_size=1,
-        obs_stats=obs_stats,
+        series_spec=series_spec,
         reward_stats=reward_stats,
+    )
+    batch = unpack_minibatch(
+        batch, obs_apply=None if obs_stats is None else agent.obs_rms.apply, obs_stats=obs_stats
     )
     learner, priorities, outputs = update(learner, batch)
     if agent.prioritized_replay:
@@ -95,7 +150,9 @@ def zeros_like_outputs(outputs, sharding):
     )
 
 
-def prepare_replay_batch(data, *, chunk_size, batch_size, flat=False, rewards=None):
+def prepare_replay_batch(
+    data, *, chunk_size, batch_size, flat=False, rewards=None, series_spec: SeriesSpec | None = None
+):
     """Host replay sample -> learner batch with one explicit transfer and one compiled call.
 
     PER weights are divided by the largest weight of their update's minibatch. A sample
@@ -112,6 +169,7 @@ def prepare_replay_batch(data, *, chunk_size, batch_size, flat=False, rewards=No
         batch_size=batch_size,
         flat=flat,
         obs_apply=None,
+        series_spec=series_spec,
         reward_apply=None if rewards is None else rewards.apply,
     )
     if "indexes" in data:

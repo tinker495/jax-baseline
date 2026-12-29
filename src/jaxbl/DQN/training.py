@@ -19,6 +19,7 @@ from jaxbl.core.replay_batching import (
     host_priority_values,
     prepare_replay_batch,
     resize_batch,
+    sample_batch,
     update_from_replay,
     zeros_like_outputs,
 )
@@ -120,7 +121,12 @@ class QNetTrainingLifecycle:
                 return tuple(learner), priorities, (loss, target, metrics, histograms)
 
             return update_from_replay(
-                carry, train, agent=agent, obs_stats=None, reward_stats=reward_stats
+                carry,
+                train,
+                agent=agent,
+                obs_stats=None,
+                reward_stats=reward_stats,
+                series_spec=agent._series_spec,
             )
 
         carry = learner, replay_state, replay_key
@@ -180,7 +186,7 @@ class QNetTrainingLifecycle:
             else first
         )
         horizon = agent._return_horizon(longest)
-        data = None if on_device else agent._sample_batch(chunk_size * agent.batch_size)
+        data = None if on_device else sample_batch(agent, chunk_size * agent.batch_size)
         if horizon not in self._compiled_horizons:
             # After the first update, only the annealed horizon of BBF brings in new programs.
             self._compile_updates(data, longest)
@@ -266,6 +272,7 @@ class QNetTrainingLifecycle:
             chunk_size=chunk_size,
             batch_size=self.agent.batch_size,
             flat=self.agent.flat_chunks,
+            series_spec=self.agent._series_spec,
             rewards=self.agent.reward_normalizer,
         )
 
