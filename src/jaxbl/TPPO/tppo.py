@@ -93,8 +93,8 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
         obs_rms_state=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        obses, actions, rewards, nxtobses, old_policy, values = clear_invalid_rows(
-            valid, (obses, actions, rewards, nxtobses, old_policy, values)
+        actions, rewards, old_policy, values = clear_invalid_rows(
+            valid, (actions, rewards, old_policy, values)
         )
         obses, nxtobses, obs_rms_state = self._normalize_rollout(
             obses, nxtobses, valid, obs_rms_state

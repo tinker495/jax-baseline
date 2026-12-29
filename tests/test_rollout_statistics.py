@@ -1,4 +1,7 @@
-"""Update-frozen observation normalization for on-policy learners (issue #209)."""
+"""Update-frozen observation normalization for on-policy learners (issue #209).
+
+Author comments identify the accountable maintainer. Test implementation by Codex.
+"""
 
 from types import SimpleNamespace
 
@@ -30,7 +33,7 @@ def cpu():
         yield
 
 
-# Author: Codex. #209 requires an exact no-op even before the first valid observation.
+# Author: ksjung (tinker495). #209 requires an exact no-op even before the first valid observation.
 @pytest.mark.parametrize("count", [0, 7])
 def test_all_reset_rows_preserve_every_moment(count):
     state = ({"x": np.float32([3, 4])}, {"x": np.float32([7, 2])}, np.float32(count))
@@ -45,7 +48,7 @@ def test_all_reset_rows_preserve_every_moment(count):
     np.testing.assert_array_equal(successor["x"], cleared["x"])
 
 
-# Author: Codex. #209 counts each valid worker/time row once, with no initial variance
+# Author: ksjung (tinker495). #209 counts each valid worker/time row once, with no initial variance
 # weight. A second, differently sized batch must match the pooled population moments.
 def test_masked_parallel_moments_ignore_nan_and_merge_across_rollouts():
     rms = RunningMeanStd(epsilon=0, shapes={"scalar": (), "matrix": (2, 2)})
@@ -68,13 +71,15 @@ def test_masked_parallel_moments_ignore_nan_and_merge_across_rollouts():
         np.testing.assert_allclose(variances[key], pooled.var(axis=0), rtol=1e-6)
 
 
-def linear_model(*args):
+def linear_model(observation_space, action_size, action_type, policy_kwargs):
     def actor(params, key, obs):
         x = params * obs["x"]
+        if action_type == "continuous":
+            return x, jnp.zeros_like(x)
         return jnp.concatenate((x, -x), axis=-1)
 
     def critic(params, actor_params, key, obs):
-        return params * obs["x"]
+        return params * sum(obs.values())
 
     def build(key, print_model=False):
         return actor, critic, jnp.ones(1, jnp.float32), jnp.ones(1, jnp.float32)
@@ -82,8 +87,11 @@ def linear_model(*args):
     return build
 
 
-def learner(monkeypatch, algo=PPO, env=None, env_type="SingleEnv", **kwargs):
-    info = (env, None, {"x": (1,)}, [2], 1, env_type, "discrete")
+def learner(monkeypatch, algo=PPO, env=None, env_type="SingleEnv", continuous=False, **kwargs):
+    if continuous:
+        info = (env, None, {"x": (1,), "y": (1,)}, [1], 1, env_type, "continuous")
+    else:
+        info = (env, None, {"x": (1,)}, [2], 1, env_type, "discrete")
     monkeypatch.setattr(base_class, "get_local_env_info", lambda *a, **kw: info)
     if algo is not A2C:
         kwargs = dict(lamda=1.0, minibatch_size=4, epoch_num=1) | kwargs
@@ -132,7 +140,7 @@ def discounted_targets(rewards, bootstrap):
     return np.array(targets[::-1])
 
 
-# Author: Codex. #209 requires a single snapshot for the critic and every minibatch.
+# Author: ksjung (tinker495). #209 requires a single snapshot for the critic and every minibatch.
 # With lambda=1, all interior values must cancel, leaving only the cutoff bootstrap.
 @pytest.mark.parametrize("algo", [PPO, SPO, TPPO])
 def test_gae_telescopes_under_new_snapshot_and_preserves_behavior(monkeypatch, algo):
@@ -157,7 +165,7 @@ def test_gae_telescopes_under_new_snapshot_and_preserves_behavior(monkeypatch, a
     np.testing.assert_array_equal(old_policy, batch["old_policy"][1][0])
 
 
-# Author: Codex. #209 excludes invalid rows and all successors from the moment update.
+# Author: ksjung (tinker495). #209 excludes invalid rows and all successors from the moment update.
 # A unit-slope critic gives a closed-form loss for the first and only optimizer step.
 @pytest.mark.parametrize("algo", [A2C, PPO, SPO, TPPO])
 def test_learner_counts_valid_current_rows_and_isolates_nan(monkeypatch, algo):
@@ -176,7 +184,7 @@ def test_learner_counts_valid_current_rows_and_isolates_nan(monkeypatch, algo):
         assert np.isfinite(param).all()
 
 
-# Author: Codex. #209 holds LR for every minibatch of the first nonempty rollout.
+# Author: ksjung (tinker495). #209 holds LR for every minibatch of the first nonempty rollout.
 # A uniform behavior policy gives KL > 2 * desired_kl on every normalized row, so
 # each later minibatch must reduce the rate by the documented factor of 1.5.
 @pytest.mark.parametrize("algo", [PPO, SPO])
@@ -204,7 +212,7 @@ def test_adaptive_kl_waits_for_prior_observations(monkeypatch, algo, joint):
                 assert state.count == 4 * (update + 1)
 
 
-# Author: Codex. #209 requires raw buffer entries and an unchanged acting snapshot at
+# Author: ksjung (tinker495). #209 requires raw buffer entries and an unchanged acting snapshot at
 # every step, even when stepping the next vector action before storing the current row.
 @pytest.mark.parametrize("env_type", ["SingleEnv", "VectorizedEnv"])
 def test_rollout_keeps_raw_endpoints_and_frozen_policy(monkeypatch, env_type):
@@ -249,7 +257,7 @@ def test_rollout_keeps_raw_endpoints_and_frozen_policy(monkeypatch, env_type):
     assert agent._policy_actions({"x": np.float32([[2]])}).item() == 1
 
 
-# Author: Codex. #209 keeps the existing checkpoint keys and restores the observation
+# Author: ksjung (tinker495). #209 keeps the existing checkpoint keys and restores the observation
 # count so the next update pools new rows with the saved population.
 def test_checkpoint_round_trip_and_continued_update(monkeypatch, tmp_path):
     agent = learner(monkeypatch)
@@ -268,3 +276,58 @@ def test_checkpoint_round_trip_and_continued_update(monkeypatch, tmp_path):
     assert restored.obs_rms.count == pooled.size
     np.testing.assert_allclose(restored.obs_rms.means["x"], [pooled.mean()], rtol=1e-6)
     np.testing.assert_allclose(restored.obs_rms.vars["x"], [pooled.var()], rtol=1e-6)
+
+
+# Author: ksjung (tinker495). #209 requires logged continuous PPO updates to use the
+# same valid-row snapshot for every key and both endpoints. A timeout still bootstraps
+# from its own successor, even when the following reset-only row contains NaNs.
+def test_continuous_ppo_diagnostics_with_timeout_and_masked_dict_observations(monkeypatch):
+    agent = learner(monkeypatch, continuous=True)
+    valid = np.array([[True, True, False, True]])
+    timeout = np.array([[False, True, False, False]])
+    obs = {"x": np.float32([2, 4, np.nan, 8]), "y": np.float32([1, -2, np.nan, 3])}
+    successor = {"x": np.float32([4, 6, np.nan, 12]), "y": np.float32([-2, 5, np.nan, -1])}
+    # Sample at the behavior mean with unit variance to give a known log density and KL.
+    mu = obs["x"][None, :, None] / 1.01
+    log_std = np.where(valid[..., None], np.float32(0), np.float32(np.nan))
+    batch = dict(
+        obses={key: x[None, :, None] for key, x in obs.items()},
+        nxtobses={key: x[None, :, None] for key, x in successor.items()},
+        actions=mu,
+        old_policy=(log_std - np.float32(0.5 * np.log(2 * np.pi)), (mu, log_std)),
+        rewards=np.where(valid, REWARDS[None], np.nan),
+        flags=encode_transition_flags(np.zeros_like(valid), timeout, valid),
+    )
+    metrics = {}
+
+    def log_metric(name, value, step):
+        metrics[name] = value
+
+    logger = SimpleNamespace(log_metric=log_metric)
+    with jax.transfer_guard("disallow"):
+        agent.train_step(1, logger_run=logger, log_interval=1, batch=batch)
+
+    assert agent.obs_rms.count == 3
+    current, bootstrap = {}, {}
+    for key, x in obs.items():
+        rows = x[valid[0]]
+        mean, var = rows.mean(), rows.var()
+        np.testing.assert_allclose(agent.obs_rms.means[key], [mean], rtol=1e-6)
+        np.testing.assert_allclose(agent.obs_rms.vars[key], [var], rtol=1e-6)
+        current[key] = (rows - mean) / (np.sqrt(var) + 0.01)
+        bootstrap[key] = (successor[key][[1, 3]] - mean) / (np.sqrt(var) + 0.01)
+
+    timeout_value, cutoff_value = sum(bootstrap.values())
+    targets = np.concatenate(
+        (
+            discounted_targets(REWARDS[:2], timeout_value),
+            discounted_targets(REWARDS[3:], cutoff_value),
+        )
+    )
+    values = sum(current.values())
+    critic_loss = np.mean((targets - values) ** 2)
+    kl = 0.5 * np.square(mu[valid].ravel() - current["x"]).mean()
+    assert all(np.isfinite(value).all() for value in metrics.values())
+    np.testing.assert_allclose(metrics["loss/mean_target"], targets.mean(), rtol=1e-6)
+    np.testing.assert_allclose(metrics["loss/critic_loss"], critic_loss, rtol=1e-6)
+    np.testing.assert_allclose(metrics["loss/kl_divergence"], kl, rtol=1e-6)

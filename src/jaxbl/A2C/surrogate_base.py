@@ -117,8 +117,8 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         obs_rms_state=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        obses, actions, rewards, nxtobses, old_policy, values = clear_invalid_rows(
-            valid, (obses, actions, rewards, nxtobses, old_policy, values)
+        actions, rewards, old_policy, values = clear_invalid_rows(
+            valid, (actions, rewards, old_policy, values)
         )
         obses, nxtobses, obs_rms_state = self._normalize_rollout(
             obses, nxtobses, valid, obs_rms_state
@@ -159,7 +159,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
 
     def _adapt_learning_rate(self, kl, *states, allow_kl_adapt=None):
         learning_rate = states[0].hyperparams["learning_rate"]
-        learning_rate = jnp.where(
+        adapted_lr = jnp.where(
             kl > 2.0 * self.desired_kl,
             jnp.maximum(1e-5, learning_rate / 1.5),
             jnp.where(
@@ -168,13 +168,12 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                 learning_rate,
             ),
         )
-        adapted = tuple(
-            state._replace(hyperparams={**state.hyperparams, "learning_rate": learning_rate})
+        if allow_kl_adapt is not None:
+            adapted_lr = jnp.where(allow_kl_adapt, adapted_lr, learning_rate)
+        return tuple(
+            state._replace(hyperparams={**state.hyperparams, "learning_rate": adapted_lr})
             for state in states
         )
-        if allow_kl_adapt is None:
-            return adapted
-        return select_update(allow_kl_adapt, adapted, states)
 
     def _train_step(
         self,

@@ -51,9 +51,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
     ):
         old_state = (actor_params, critic_params, actor_opt_state, critic_opt_state)
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        obses, actions, rewards, nxtobses, values = clear_invalid_rows(
-            valid, (obses, actions, rewards, nxtobses, values)
-        )
+        actions, rewards, values = clear_invalid_rows(valid, (actions, rewards, values))
         obses, nxtobses, obs_rms_state = self._normalize_rollout(
             obses, nxtobses, valid, obs_rms_state
         )

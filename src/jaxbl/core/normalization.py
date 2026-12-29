@@ -91,18 +91,10 @@ def _observe(xs, means, variances, count, frozen_stats):
     return means, variances, count, _apply(xs, stats)
 
 
-@jax.jit
-def _observe_empirical(next_xs, xs, means, variances, count):
-    next_xs = apply_empirical(next_xs, (means, variances))
-    means, variances, count = _update_moments(xs, means, variances, count)
-    return means, variances, count, next_xs, apply_empirical(xs, (means, variances))
-
-
 class RunningMeanStd:
     """Per-key running mean, variance and count of observation batches."""
 
     apply = staticmethod(_apply)
-    apply_empirical = staticmethod(apply_empirical)
 
     def __init__(self, epsilon=1e-4, shapes: dict | None = None):
         if shapes is None:
@@ -163,7 +155,7 @@ class RunningMeanStd:
         }
 
     @classmethod
-    def from_state(cls, state):
+    def from_state(cls, state, *, device=None):
         means, vars_ = state["means"], state["vars"]
         if not isinstance(means, dict) or not isinstance(vars_, dict):
             raise TypeError("Running statistics means and vars must be dictionaries")
@@ -177,34 +169,14 @@ class RunningMeanStd:
                     {key: np.asarray(arr, np.float32) for key, arr in means.items()},
                     {key: np.asarray(arr, np.float32) for key, arr in vars_.items()},
                     np.asarray(state["count"], np.float32),
-                )
+                ),
+                device,
             )
         )
 
 
 _update = jax.jit(_update_moments)
 _normalize = jax.jit(_apply)
-_normalize_empirical = jax.jit(apply_empirical)
-
-
-def normalize_empirical_observation(obs, rms: RunningMeanStd | None):
-    """Model inputs with frozen empirical statistics; identity without statistics."""
-    return obs if rms is None else _normalize_empirical(jax.device_put(obs), rms.stats)
-
-
-def observe_empirical_observations(rms: RunningMeanStd | None, next_obs, obs):
-    """On-policy rollout step in one compiled call.
-
-    ``next_obs`` is normalized with the old statistics; ``obs`` then updates them and is
-    normalized with the new ones. Identity without statistics.
-    """
-    if rms is None:
-        return next_obs, obs
-    _check_batch(obs, rms.means)
-    rms.means, rms.vars, rms.count, next_obs, obs = _observe_empirical(
-        *jax.device_put((next_obs, obs)), rms.means, rms.vars, rms.count
-    )
-    return next_obs, obs
 
 
 def _check_record_shapes(expected, values):
