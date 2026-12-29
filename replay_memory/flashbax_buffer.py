@@ -10,6 +10,7 @@ import numpy as np
 from flashbax.buffers import prioritised_trajectory_buffer, sum_tree, trajectory_buffer
 
 from jaxbl.core.replay_protocol import LocalReplayNeed, SelfPredictionReplayNeed
+from jaxbl.core.timeseries import SeriesSpec, extract_obs_pair, extract_windows
 
 # Host transitions wait in host memory for one insertion, at most this many vector steps and
 # this many bytes. The learner's update chunks have no influence on either.
@@ -101,6 +102,12 @@ class FlashbaxReplayBuffer:
     - The terminal ring has ``max(256, buffer_size // 64)`` slots, or more for many workers. When
       very short episodes fill it, the starts that need the oldest of them leave the replay.
 
+    Compression applies to images whose channel count is a multiple of ``n_frames``.
+    Stacks must shift by one frame, oldest first, and repeat the first frame on reset.
+    A life loss can end a return without resetting the frame stream.
+    The main and terminal rings keep only the newest frame. A worker's full tip is retained
+    to distinguish a continued stack from a reset, even across insertion blocks.
+
     ``add`` only copies host transitions into a staging block. Reading ``state`` first inserts the
     staged steps in their order, so a reader always sees every transition added before it. Device
     transitions are inserted at once and never staged.
@@ -119,6 +126,16 @@ class FlashbaxReplayBuffer:
         self.device = jax.devices("gpu")[0] if need.device is None else need.device
         self.max_size, self.worker_size = need.buffer_size, need.worker_size
         self.observation_space = need.observation_space
+        if need.compress_observations and not 1 <= need.n_frames <= 255:
+            raise ValueError("n_frames must be between 1 and 255")
+        self.n_frames = need.n_frames if need.compress_observations else 1
+        self._channels = {
+            key: shape[-1] // self.n_frames
+            for key, shape in self.observation_space.items()
+            if self.n_frames > 1 and len(shape) >= 3 and shape[-1] % self.n_frames == 0
+        }
+        if self.n_frames > 1 and not self._channels:
+            raise ValueError("compress_observations needs an image stack of n_frames frames")
         self.gamma, self.priority, self.seed = need.gamma, priority, need.seed
         self.prediction_depth = (
             need.prediction_depth if isinstance(need, SelfPredictionReplayNeed) else None
@@ -126,11 +143,15 @@ class FlashbaxReplayBuffer:
         self.n_step = need.n_step
         self.depth = self.prediction_depth or self.n_step
         self.window = self.depth + 1
-        # The newest ``depth`` steps are incomplete, so they come on top of the capacity. With two
-        # complete ones per worker and the terminal observations that they can need, a replay with
-        # a reset-only step after every other one always has a start left.
-        self._times = max(2, -(-self.max_size // self.worker_size)) + self.depth
-        self._terminal_slots = max(256, self.max_size // 64, (self.window + 2) * self.worker_size)
+        # The newest ``depth`` steps are incomplete. Keep two complete starts and room for
+        # their history even if a reset-only row separates each pair of stored steps.
+        self._past = 2 * (self.n_frames - 1)
+        self._times = max(2 + self._past, -(-self.max_size // self.worker_size)) + self.depth
+        # A no-op after life loss can leave a terminal frame in a later stack. Keep
+        # these frames at least until all dependent starts have become complete.
+        self._terminal_slots = max(
+            256, self.max_size // 64, (self.window + 2 + self._past) * self.worker_size
+        )
         layout = dict(
             add_batch_size=self.worker_size,
             max_length_time_axis=self._times,
@@ -199,6 +220,12 @@ class FlashbaxReplayBuffer:
     def state(self, state):
         self._state = state
 
+    def _newest(self, observations):
+        return {
+            key: value[..., -self._channels[key] :] if key in self._channels else value
+            for key, value in observations.items()
+        }
+
     def _init(self):
         step, flags, _ = jax.tree.map(
             lambda spec: jnp.zeros(spec.shape, spec.dtype), self._input_specs
@@ -206,6 +233,10 @@ class FlashbaxReplayBuffer:
         last_nxtobs = step.pop("nxtobses")
         row, flag = jax.tree.map(lambda value: value[0], (step, flags))
         index = jnp.zeros((), jnp.int32)
+        if self._channels:
+            row["obses"] = self._newest(row["obses"])
+            row["stack_depth"] = jnp.zeros((), jnp.uint8)
+            row["frame_count"] = jnp.zeros((), jnp.uint8)
         blocks = -(-self.worker_size * self._times // BLOCK)
         return _State(
             buf=self.buffer.init({**row, "ends": flag, "term_slot": index, "valid": flag}),
@@ -332,6 +363,15 @@ class FlashbaxReplayBuffer:
             batch.pop("nxtobses"),
         )
         still_open = jnp.concatenate((state.last_open[None], active & ~reported))
+        if self._channels:
+            # A masked step contributes no frames. Keep the most recent real tip, including
+            # after a life loss when the next stack can still continue the same game.
+            latest = jax.lax.cummax(jnp.where(active, jnp.arange(1, count + 1)[:, None], 0))
+            latest = jnp.pad(latest, ((1, 0), (0, 0)))
+            nxtobs = {
+                key: value[latest, jnp.arange(self.worker_size)] if key in self._channels else value
+                for key, value in nxtobs.items()
+            }
         same = jax.tree.map(
             lambda obs, last: jnp.all((obs == last[:-1]).reshape(*active.shape, -1), axis=-1),
             batch["obses"],
@@ -351,6 +391,9 @@ class FlashbaxReplayBuffer:
         ends = term_slot < slots
 
         rows = {**batch, "ends": ends[1:], "term_slot": term_slot[1:], "valid": active}
+        if self._channels:
+            rows.update(self._frame_metadata(state, active, batch["obses"], same, latest))
+            rows["obses"] = self._newest(rows["obses"])
         buf = trajectory_buffer.add(
             state.buf, jax.tree.map(lambda value: value.swapaxes(0, 1), rows)
         )
@@ -367,7 +410,7 @@ class FlashbaxReplayBuffer:
         terminal = jax.tree.map(
             lambda ring, value: ring.at[term_slot].set(value, mode="drop"),
             state.terminal,
-            {"obses": nxtobs, "row": row, "step": step},
+            {"obses": self._newest(nxtobs), "row": row, "step": step},
         )
         state = state._replace(
             buf=buf.replace(experience=experience),
@@ -375,16 +418,76 @@ class FlashbaxReplayBuffer:
             term_write=(state.term_write + jnp.sum(ends, dtype=jnp.int32)) % slots,
             steps=state.steps + count,
             # Not a plain copy of the input: CUDA graphs fail to copy from arrays that torch and
-            # JAX allocate in turns. A step that nothing can continue leaves zeros.
-            last_nxtobs=jax.tree.map(
-                lambda value: jnp.where(
-                    jnp.expand_dims(still_open[-1], range(1, value.ndim - 1)), value[-1], 0
-                ),
-                nxtobs,
-            ),
+            # JAX allocate in turns. Stacks retain their last active tip across episode ends.
+            last_nxtobs={
+                key: jnp.where(
+                    jnp.expand_dims(
+                        latest[-1] > 0 if key in self._channels else still_open[-1],
+                        range(1, value.ndim - 1),
+                    ),
+                    value[-1],
+                    state.last_nxtobs[key] if key in self._channels else 0,
+                )
+                for key, value in nxtobs.items()
+            },
             last_open=still_open[-1],
         )
         return self._update_live(state, count, lost), pending
+
+    def _frame_metadata(self, state, active, observations, same, latest):
+        """Count frames independently of return boundaries, including through masked resets.
+
+        A step contributes its newest frame. A life reset that took an unseen no-op
+        contributes two: the preceding terminal frame, then the new one. Like ferrb,
+        use only the stacked keys to decide whether a stream continues or restarts.
+        """
+        previous = (state.steps - 1) % self._times
+        depth = state.buf.experience["stack_depth"][:, previous].astype(jnp.int32)
+        continued = jnp.all(jnp.stack([same[key] for key in self._channels]), axis=0)
+        repeats = []
+        for key, channels in self._channels.items():
+            obs = observations[key]
+            repeats.append(
+                jnp.all(obs[..., channels:] == obs[..., :-channels], axis=tuple(range(2, obs.ndim)))
+            )
+        first = (depth == 0) & (latest[:-1] == 0)
+        restart = active & (first | (~continued & jnp.all(jnp.stack(repeats), axis=0)))
+        skipped = active & ~continued & ~restart
+        count = active.astype(jnp.int32) + skipped
+        # Subtract the cumulative count just before the latest reset. Widen before
+        # addition so a stream longer than 255 frames never wraps to depth zero.
+        end = jnp.cumsum(count, axis=0)
+        start = jax.lax.cummax(jnp.where(restart, end - 1, -depth))
+        return {
+            "stack_depth": jnp.minimum(end - start, self.n_frames).astype(jnp.uint8),
+            "frame_count": count.astype(jnp.uint8),
+        }
+
+    def _lost_history(self, state, lost):
+        """Retire stacks reaching back to an overwritten main or terminal frame."""
+        stored = state.buf.experience
+        oldest = jnp.maximum(state.steps - self._times, 0)
+        distance = jnp.arange(self._past)
+
+        def dependents(workers, step):
+            times = (step[..., None] + distance) % self._times
+            counts = stored["frame_count"][workers[..., None], times]
+            end = jnp.cumsum(counts, axis=-1, dtype=jnp.int32)
+            # If the first active step skipped a frame, that frame belongs to the
+            # preceding step. Its terminal slot is no longer safe to read.
+            first_skipped = (counts == 2) & (end == 2)
+            skipped = jax.lax.cummax(first_skipped.astype(jnp.int32), axis=end.ndim - 1)
+            missing = stored["stack_depth"][workers[..., None], times] > end - skipped
+            return workers[..., None] * self._times + times, missing, skipped
+
+        workers = jnp.arange(self.worker_size)
+        rows, missing, _ = dependents(workers, oldest)
+        stale = jnp.where(missing, rows, state.live.size)
+        rows, missing, skipped = dependents(lost["row"] // self._times, lost["step"] + 1)
+        stored_end = (lost["step"] >= oldest)[..., None]
+        written = lost["step"][..., None] + 1 + distance < state.steps
+        retired = jnp.where(stored_end & written & (skipped > 0) & missing, rows, state.live.size)
+        return jnp.concatenate((stale.ravel(), retired.ravel()))
 
     def _update_live(self, state, count, lost):
         """Follow ``count`` new steps and the ``lost`` terminal observations in what is live."""
@@ -397,6 +500,8 @@ class FlashbaxReplayBuffer:
         row = lost["row"][..., None] // self._times * self._times + step % self._times
         stored = step >= jnp.maximum(state.steps - self._times, 0)
         orphaned = jnp.where(stored, row, state.live.size).reshape(-1)
+        if self._channels:
+            orphaned = jnp.concatenate((orphaned, self._lost_history(state, lost)))
         # Flashbax's own padding can lie inside of ours.
         capacity = self.worker_size * self._times
         fresh = jnp.where(fresh < capacity, fresh, state.live.size)
@@ -436,7 +541,12 @@ class FlashbaxReplayBuffer:
     def series_spec(
         self, *, sequence_length: int | None = None
     ) -> dict[str, tuple[int, int | None]]:
-        return {key: (1, 1 if sequence_length is None else None) for key in self.observation_space}
+        spec = {}
+        for key in self.observation_space:
+            window = self.n_frames if key in self._channels else 1
+            shift = 1 if self.n_step == 1 else window
+            spec[key] = (window, shift if sequence_length is None else None)
+        return spec
 
     def sample_series(
         self,
@@ -476,8 +586,20 @@ class FlashbaxReplayBuffer:
         return self._sample_compiled(self.state, self._key, batch_size, beta)[1]
 
     def _sample(self, state, key, batch_size, beta):
+        length = self.prediction_depth
+        if self._channels:
+            key, batch = self._sample_series(state, key, batch_size, beta, sequence_length=length)
+            spec = SeriesSpec.from_mapping(self.series_spec(sequence_length=length))
+            observations = batch.pop("obs_series")
+            if length is None:
+                batch["obses"], batch["nxtobses"] = extract_obs_pair(observations, spec)
+            else:
+                batch["obses"] = extract_windows(
+                    observations, spec, range(length + 1), filled=batch["filled"]
+                )
+            return key, batch
         key, rows, info = self._draw_rows(state, key, batch_size, beta)
-        return key, {**self._read(state, rows, self.prediction_depth), **info}
+        return key, {**self._read(state, rows, length), **info}
 
     def _sample_series(self, state, key, batch_size, beta, *, sequence_length=None, uniform=False):
         key, rows, info = self._draw_rows(state, key, batch_size, beta, uniform)
@@ -523,8 +645,11 @@ class FlashbaxReplayBuffer:
             raise ValueError(f"sequence_length must be between 1 and {self.depth}")
         stored = dict(state.buf.experience)
         # N-step returns need only the first observation and the last one of a window.
-        if sequence_length is None:
+        if sequence_length is None or self._channels:
             obses = stored.pop("obses")
+        if self._channels:
+            stored.pop("frame_count")
+            stored.pop("stack_depth")
         windows = prioritised_trajectory_buffer._get_sample_trajectories(
             rows, self._times, 1, depth + 1, state.buf.replace(experience=stored)
         )
@@ -539,17 +664,22 @@ class FlashbaxReplayBuffer:
         def select(mask, value, other):
             return jnp.where(jnp.expand_dims(mask, range(mask.ndim, value.ndim)), value, other)
 
+        if self._channels:
+            observations = self._read_series(state, rows, sequence_length, steps, ended, slots)
+        elif sequence_length is not None:
+            observations = jax.tree.map(
+                lambda obs, ring: select(ended[:, None] & ~filled, ring[slots, None], obs),
+                windows["obses"],
+                state.terminal["obses"],
+            )
+
         if sequence_length is not None:
             # The final state is already in the window unless the episode ended. In that
             # case repeat the terminal observation from the end through the padded tail.
             repeated = samples[:, None], jnp.minimum(positions[:-1], last[:, None])
             observation_key = "obs_series" if series else "obses"
             return {
-                observation_key: jax.tree.map(
-                    lambda obs, ring: select(ended[:, None] & ~filled, ring[slots, None], obs),
-                    windows["obses"],
-                    state.terminal["obses"],
-                ),
+                observation_key: observations,
                 **{key: windows[key][repeated] for key in ("actions", "rewards", "terminateds")},
                 "filled": filled[:, :-1],
             }
@@ -568,7 +698,9 @@ class FlashbaxReplayBuffer:
             "rewards": returns[:, None],
             "terminateds": windows["terminateds"][samples, last].astype(jnp.float32)[:, None],
         }
-        if series:
+        if self._channels:
+            batch["obs_series"] = observations
+        elif series:
             # One (batch, 2) gather per key. Only a successor can be a terminal observation.
             pairs = observe(jnp.stack((rows, following), axis=1))
             terminal = jnp.stack((jnp.zeros_like(ended), ended), axis=1)
@@ -585,6 +717,68 @@ class FlashbaxReplayBuffer:
                 state.terminal["obses"],
             )
         return batch
+
+    def _stack_sources(self, stored, workers, start):
+        """Time columns of one stack per sample, with terminal columns complemented.
+
+        Work backwards in frame age, ignoring masked steps. Only metadata is read for
+        this search. All image keys share the same resulting gather.
+        """
+        times = (start - jnp.arange(self._past + 1)) % self._times
+        counts = stored["frame_count"][workers, times].astype(jnp.int32)
+        age = jnp.cumsum(counts, axis=1) - counts
+        rows = jnp.arange(len(start))[:, None]
+        frames = self.n_frames
+        sources = jnp.zeros((len(start), frames), jnp.int32)
+        sources = sources.at[rows, jnp.where(counts > 0, age, frames)].set(times, mode="drop")
+        # The preceding real step is either adjacent or across a reset-only row.
+        previous = (times - 1) % self._times
+        previous = jnp.where(
+            stored["valid"][workers, previous], previous, (times - 2) % self._times
+        )
+        sources = sources.at[rows, jnp.where(counts == 2, age + 1, frames)].set(
+            ~previous, mode="drop"
+        )
+        depth = stored["stack_depth"][workers, start].astype(jnp.int32)
+        return sources[rows, jnp.minimum(jnp.arange(frames - 1, -1, -1), depth - 1)]
+
+    def _read_series(self, state, rows, sequence_length, steps, ended, slots):
+        """Gather one compact timeline per key, including the true terminal frame.
+
+        Within a return all frames after the initial stack are consecutive. Even when
+        cut short, a multi-step successor occupies a separate full window.
+        """
+        stored = state.buf.experience
+        workers = rows[:, None] // self._times
+        start = rows[:, None] % self._times
+        history = self._stack_sources(stored, workers, start)
+        steps = steps[:, None]
+        if sequence_length is not None:
+            positions = jnp.arange(1, sequence_length + 1)
+            tail = start + positions
+            terminal = ended[:, None] & (positions >= steps)
+        else:
+            tail = start + steps
+            terminal = ended[:, None]
+            if self.n_step > 1:
+                # The last real stack loses its oldest frame and gains the successor.
+                last = (start + steps - 1) % self._times
+                prefix = self._stack_sources(stored, workers, last)[:, 1:]
+                history = jnp.concatenate((history, prefix), axis=1)
+
+        observations = {}
+        for key, ring in stored["obses"].items():
+            first = history if key in self._channels else start
+            source = jnp.concatenate((first, tail), axis=1)
+            skipped = source < 0
+            times = jnp.where(skipped, ~source, source) % self._times
+            replace = jnp.pad(terminal, ((0, 0), (first.shape[1], 0)))
+            boundary = jnp.where(skipped, stored["term_slot"][workers, times], slots[:, None])
+            mask = (replace | skipped).reshape(*times.shape, *(1,) * (ring.ndim - 2))
+            observations[key] = jnp.where(
+                mask, state.terminal["obses"][key][boundary], ring[workers, times]
+            )
+        return observations
 
     def update_priorities(self, indexes, priorities):
         if self.priority is None:
