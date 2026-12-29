@@ -44,6 +44,12 @@ from jaxbl.core.rollout_stats import (
     device_episode_step,
 )
 from jaxbl.core.seeding import key_gen, set_global_seeds
+from jaxbl.core.timeseries import (
+    LeafView,
+    SeriesSpec,
+    evaluate_series_values,
+    pack_endpoints,
+)
 from jaxbl.core.training_session import TrainingSession
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.policy_math import categorical_log_prob
@@ -226,6 +232,11 @@ class Actor_Critic_Policy_Gradient_Family:
             self.obs_rms.means, self.obs_rms.vars, self.obs_rms.count = state
 
     @property
+    def _obs_stats(self):
+        """Statistics that acting uses until the next update, or None without normalization."""
+        return None if self.obs_rms is None else self.obs_rms.stats
+
+    @property
     def _optimizer_states(self):
         # Keep the learner's two argument slots. None has no device leaves.
         if self.joint_optimization:
@@ -326,7 +337,10 @@ class Actor_Critic_Policy_Gradient_Family:
     def train_step(self, steps, logger_run=None, log_interval=None, batch=None):
         """Update from ``batch``, or from the rollout in ``self.buffer`` without one."""
         diagnostics = self._metrics_due(steps, logger_run, log_interval)
-        batch = self.buffer.get_buffer() if batch is None else batch
+        if batch is None:
+            # The rollout loops finish the buffer. Other callers may still fill it with pairs (#218).
+            buffer = self.buffer
+            batch = buffer.get_series() if buffer.finished else buffer.get_buffer()
         result = self._train_step(
             self.actor_params,
             self.critic_params,
@@ -388,7 +402,7 @@ class Actor_Critic_Policy_Gradient_Family:
             self.actor_params,
             jax.device_put(obs, self.memory_device),
             self._action_key,
-            None if self.obs_rms is None else self.obs_rms.stats,
+            self._obs_stats,
         )
         if self.memory_backend == "cpu":
             return jax.device_get((actions, step_actions, old_policy))
@@ -410,41 +424,69 @@ class Actor_Critic_Policy_Gradient_Family:
         return actions, step_actions, old_policy if self._store_old_policy else None, key
 
     @staticmethod
-    def _normalize_rollout(obses, nxtobses, valid, obs_rms_state):
-        """Count valid current observations once and freeze the result for both endpoints."""
-        if obs_rms_state is not None:
-            obs_rms_state = update_moments_masked(obses, valid, *obs_rms_state)
-            stats = obs_rms_state[:2]
-            obses = apply_empirical(obses, stats)
-            nxtobses = apply_empirical(nxtobses, stats)
-        # Moments mask their own reductions. Clear model inputs once, after centering.
-        obses, nxtobses = clear_invalid_rows(valid, (obses, nxtobses))
-        return obses, nxtobses, obs_rms_state
+    def _as_series(obs_series, obses, nxtobses):
+        """``obs_series``, or the legacy ``(obses, nxtobses)`` pairs as rollouts of one step (#218)."""
+        if obs_series is not None:
+            return obs_series
+        obses, nxtobses = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), (obses, nxtobses))
+        return pack_endpoints(obses, nxtobses)
 
-    def _evaluate(self, critic_params, actor_params, key, obses, nxtobses):
-        """Evaluate current and successor observations under the same normalization."""
-        critic = jax.vmap(self.critic, in_axes=(None, None, None, 0))
-        return (
-            critic(critic_params, actor_params, key, obses),
-            critic(critic_params, actor_params, key, convert_normalized_obs(nxtobses)),
+    @staticmethod
+    def _model_inputs(obses, obs_stats, valid=None):
+        """Float model inputs from observations in their stored dtype, one row each.
+
+        Centering moves the cleared rows away from 0, so rows that are not ``valid`` are cleared
+        again: with a small variance they could overflow a model and turn its gradient into NaN.
+        """
+        inputs = convert_normalized_obs(apply_empirical(obses, obs_stats))
+        if obs_stats is None or valid is None:
+            return inputs
+        return clear_invalid_rows(valid.reshape(-1), inputs)
+
+    def _evaluate_rollout(self, actor_params, critic_params, key, obs_series, valid, obs_rms_state):
+        """Read a rollout with one critic pass over each stored observation.
+
+        Returns the observations of the steps, flattened to one row each and still in their stored
+        dtype, the worker-major values of these observations and of the entries after them, and the
+        statistics that include the valid steps, which normalize everything in this update.
+        """
+        steps_valid = valid.reshape(next(iter(obs_series.values())).shape[0], -1)
+        # The entry after the last step belongs to no step. It only serves as the final bootstrap.
+        # No other step reads the entry after an episode end, so clearing it is safe.
+        stored = jnp.pad(steps_valid, ((0, 0), (0, 1)), constant_values=True)
+        obs_series = clear_invalid_rows(stored, obs_series)
+        obses = {key: value[:, :-1] for key, value in obs_series.items()}
+        obs_stats = None
+        if obs_rms_state is not None:
+            obs_rms_state = update_moments_masked(obses, steps_valid, *obs_rms_state)
+            obs_stats = obs_rms_state[:2]
+
+        def critic(obses):
+            return self.critic(
+                critic_params, actor_params, key, self._model_inputs(obses, obs_stats)
+            )
+
+        spec = SeriesSpec.from_mapping(dict.fromkeys(obs_series, LeafView(1, 1)))
+        values, next_values = (
+            value.reshape(*valid.shape, *value.shape[2:])
+            for value in evaluate_series_values(critic, obs_series, spec)
         )
+        obses = {key: value.reshape(-1, *value.shape[2:]) for key, value in obses.items()}
+        return obses, clear_invalid_rows(valid, values), next_values, obs_rms_state
 
     @jax.jit(static_argnums=0)
-    def _compiled_rollout(self, actor_params, critic_params, carry):
+    def _compiled_rollout(self, actor_params, obs_stats, carry):
         """Act and step the environment ``batch_size`` times.
 
-        Returns the carry, the worker-major batch of the learner and the episode rows. Policy and
-        value read each observation once. The next action's observation is the successor of a
-        transition, also after a timeout, so its value serves as the bootstrap and the batch needs
-        no successor observations.
+        Returns the carry, the batch that ``EpochBuffer.get_series`` would return for these steps,
+        and the episode rows.
         """
-
-        def value(obs):
-            return self.critic(critic_params, actor_params, None, convert_normalized_obs(obs))
 
         def step(carry, _):
             env_state, obs, key, episode_state, transitions = carry
-            actions, step_actions, old_policy, key = self._sample_actions(actor_params, obs, key)
+            actions, step_actions, old_policy, key = self._sample_actions(
+                actor_params, obs, key, obs_stats
+            )
             env_state, result = self.env.compiled_step(env_state, step_actions)
             episode_state, transitions, rewards, flags, completed = _device_rollout_step(
                 episode_state,
@@ -454,22 +496,16 @@ class Actor_Critic_Policy_Gradient_Family:
                 result.truncateds,
                 result.autoreset,
             )
-            batch = {
-                "obses": obs,
-                "actions": actions,
-                "rewards": rewards,
-                "nxtobses": None,
-                "flags": flags,
-                "values": value(obs),
-            }
+            batch = {"actions": actions, "rewards": rewards, "flags": flags}
             if old_policy is not None:
                 batch["old_policy"] = old_policy
             carry = env_state, result.next_obs, key, episode_state, transitions
-            return carry, (batch, completed)
+            return carry, (obs, batch, completed)
 
-        carry, (batch, completed) = jax.lax.scan(step, carry, None, length=self.batch_size)
-        values = batch["values"]
-        batch["values"] = values, jnp.concatenate((values[1:], value(carry[1])[None]))
+        carry, (obses, batch, completed) = jax.lax.scan(step, carry, None, length=self.batch_size)
+        batch["obs_series"] = jax.tree.map(
+            lambda x, final: jnp.concatenate((x, final[None])), obses, carry[1]
+        )
         return carry, jax.tree.map(lambda x: jnp.swapaxes(x, 0, 1), batch), completed
 
     def _policy_actions(self, obs):
@@ -480,7 +516,7 @@ class Actor_Critic_Policy_Gradient_Family:
         actions = self._eval_actions(
             self.actor_params,
             jax.device_put(obs, self.memory_device),
-            None if self.obs_rms is None else self.obs_rms.stats,
+            self._obs_stats,
         )
         return (
             actions if isinstance(next(iter(obs.values())), jax.Array) else jax.device_get(actions)
@@ -617,6 +653,8 @@ class Actor_Critic_Policy_Gradient_Family:
         self._initial_reset = None
         device_env = isinstance(next(iter(obs.values())), jax.Array)
         obs = self._rollout_observation(batch_observation(obs))
+        # A run that was interrupted, or ended between two updates, leaves rows behind.
+        self.buffer.clear()
         self.lossque = deque(maxlen=10)
         self.rollout_tracker = EpisodeTracker(ctx.logger_run.log_metric, ctx.log_interval)
         eval_result = None
@@ -634,28 +672,19 @@ class Actor_Critic_Policy_Gradient_Family:
             log_environment_metrics(self.env, ctx.logger_run, steps, flush=log_due)
             if log_due:
                 last_log_step = steps
-            next_obs = batch_observation(next_obs)
-            if terminated or truncated:
-                next_obs = {key: value.copy() for key, value in next_obs.items()}
-                action_observation, _ = self.env.reset()
-                action_observation = self._rollout_observation(
-                    batch_observation(action_observation)
-                )
-            else:
-                next_obs = self._rollout_observation(next_obs)
-                action_observation = next_obs
             self.buffer.add(
                 obs,
                 actions,
                 [reward],
-                next_obs,
-                # The explicit reset above leaves no reset-only row.
-                encode_transition_flags(np.array([terminated]), np.array([truncated]), True),
+                # The explicit reset below leaves no reset-only row.
+                flags=encode_transition_flags(np.array([terminated]), np.array([truncated]), True),
                 old_policy=old_policy,
             )
             score += float(reward)
             eplen += 1
-            obs = action_observation
+            if terminated or truncated:
+                next_obs, _ = self.env.reset()
+            obs = self._rollout_observation(batch_observation(next_obs))
 
             if terminated or truncated:
                 self.rollout_tracker.record(
@@ -668,6 +697,7 @@ class Actor_Critic_Policy_Gradient_Family:
                 eplen = 0
 
             if (steps + 1) % self.batch_size == 0:
+                self.buffer.finish(obs)
                 loss = self.train_step(
                     steps, logger_run=ctx.logger_run, log_interval=ctx.log_interval
                 )
@@ -749,7 +779,7 @@ class Actor_Critic_Policy_Gradient_Family:
         transitions = no_transitions
         env_state, obs = self.env.begin_compiled_steps(self.memory_device)
         # Compile now what leftover steps need, not at the end of training. The result is dropped.
-        self._sample_actions(self.actor_params, obs, self._action_key, None)
+        self._sample_actions(self.actor_params, obs, self._action_key, self._obs_stats)
         rollout_size = self.batch_size * self.worker_size
         eval_result = None
         last_log_step = 0
@@ -759,7 +789,7 @@ class Actor_Critic_Policy_Gradient_Family:
             if train_due:
                 carry = env_state, obs, self._action_key, episode_state, transitions
                 carry, batch, completed = self._compiled_rollout(
-                    self.actor_params, self.critic_params, carry
+                    self.actor_params, self._obs_stats, carry
                 )
                 env_state, obs, self._action_key, episode_state, transitions = carry
                 first_step = steps - (self.batch_size - 1) * self.worker_size
@@ -800,15 +830,15 @@ class Actor_Critic_Policy_Gradient_Family:
                     env_state, obs = self.env.begin_compiled_steps(self.memory_device)
 
     def learn_VectorizedEnv(self, ctx):
-        # Compiled rollouts cache values before the learner can update observation statistics.
         if (
             not self._host_rollouts
-            and self.obs_rms is None
             and isinstance(self.env, CompiledVectorizedEnv)
             and self.env.supports_compiled_steps(self._action_key.device.platform)
         ):
             self._learn_compiled_rollouts(ctx)
             return
+        # A run that was interrupted, or ended between two updates, leaves rows behind.
+        self.buffer.clear()
         self.rollout_tracker = EpisodeTracker(ctx.logger_run.log_metric, ctx.log_interval)
         obs = self.env.current_obs()
         device_rollout = self.memory_backend == "gpu" and isinstance(
@@ -846,13 +876,7 @@ class Actor_Critic_Policy_Gradient_Family:
             if first:
                 self.env.step(step_actions)
                 first = False
-            (
-                next_obses,
-                rewards,
-                terminateds,
-                truncateds,
-                infos,
-            ) = self.env.get_result()
+            _, rewards, terminateds, truncateds, infos = self.env.get_result()
             log_due = steps - last_log_step >= ctx.log_interval
             log_environment_metrics(
                 self.env,
@@ -862,15 +886,11 @@ class Actor_Critic_Policy_Gradient_Family:
             )
             if log_due:
                 last_log_step = steps
-            if next_step is not end:
-                # Reuse the upload only when the successor is also the next action's input.
-                # An autoreset can supply a distinct observation for the next action.
-                current_obs = self.env.current_obs()
-                action_observation = self._rollout_observation(current_obs)
-                if current_obs is next_obses:
-                    next_obses = action_observation
-
             train_due = (steps + self.worker_size) % (self.batch_size * self.worker_size) == 0
+            if train_due or next_step is not end:
+                # One upload serves the next action, its row, and the end of this rollout.
+                action_observation = self._rollout_observation(self.env.current_obs())
+
             if not train_due and next_step is not end:
                 # Keep the async overlap except when train_step changes the policy.
                 next_actions, next_step_actions, next_old_policy = self.sample_actions(
@@ -887,14 +907,7 @@ class Actor_Critic_Policy_Gradient_Family:
                     truncateds,
                     vector_autoreset_mask(self.env, terminateds, truncateds, infos),
                 )
-                self.buffer.add(
-                    obs,
-                    actions,
-                    rewards,
-                    next_obses,
-                    flags,
-                    old_policy=old_policy,
-                )
+                self.buffer.add(obs, actions, rewards, flags=flags, old_policy=old_policy)
                 reports.add(steps, completed)
                 if log_due or next_step is end:
                     # Episode stats are only read when logging: one download.
@@ -904,22 +917,16 @@ class Actor_Critic_Policy_Gradient_Family:
                 autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
                 if isinstance(rewards, jax.Array):
                     # A device simulator's step leaves the device here, in one explicit download.
-                    obs, next_obses, rewards, terminateds, truncateds, autoreset = jax.device_get(
-                        (obs, next_obses, rewards, terminateds, truncateds, autoreset)
+                    obs, rewards, terminateds, truncateds, autoreset = jax.device_get(
+                        (obs, rewards, terminateds, truncateds, autoreset)
                     )
                 active = episodes.step(steps, rewards, terminateds, truncateds, autoreset)
                 ctx.progress.env_steps += int(active.sum())
                 flags = encode_transition_flags(terminateds, truncateds, active)
-                self.buffer.add(
-                    obs,
-                    actions,
-                    rewards,
-                    next_obses,
-                    flags,
-                    old_policy=old_policy,
-                )
+                self.buffer.add(obs, actions, rewards, flags=flags, old_policy=old_policy)
 
             if train_due:
+                self.buffer.finish(action_observation)
                 loss = self.train_step(
                     steps, logger_run=ctx.logger_run, log_interval=ctx.log_interval
                 )
@@ -932,8 +939,6 @@ class Actor_Critic_Policy_Gradient_Family:
                     self.env.step(next_step_actions)
 
             if next_step is not end:
-                # The successor stored in replay may be a terminal observation;
-                # the action just sent belongs to the env's current observation.
                 obs = action_observation
                 actions = next_actions
                 old_policy = next_old_policy

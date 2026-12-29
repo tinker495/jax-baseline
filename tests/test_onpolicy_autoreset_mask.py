@@ -452,7 +452,8 @@ def reference_gae(rewards, terminated, truncated, valid, values, next_values):
         for t in range(step, rewards.shape[1]):
             if not valid[worker, t]:
                 break
-            bootstrap = 0.0 if terminated[worker, t] else next_values[worker, t]
+            bootstrap = (values if truncated[worker, t] else next_values)[worker, t]
+            bootstrap = 0.0 if terminated[worker, t] else bootstrap
             adv[worker, step] += discount * (
                 rewards[worker, t] + GAMMA * bootstrap - values[worker, t]
             )
@@ -468,8 +469,8 @@ def with_known_critic(agent):
     return agent
 
 
-# A timeout bootstraps from the successor stored with it, a termination does not, and neither passes
-# a reset-only row.
+# A timeout bootstraps from the value of its own observation (epic #207), a termination does not, and
+# neither passes a reset-only row.
 @every_surrogate
 def test_advantages_bootstrap_timeouts_and_stop_at_resets(algo):
     agent = with_known_critic(make_agent(algo))
@@ -502,7 +503,7 @@ def test_gae_stops_at_ignored_rows_without_a_terminal_flag():
 # A2C uses the discounted return, which bootstraps after the last row as well.
 def test_returns_bootstrap_timeouts_and_stop_at_resets():
     rng = np.random.default_rng(3)
-    rewards, next_values = rng.normal(size=(2, WORKERS, STEPS)).astype(np.float32)
+    rewards, values, next_values = rng.normal(size=(3, WORKERS, STEPS)).astype(np.float32)
     expected = np.zeros((WORKERS, STEPS))
     for worker, step in np.argwhere(VALID):
         discount = 1.0
@@ -511,13 +512,15 @@ def test_returns_bootstrap_timeouts_and_stop_at_resets():
             discount *= GAMMA
             if TERMINATED[worker, t]:
                 break
-            if TRUNCATED[worker, t] or t == STEPS - 1:
-                expected[worker, step] += discount * next_values[worker, t]
+            if TRUNCATED[worker, t]:
+                expected[worker, step] += discount * values[worker, t]
                 break
+            if t == STEPS - 1:
+                expected[worker, step] += discount * next_values[worker, t]
     # Data of an ignored row must not matter, however large it is.
     rewards[~VALID] = 1e6
-    actual = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, None, 0))(
-        rewards, TERMINATED, TRUNCATED, next_values[..., None], GAMMA, VALID
+    actual = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, 0, None, 0))(
+        rewards, TERMINATED, TRUNCATED, values[..., None], next_values[..., None], GAMMA, VALID
     )
     np.testing.assert_allclose(actual[..., 0], expected, rtol=1e-5, atol=1e-6)
 

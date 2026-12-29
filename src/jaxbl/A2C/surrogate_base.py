@@ -7,7 +7,6 @@ import optax
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
 from jaxbl.core.epoch_buffer import clear_invalid_rows, decode_transition_flags
 from jaxbl.core.update_schedule import SCAN_UNROLL
-from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import rollout_metrics
 from jaxbl.math.param_updates import add_shared_critic_grad, select_update
 from jaxbl.math.returns import (
@@ -107,27 +106,22 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         actor_params,
         critic_params,
         key,
-        obses,
-        actions,
-        rewards,
-        nxtobses,
-        flags,
-        old_policy,
-        values=None,
+        obses=None,
+        actions=None,
+        rewards=None,
+        nxtobses=None,
+        flags=None,
+        old_policy=None,
+        *,
+        obs_series=None,
         obs_rms_state=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        actions, rewards, old_policy, values = clear_invalid_rows(
-            valid, (actions, rewards, old_policy, values)
-        )
-        obses, nxtobses, obs_rms_state = self._normalize_rollout(
-            obses, nxtobses, valid, obs_rms_state
-        )
-        obses = convert_normalized_obs(obses)
-        value, next_value = (
-            self._evaluate(critic_params, actor_params, key, obses, nxtobses)
-            if values is None
-            else values
+        actions, rewards, old_policy = clear_invalid_rows(valid, (actions, rewards, old_policy))
+        obs_series = self._as_series(obs_series, obses, nxtobses)
+        # The observations keep their stored dtype; each minibatch converts its own rows.
+        obses, value, next_value, obs_rms_state = self._evaluate_rollout(
+            actor_params, critic_params, key, obs_series, valid, obs_rms_state
         )
         pi_prob, old_distribution = old_policy
         if self.action_type == "continuous":
@@ -136,7 +130,6 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         adv = jax.vmap(get_gaes, in_axes=(0, 0, 0, 0, 0, None, None, 0))(
             rewards, terminateds, truncateds, value, next_value, self.gamma, self.lamda, valid
         )
-        obses = {key: jnp.vstack(value) for key, value in obses.items()}
         actions = jnp.vstack(actions)
         value = jnp.vstack(value)
         old_policy = (jnp.vstack(pi_prob), jax.tree.map(jnp.vstack, old_distribution))
@@ -183,14 +176,14 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         critic_opt_state,
         key,
         skipped_updates,
-        obses,
-        actions,
-        rewards,
-        nxtobses,
-        flags,
-        old_policy,
-        values=None,
+        obses=None,
+        actions=None,
+        rewards=None,
+        nxtobses=None,
+        flags=None,
+        old_policy=None,
         *,
+        obs_series=None,
         diagnostics,
         obs_rms_state=None,
     ):
@@ -204,15 +197,17 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             nxtobses,
             flags,
             old_policy,
-            values,
-            obs_rms_state,
+            obs_series=obs_series,
+            obs_rms_state=obs_rms_state,
         )
+        obs_stats = None
         allow_kl_adapt = None
         if obs_rms_state is not None:
             # The first empirical snapshot can shift the policy before any gradient step.
             if self.desired_kl is not None:
                 allow_kl_adapt = obs_rms_state[2] > 0
             data, obs_rms_state = data
+            obs_stats = obs_rms_state[:2]
         obses, actions, old_values, targets, old_policy, adv, valid, metrics = data
 
         def i_f(vals, _):
@@ -232,6 +227,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             def f(updates, input):
                 actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
                 obs, act, oldv, target, old_policy, adv, valid = input
+                obs = self._model_inputs(obs, obs_stats, valid)
                 if self.gae_normalize and self.gae_normalize_scope == "minibatch":
                     adv = normalize_advantage(adv, valid)
                 use_key, key = jax.random.split(key)
