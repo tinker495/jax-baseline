@@ -106,13 +106,11 @@ def make_replay_buffer(need: LocalReplayNeed) -> ReplayBuffer:
     if need.memory_backend not in ("cpu", "gpu"):
         raise ValueError("Replay memory_backend must be resolved to 'cpu' or 'gpu'")
     sequences = isinstance(need, SelfPredictionReplayNeed)
-    if sequences and need.worker_size != 1:
+    if sequences and need.memory_backend == "cpu" and need.worker_size != 1:
         raise ValueError(
             f"Self-prediction replay supports one worker, got worker_size={need.worker_size}"
         )
     if need.memory_backend == "gpu":
-        if need.compress_observations:
-            raise ValueError("GPU replay does not support frame-stack compression")
         if need.device is not None and need.device.platform != "gpu":
             raise ValueError("GPU replay requires a GPU storage device")
         from replay_memory.flashbax_buffer import FlashbaxReplayBuffer
