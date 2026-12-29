@@ -75,6 +75,21 @@ def test_leaf_view_rejects_empty_windows_and_successors_that_are_not_later(argum
         LeafView(*arguments)
 
 
+@pytest.mark.parametrize(
+    "value", [True, 1.5, 4.0, float("nan"), "4", np.int32(4), np.array([4, 4])]
+)
+def test_leaf_view_accepts_only_exact_ints(value):
+    with pytest.raises(ValueError, match="window"):
+        LeafView(value, 1)
+    with pytest.raises(ValueError, match="next_offset"):
+        LeafView(4, value)
+
+
+def test_leaf_view_requires_a_window():
+    with pytest.raises(ValueError, match="window"):
+        LeafView(None, 1)
+
+
 def test_leaf_view_defaults_to_whole_states_with_the_successor_next():
     assert LeafView() == LeafView(window=1, next_offset=1)
 
@@ -100,6 +115,20 @@ def test_spec_reads_like_a_dict():
 def test_spec_rejects_duplicate_keys():
     with pytest.raises(ValueError, match="unique"):
         SeriesSpec((("obs", LeafView()), ("obs", LeafView(4))))
+
+
+def test_spec_stores_immutable_pairs_whatever_it_is_built_from():
+    pair = ["obs", LeafView()]
+    spec = SeriesSpec([pair])
+    pair[0] = "changed"
+    assert spec.views == (("obs", LeafView()),)
+    assert hash(spec) == hash(spec_of(obs=(1, 1)))
+
+
+@pytest.mark.parametrize("pair", [(0, LeafView()), ("obs", (1, 1)), ("obs", None)])
+def test_spec_rejects_pairs_that_are_not_a_key_and_a_view(pair):
+    with pytest.raises(TypeError, match="LeafView"):
+        SeriesSpec((pair,))
 
 
 def test_each_distinct_spec_compiles_once():
@@ -129,6 +158,7 @@ def test_every_form_of_position_reads_the_same_windows(window, dtype):
     spec = spec_of(obs=(window, None))
 
     def state(row, position):
+        position = int(position)  # NumPy keeps uint8 + int in uint8, which wraps around
         return join(leaf[row, position : position + window])
 
     for position in (0, 7, 10):
@@ -203,6 +233,34 @@ def test_filled_repeats_the_last_state_like_padded_stacks(window, steps):
         extract_windows(series, spec, per_row, filled=filled)["obs"],
         padded[np.arange(ROWS), per_row],
     )
+
+
+@pytest.mark.parametrize("window", [1, 4])
+def test_static_positions_past_a_sequence_clamp_like_traced_ones(window):
+    depth = 5
+    leaf = random_series(depth + window)
+    lengths = np.array([0, 2, depth])  # the first row has no filled step, only its first state
+    filled = np.arange(depth) < lengths[:, None]
+    series, spec = {"obs": leaf}, spec_of(obs=(window, None))
+    last = np.array([join(leaf[row, n : n + window]) for row, n in enumerate(lengths)])
+    first = np.array([join(row[:window]) for row in leaf])
+
+    for position in (depth, depth + 1, depth + 20):
+        for form in (position, np.full(ROWS, position)):
+            states = extract_windows(series, spec, form, filled=filled)["obs"]
+            np.testing.assert_array_equal(states, last)
+    states = extract_windows(series, spec, [0, depth + 1], filled=filled)["obs"]
+    np.testing.assert_array_equal(states, np.stack((first, last), axis=1))
+
+
+def test_filled_does_not_excuse_impossible_positions():
+    spec, filled = spec_of(obs=(4, None)), np.ones((ROWS, 5), bool)
+    for position in (-1, [-1, 2]):
+        with pytest.raises(ValueError, match="exceed"):
+            extract_windows({"obs": random_series(9)}, spec, position, filled=filled)
+    # Five filled steps need 5 + 4 entries.
+    with pytest.raises(ValueError, match="exceed"):
+        extract_windows({"obs": random_series(8)}, spec, 6, filled=filled)
 
 
 def test_a_window_starts_over_at_an_episode_start_and_otherwise_reads_the_history():

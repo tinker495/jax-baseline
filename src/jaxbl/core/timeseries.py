@@ -41,10 +41,15 @@ class LeafView:
     next_offset: int | None = 1
 
     def __post_init__(self):
-        if self.window < 1:
-            raise ValueError(f"window must be at least 1, got {self.window}")
-        if self.next_offset is not None and self.next_offset < 1:
-            raise ValueError(f"next_offset must be None or at least 1, got {self.next_offset}")
+        # Exact ints: a bool, float or array would compare fine and fail later, inside a trace.
+        if type(self.window) is not int or self.window < 1:
+            raise ValueError(f"window must be an int of at least 1, got {self.window!r}")
+        if self.next_offset is not None and (
+            type(self.next_offset) is not int or self.next_offset < 1
+        ):
+            raise ValueError(
+                f"next_offset must be None or an int of at least 1, got {self.next_offset!r}"
+            )
 
 
 @jax.tree_util.register_static
@@ -55,12 +60,12 @@ class SeriesSpec(Mapping[str, LeafView]):
     views: tuple[tuple[str, LeafView], ...]
 
     def __post_init__(self):
-        views = tuple(sorted(self.views, key=lambda item: item[0]))
+        views = tuple((key, view) for key, view in self.views)
+        if not all(isinstance(key, str) and isinstance(view, LeafView) for key, view in views):
+            raise TypeError("SeriesSpec maps str to LeafView; see SeriesSpec.from_mapping")
         if len(dict(views)) != len(views):
             raise ValueError("SeriesSpec keys must be unique")
-        if not all(isinstance(view, LeafView) for _, view in views):
-            raise TypeError("SeriesSpec values must be LeafView; see SeriesSpec.from_mapping")
-        object.__setattr__(self, "views", views)
+        object.__setattr__(self, "views", tuple(sorted(views, key=lambda item: item[0])))
 
     @classmethod
     def from_mapping(cls, views: Mapping[str, LeafView | tuple[int, int | None]]) -> SeriesSpec:
@@ -109,6 +114,8 @@ def _extract_leaf(leaf, window, positions, filled=None, episode_starts=None):
             if isinstance(positions, int)
             else (min(positions), max(positions))
         )
+        if filled is not None:
+            last = min(last, filled.shape[1])  # the clamp below reaches no further
         # A gather would clamp these silently.
         if first < 0 or last + window > leaf.shape[1]:
             raise ValueError(
