@@ -5,8 +5,6 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.APE_X.dpg_base_class import Ape_X_Deterministic_Policy_Gradient_Family
-from jaxbl.core.update_schedule import SCAN_UNROLL
-from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.param_updates import soft_update
 
 
@@ -68,26 +66,10 @@ class APE_X_TD3(Ape_X_Deterministic_Policy_Gradient_Family):
         opt_critic_state,
         step,
         key,
-        obses,
-        actions,
-        rewards,
-        nxtobses,
-        terminateds,
-        weights=1,
-        indexes=None,
+        batch,
+        series_spec,
     ):
-        obses = convert_normalized_obs(obses)
-        nxtobses = convert_normalized_obs(nxtobses)
-        not_terminateds = 1.0 - terminateds
-        batch_idxes = jnp.arange(self.batch_size).reshape(-1, self.mini_batch_size)
-        obses_batch = jax.tree.map(lambda value: value[batch_idxes], obses)
-        actions_batch = actions[batch_idxes]
-        rewards_batch = rewards[batch_idxes]
-        nxtobses_batch = jax.tree.map(lambda value: value[batch_idxes], nxtobses)
-        not_terminateds_batch = not_terminateds[batch_idxes]
-        weights_batch = jnp.broadcast_to(jnp.asarray(weights), (self.batch_size,))[batch_idxes]
-
-        def f(carry, data):
+        def f(carry, transitions):
             (
                 policy_params,
                 critic_params,
@@ -96,7 +78,7 @@ class APE_X_TD3(Ape_X_Deterministic_Policy_Gradient_Family):
                 key,
                 step,
             ) = carry
-            obses, actions, rewards, nxtobses, not_terminateds, weights = data
+            obses, actions, rewards, nxtobses, not_terminateds, weights = transitions
             key, *subkeys = jax.random.split(key, 3)
             targets = self._target(
                 target_policy_params,
@@ -156,7 +138,7 @@ class APE_X_TD3(Ape_X_Deterministic_Policy_Gradient_Family):
                 actor_loss,
                 abs_error,
             ),
-        ) = jax.lax.scan(
+        ) = self._scan_minibatches(
             f,
             (
                 policy_params,
@@ -166,15 +148,8 @@ class APE_X_TD3(Ape_X_Deterministic_Policy_Gradient_Family):
                 key,
                 step,
             ),
-            (
-                obses_batch,
-                actions_batch,
-                rewards_batch,
-                nxtobses_batch,
-                not_terminateds_batch,
-                weights_batch,
-            ),
-            unroll=SCAN_UNROLL,
+            batch,
+            series_spec,
         )
         target_policy_params = soft_update(
             policy_params, target_policy_params, self.target_network_update_tau

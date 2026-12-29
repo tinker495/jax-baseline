@@ -67,18 +67,14 @@ class APE_X_IQN(Ape_X_Family):
         opt_state,
         steps,
         key,
-        obses,
-        actions,
-        rewards,
-        nxtobses,
-        terminateds,
-        weights=1,
-        indexes=None,
+        batch,
+        series_spec,
     ):
-        obses = convert_normalized_obs(obses)
-        nxtobses = convert_normalized_obs(nxtobses)
+        # One update on the whole batch, without minibatches: there is no scan to convert in.
+        obses, actions, rewards, nxtobses, not_terminateds, weights = self._transitions(
+            batch, series_spec
+        )
         actions = jnp.expand_dims(actions.astype(jnp.int32), axis=2)
-        not_terminateds = 1.0 - terminateds
         key1, key2 = jax.random.split(key, 2)
         targets = self._target(
             params,
