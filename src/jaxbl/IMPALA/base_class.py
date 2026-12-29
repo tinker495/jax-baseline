@@ -14,11 +14,12 @@ from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_def
 from jaxbl.core.env_info import prepare_actor_env
 from jaxbl.core.env_protocols import ActorEnvAdapter
 from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
+from jaxbl.core.rollout_frames import rollout_spec
 from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
 from jaxbl.core.sebulba import Actor, Policy
 from jaxbl.core.seeding import key_gen, set_global_seeds
-from jaxbl.core.timeseries import SeriesSpec, evaluate_series_values, extract_windows
+from jaxbl.core.timeseries import evaluate_series_values, extract_and_normalize
 from jaxbl.IMPALA.rollouts import ImpalaBatch, RolloutQueue
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.policy_math import categorical_log_prob
@@ -130,7 +131,15 @@ class IMPALA_Family:
     def get_env_setup(self):
         self.env, env_info = prepare_actor_env(self.env_builder, self.num_workers, self.seed)
         self.observation_space = env_info["observation_space"]
-        self._series_spec = SeriesSpec.from_mapping({k: (1, 1) for k in self.observation_space})
+        # Unlike on-policy rollouts, the queue drops reset-only rows. If a stack
+        # spans such a row (EnvPool episodic life), its missing frame is irrecoverable.
+        stacks = (
+            None
+            if getattr(self.env, "stack_spans_resets", False)
+            else getattr(self.env, "frame_stack", None)
+        )
+        self._series_spec = rollout_spec(self.observation_space, stacks)
+        self._actor_episodes = None
         self.action_size = env_info["action_size"]
         self.action_type = env_info["action_type"]
         # Images keep the accelerator, which makes up for its round trip on a convolutional
@@ -211,16 +220,26 @@ class IMPALA_Family:
         rewards,
         terminateds,
         truncateds,
+        episode_starts=None,
     ):
         """Evaluate all T + 1 states once for V-trace, retaining raw inputs for the update."""
 
         def value_fn(obs):
             return self.critic(critic_params, actor_params, key, convert_normalized_obs(obs))
 
-        value, next_value = evaluate_series_values(value_fn, obs_series, self._series_spec)
-        # Match the critic's full batch so XLA can reuse the shared image encoder.
+        # XLA cannot merge two independent masked gathers. Reconstruct once so
+        # both heads read the same raw states and share their convolutional encoder.
         rows, steps = actions.shape[:2]
-        states = extract_windows(obs_series, self._series_spec, range(steps + 1))
+        states = extract_and_normalize(
+            obs_series,
+            self._series_spec,
+            range(steps + 1),
+            convert_uint8=False,
+            episode_starts=episode_starts,
+        )
+        value, next_value = evaluate_series_values(
+            value_fn, states, rollout_spec(self.observation_space), episode_starts=episode_starts
+        )
         flat = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), states)
         policy = self.actor(actor_params, key, convert_normalized_obs(flat))
 
@@ -357,12 +376,18 @@ class IMPALA_Family:
             observation_space=self.observation_space,
             action_shape=(1,) if self.action_type == "discrete" else tuple(self.action_size),
             seed=self.seed,
+            series_spec=self._series_spec,
         )
+        reset_count = getattr(self.env, "reset_count", None)
+        episode_state = None
+        if self._actor_episodes is not None and self._actor_episodes[0] == reset_count:
+            episode_state = self._actor_episodes[1]
         actor = Actor(
             self.env,
             self._make_policy(),
             lambda step: rollouts.add(step, actor.stopping),
             progress,
+            episode_state=episode_state,
         )
         # Every recorded step carries its own log-probability, so parameters may change within a
         # rollout. The first ones are the initial parameters.
@@ -373,25 +398,31 @@ class IMPALA_Family:
         # accelerator, it would wait behind every update queued there. Actors that run on the CPU,
         # for vector observations or in CPU-only runs, do not need the learner to wait.
         wait_for_update = self._acting_device is None and jax.default_backend() != "cpu"
-        with actor.running():
-            for steps in pbar:
-                actor.raise_if_failed()
-                batch = rollouts.sample(actor.raise_if_failed)
-                if wait_for_update and lossque:
-                    jax.block_until_ready(lossque[-1])
-                losses = self.train_step(batch)
-                completed_iterations = steps + 1
-                progress.update_steps += self._optimizer_updates_per_train_step()
-                lossque.append(losses["loss/critic_loss"])
-                if steps % self.update_freq == 0:
-                    actor.publish(self._acting_params())
-                if steps % self.log_interval == 0:
-                    self._log(logger_run, steps, jax.device_get(losses))
-                if steps % log_interval == 0:
-                    self._log(logger_run, steps, actor.metrics.drain())
-                    progress.log(logger_run, steps)
-                    mean_loss = statistics.fmean(map(float, jax.device_get(tuple(lossque))))
-                    pbar.set_description(f"loss : {mean_loss:.3f} |")
+        try:
+            with actor.running():
+                for steps in pbar:
+                    actor.raise_if_failed()
+                    batch = rollouts.sample(actor.raise_if_failed)
+                    if wait_for_update and lossque:
+                        jax.block_until_ready(lossque[-1])
+                    losses = self.train_step(batch)
+                    completed_iterations = steps + 1
+                    progress.update_steps += self._optimizer_updates_per_train_step()
+                    lossque.append(losses["loss/critic_loss"])
+                    if steps % self.update_freq == 0:
+                        actor.publish(self._acting_params())
+                    if steps % self.log_interval == 0:
+                        self._log(logger_run, steps, jax.device_get(losses))
+                    if steps % log_interval == 0:
+                        self._log(logger_run, steps, actor.metrics.drain())
+                        progress.log(logger_run, steps)
+                        mean_loss = statistics.fmean(map(float, jax.device_get(tuple(lossque))))
+                        pbar.set_description(f"loss : {mean_loss:.3f} |")
+        finally:
+            # The actor may have stepped beyond the last sampled rollout. Keep only
+            # its two masks, after the thread has joined, including on interruption.
+            if reset_count is not None:
+                self._actor_episodes = reset_count, actor.episode_state
         jax.block_until_ready((self.actor_params, self.critic_params))
         self._log(logger_run, completed_iterations, actor.metrics.drain())
         progress.log(logger_run, completed_iterations)

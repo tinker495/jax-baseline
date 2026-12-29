@@ -107,6 +107,67 @@ def _row_indexes(positions, rows):
     return jnp.broadcast_to(positions, (rows,)) if positions.ndim == 0 else positions
 
 
+def clear_invalid_rows(valid, rollout):
+    """Zero the rows of ``rollout`` that are not ``valid``, before a model or a loss reads them.
+
+    A masked loss alone does not keep them out of its gradient: the zero cotangent of a row still
+    multiplies the derivatives at its values, and ``0 * NaN`` is NaN.
+    """
+
+    def clear(value):
+        mask = valid.reshape(valid.shape + (1,) * (value.ndim - valid.ndim))
+        return jnp.where(mask, value, jnp.zeros_like(value))
+
+    return jax.tree.map(clear, rollout)
+
+
+def _window_floor(episode_starts, window):
+    """First readable entry per state, preserving prefix history before any reset."""
+    own_entry = jnp.arange(episode_starts.shape[1], dtype=jnp.int32) + window - 1
+    return jax.lax.cummax(jnp.where(episode_starts, own_entry, 0), axis=1)
+
+
+def rollout_minibatches(flat, series, spec, episode_starts):
+    """Return the epoch shuffle and the per-minibatch observation reader.
+
+    Whole states keep the flat gather before the scan. For frame stacks shuffle
+    only indices. Compute episode boundaries once, then gather just the selected
+    row and window for each sample inside the scan. Clear invalid samples after
+    stacking, as already done for the flat inputs during preprocessing.
+    """
+    if episode_starts is None or all(v.window == 1 for v in spec.values()):
+        return (
+            lambda indices: jax.tree.map(lambda x: x[indices], flat),
+            lambda batch, valid=None: batch,
+        )
+
+    return lambda indices: indices, _rollout_reader(
+        series, spec, episode_starts, episode_starts.shape[1] - 1
+    )
+
+
+def _rollout_reader(series, spec, episode_starts, steps):
+    """Read flat worker-major indices over steps per worker, optionally including the cutoff."""
+    series = jax.tree.map(jnp.asarray, series)
+    depths = {view.window for view in spec.values() if view.window > 1}
+    floors = {depth: _window_floor(episode_starts, depth) for depth in depths}
+
+    def read(indices, valid=None):
+        rows, times = jnp.divmod(indices, steps)
+        result = {}
+        for name, leaf in series.items():
+            depth = spec[name].window
+            if depth == 1:
+                result[name] = leaf[rows, times]
+            else:
+                first = floors[depth][rows, times]
+                entries = jnp.maximum(times[:, None] + jnp.arange(depth), first[:, None])
+                result[name] = _join_window(leaf[rows[:, None], entries], axis=1)
+        return result if valid is None else clear_invalid_rows(valid.reshape(-1), result)
+
+    return read
+
+
 def _extract_leaf(leaf, window, positions, filled=None, episode_starts=None):
     if isinstance(positions, (int, Sequence)):
         first, last = (
@@ -142,9 +203,7 @@ def _extract_leaf(leaf, window, positions, filled=None, episode_starts=None):
     if window > 1:
         entries = indexes[..., None] + jnp.arange(window, dtype=jnp.int32)
         if episode_starts is not None:
-            # Step t is entry t + window - 1. Before the first start of a row, 0 keeps its history.
-            own_entry = jnp.arange(episode_starts.shape[1], dtype=jnp.int32) + window - 1
-            first_entry = jax.lax.cummax(jnp.where(episode_starts, own_entry, 0), axis=1)
+            first_entry = _window_floor(episode_starts, window)
             first_entry = jnp.take_along_axis(first_entry, indexes.reshape(rows, -1), axis=1)
             entries = jnp.maximum(entries, first_entry.reshape(*indexes.shape, 1))
     values = jax.vmap(lambda row, index: jnp.take(row, index, axis=0, mode="clip"))(leaf, entries)
@@ -258,21 +317,39 @@ def evaluate_series_values(
     *,
     episode_starts: jax.Array | None = None,
     batch_size: int | None = None,
+    valid: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Values of the ``T`` states of a rollout and of their successors, from one critic pass.
 
     ``value_fn`` maps a batch of raw states ``(N, *state)`` to ``(N, ...)``. It closes over the
     parameters and the normalization of the critic. With ``batch_size``, it reads the states in
     batches of that many, the last of which may be smaller, so only one batch of ``uint8`` pixels
-    is float32 at a time.
+    is float32 at a time. If supplied, the (rows, T + 1) valid mask clears whole states after
+    stacking, preserving frames a later valid observation may need.
     """
     lengths = {leaf.shape[1] - spec[key].window + 1 for key, leaf in series.items()}
     if len(lengths) != 1:
         raise ValueError(f"Observation keys hold different numbers of states: {sorted(lengths)}")
     states = lengths.pop()
-    obses = extract_windows(series, spec, range(states), episode_starts=episode_starts)
-    obses = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), obses)
-    values = _map_batches(value_fn, obses, batch_size)
+    if (
+        episode_starts is not None
+        and batch_size is not None
+        and batch_size < episode_starts.size
+        and any(v.window > 1 for v in spec.values())
+    ):
+        read = _rollout_reader(series, spec, episode_starts, states)
+
+        def evaluate(indices):
+            mask = None if valid is None else valid.reshape(-1)[indices]
+            return value_fn(read(indices, mask))
+
+        values = _map_batches(evaluate, jnp.arange(episode_starts.size), batch_size)
+    else:
+        obses = extract_windows(series, spec, range(states), episode_starts=episode_starts)
+        if valid is not None:
+            obses = clear_invalid_rows(valid, obses)
+        obses = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), obses)
+        values = _map_batches(value_fn, obses, batch_size)
     values = values.reshape(-1, states, *values.shape[1:])
     return values[:, :-1], values[:, 1:]
 

@@ -40,6 +40,8 @@ class VectorStep:
     terminateds: np.ndarray
     truncateds: np.ndarray
     active: np.ndarray
+    episode_start: np.ndarray | None = None
+    next_episode_start: np.ndarray | None = None
 
     @property
     def done(self) -> np.ndarray:
@@ -97,12 +99,17 @@ class Actor:
         store_step: Callable[[VectorStep], None],
         progress: TrainingProgress,
         metric_suffixes: Sequence[str] | None = None,
+        episode_state: tuple[np.ndarray, np.ndarray] | None = None,
     ):
         self._env = env
         self._policy = policy
         self._store_step = store_step
         self._progress = progress
         worker_num = env.get_info()["worker_num"]
+        self.episode_state = episode_state or (
+            np.ones(worker_num, bool),
+            np.zeros(worker_num, bool),
+        )
         # The empty suffix is the overall average.
         self._metric_names = [
             tuple(dict.fromkeys(("", suffix))) for suffix in metric_suffixes or [""] * worker_num
@@ -138,10 +145,7 @@ class Actor:
             self._rollout.result()
 
     def _run(self) -> None:
-        worker_num = len(self._metric_names)
-        episode_starts = np.ones(worker_num, dtype=bool)
-        # Rows whose current step only resets them.
-        resetting = np.zeros(worker_num, dtype=bool)
+        episode_starts, resetting = self.episode_state
         # The latest step, not recorded yet.
         finished: VectorStep | None = None
 
@@ -153,13 +157,23 @@ class Actor:
             if finished is not None:
                 self._record(finished)
             next_obs, rewards, terminateds, truncateds, infos = self._env.get_result()
-            finished = VectorStep(
-                obs, actions, log_probs, rewards, next_obs, terminateds, truncateds, ~resetting
-            )
-
             autoreset = vector_autoreset_mask(self._env, terminateds, truncateds, infos)
-            episode_starts = resetting | (finished.done & ~autoreset)
-            resetting = finished.done & autoreset
+            done = (terminateds | truncateds) & ~resetting
+            next_starts = resetting | (done & ~autoreset)
+            finished = VectorStep(
+                obs,
+                actions,
+                log_probs,
+                rewards,
+                next_obs,
+                terminateds,
+                truncateds,
+                ~resetting,
+                episode_starts,
+                next_starts,
+            )
+            episode_starts, resetting = next_starts, done & autoreset
+            self.episode_state = episode_starts, resetting
         if finished is not None:
             self._record(finished)
         log_environment_metrics(self._env, self.metrics, None)

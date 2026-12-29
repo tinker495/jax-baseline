@@ -81,7 +81,9 @@ ______________________________________________________________________
 | 혼합 관측 딕셔너리 (`pixels` `F=4, n=1` + `proprio` `F=1, n=1`)   | `pixels:(B,5,...)`, `proprio:(B,2,D)` | `pixels:(4,1)`, `proprio:(1,1)` |                                           키별 최적 | 하나의 공통 규약으로 혼합 관측 처리                                                                           |
 | 온폴리시 `EpochBuffer` + `_compiled_rollout` (`A2C/PPO/SPO/TPPO`) | `(W, T + 1, *obs)`                    |                        `(1, 1)` |                        **−48% ~ −50%** (`2T → T+1`) | 크리틱 평가 행 수 ~2배 감소, Breakout 115.6 MB `f32` 복사 제거, 네이티브 시뮬레이터 `auto_reset` 활성화(#205) |
 | `IMPALA` `RolloutQueue` (`IMPALA`, `IMPALA_PPO/SPO/TPPO`)         | `(S, T + 1, *obs)`                    |                        `(1, 1)` |                        **−48% ~ −50%** (`2T → T+1`) | 크리틱 평가 행 수 ~2배 감소, 액터→러너 큐 RAM 절반                                                            |
-| 단일 프레임 Atari 롤아웃 (`episode_starts`, Wave 4 #216)          | `(rows, T + F, H, W, 1)`              |                        `(4, 1)` | **−85.9% ~ −87.1%** (`T=32` 기준 `256 → 36` 프레임) | `episode_starts` 클램핑으로 에피소드 리셋 경계 정확 복원                                                      |
+| 단일 프레임 Atari 롤아웃 (`episode_starts`, Wave 4 #216)          | `(rows, T + F, H, W, 1)`              |                        `(4, 1)` | **−85.9% ~ −87.1%** (`T=32` 기준 `256 → 36` 프레임) | 온폴리시와 Gymnasium IMPALA에 적용. EnvPool IMPALA는 큐에서 리셋 전용 행을 건너뛰므로 전체 스택 저장          |
+
+Atari에서 `episode_starts`는 첫 프레임을 반복해 스택을 채우는 위치를 표시합니다. `EpochBuffer`와 `_compiled_rollout`은 리셋 전용 행을 보존하므로 EnvPool에서 목숨을 잃은 뒤에도 스택에 남는 프레임을 복원할 수 있습니다.
 
 ______________________________________________________________________
 
@@ -130,6 +132,6 @@ values, next_values = evaluate_series_values(
 - **`extract_windows(series, spec, positions, *, filled=None, episode_starts=None)`**: 정수·정수 시퀀스·traced 배열 위치에서 상태를 추출합니다. 윈도우 덧셈 전 `int32`로 확장해 `window = 255`에서도 오버플로가 없으며 저장 dtype을 유지합니다.
 - **`extract_obs_pair(series, spec)`**: 전이 배치를 정적 슬라이스로 `(obses, nxtobses)`로 분해합니다.
 - **`extract_and_normalize(...)` / `extract_and_augment(...)`**: 윈도우를 추출하고 필요 시 `uint8 → float32 / 255.0` 변환 후, 스택이 완성된 상태에서 키별 정규화(`obs_apply`) 또는 증강을 적용합니다.
-- **`evaluate_series_values(value_fn, series, spec, *, episode_starts=None, batch_size=None)`**: `(rows, states)`를 단일 배치로 펼쳐 크리틱을 한 번만 호출하고 `(values[:, :-1], values[:, 1:])`를 반환합니다. `batch_size`를 지정하면 크리틱이 상태를 그 수만큼씩 나눠 읽으므로 `uint8` 롤아웃 전체가 한꺼번에 `float32`로 변환되지 않습니다.
+- **`evaluate_series_values(value_fn, series, spec, *, episode_starts=None, batch_size=None, valid=None)`**: `(rows, states)`를 단일 배치로 펼쳐 크리틱을 한 번만 호출하고 `(values[:, :-1], values[:, 1:])`를 반환합니다. `batch_size`를 지정하면 크리틱이 상태를 그 수만큼씩 나눠 읽으므로 `uint8` 롤아웃 전체가 한꺼번에 `float32`로 변환되지 않습니다. 선택적 `valid` 마스크는 스택을 복원한 뒤 유효하지 않은 상태를 0으로 채웁니다.
 - **`pack_endpoints(obses, nxtobses)` / `ensure_series_batch(data, spec)`**: 레거시 쌍 배치 과도기 호환 헬퍼입니다(#218에서 이관 완료 후 제거 예정).
 - **`SeriesReplay` (`core/replay_protocol.py`)**: `series_spec(*, sequence_length=None)`과 `sample_series(...)` 프로토콜입니다. `replay_memory/replay_factory.py`는 `ferrb 0.2.0`만 투명하게 어댑팅하며 네이티브 `SeriesReplay`(`ferrb >= 0.3.0`, `FlashbaxReplayBuffer`)는 래핑 없이 그대로 반환합니다.

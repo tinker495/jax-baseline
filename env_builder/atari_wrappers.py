@@ -216,6 +216,9 @@ class WarpFrame(gym.ObservationWrapper):
         return frame[:, :, None]
 
 
+ATARI_FRAME_STACK = 4
+
+
 class FrameStack(gym.Wrapper):
     def __init__(self, env, n_frames):
         """Stack the latest frames along the channel axis."""
@@ -258,5 +261,5 @@ def make_wrap_atari(env_id="Breakout-v0", clip_rewards=False):
     env = WarpFrame(env)
     if clip_rewards:
         env = ClipRewardEnv(env)
-    env = FrameStack(env, 4)
+    env = FrameStack(env, ATARI_FRAME_STACK)
     return env

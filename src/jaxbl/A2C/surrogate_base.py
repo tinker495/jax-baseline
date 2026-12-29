@@ -5,7 +5,8 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
-from jaxbl.core.epoch_buffer import clear_invalid_rows, decode_transition_flags
+from jaxbl.core.epoch_buffer import decode_transition_flags
+from jaxbl.core.timeseries import clear_invalid_rows, rollout_minibatches
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.math.metrics import rollout_metrics
 from jaxbl.math.param_updates import add_shared_critic_grad, select_update
@@ -114,6 +115,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         old_policy=None,
         *,
         obs_series=None,
+        episode_starts=None,
         obs_rms_state=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
@@ -121,7 +123,13 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         obs_series = self._as_series(obs_series, obses, nxtobses)
         # The observations keep their stored dtype; each minibatch converts its own rows.
         obses, value, next_value, obs_rms_state = self._evaluate_rollout(
-            actor_params, critic_params, key, obs_series, valid, obs_rms_state
+            actor_params,
+            critic_params,
+            key,
+            obs_series,
+            valid,
+            obs_rms_state,
+            episode_starts,
         )
         pi_prob, old_distribution = old_policy
         if self.action_type == "continuous":
@@ -184,6 +192,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         old_policy=None,
         *,
         obs_series=None,
+        episode_starts=None,
         diagnostics,
         obs_rms_state=None,
     ):
@@ -198,6 +207,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             flags,
             old_policy,
             obs_series=obs_series,
+            episode_starts=episode_starts,
             obs_rms_state=obs_rms_state,
         )
         obs_stats = None
@@ -210,13 +220,17 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             obs_stats = obs_rms_state[:2]
         obses, actions, old_values, targets, old_policy, adv, valid, metrics = data
 
+        shuffle_obs, read_obs = rollout_minibatches(
+            obses, obs_series, self._series_spec, episode_starts
+        )
+
         def i_f(vals, _):
             actor_params, critic_params, actor_opt_state, critic_opt_state, key = vals
             use_key, key = jax.random.split(key)
             batch_idxes = jax.random.permutation(use_key, jnp.arange(targets.shape[0])).reshape(
                 -1, self.minibatch_size
             )
-            obses_batch = {key: value[batch_idxes] for key, value in obses.items()}
+            obses_batch = shuffle_obs(batch_idxes)
             actions_batch = actions[batch_idxes]
             old_values_batch = old_values[batch_idxes]
             targets_batch = targets[batch_idxes]
@@ -227,7 +241,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             def f(updates, input):
                 actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
                 obs, act, oldv, target, old_policy, adv, valid = input
-                obs = self._model_inputs(obs, obs_stats, valid)
+                obs = self._model_inputs(read_obs(obs, valid), obs_stats, valid)
                 if self.gae_normalize and self.gae_normalize_scope == "minibatch":
                     adv = normalize_advantage(adv, valid)
                 use_key, key = jax.random.split(key)

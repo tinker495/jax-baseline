@@ -72,25 +72,38 @@ def device_episode_step(state, rewards, terminateds, truncateds, autoreset):
     )
 
 
+def with_stack_start(state, stack_start):
+    """Attach the mask of the resulting observation to the episode carry.
+
+    A NEXT_STEP terminal still has a pending reset. An adapter can supply the
+    exact mask when some resets preserve history (EnvPool life loss).
+    """
+    if stack_start is None:
+        _, lengths, pending = state
+        stack_start = (lengths == 0) & ~pending
+    return (*state, stack_start)
+
+
 class HostEpisodes:
     """Host counterpart of :func:`device_episode_step` that records the completed episodes.
 
-    ``state`` is ``(scores, lengths, prev_done)``, as on the device.
+    ``state`` holds scores, lengths, prev_done and optionally a frame-stack start mask.
     """
 
     def __init__(self, record, state):
         """``record`` is :meth:`EpisodeTracker.record`."""
         self._record = record
-        scores, lengths, prev_done = state
+        scores, lengths, prev_done, *starts = state
         self.state = (
             np.array(scores, dtype=np.float64),
             np.array(lengths, dtype=np.int32),
             np.array(prev_done, dtype=bool),
+            *starts,
         )
 
-    def step(self, steps, rewards, terminateds, truncateds, autoreset):
+    def step(self, steps, rewards, terminateds, truncateds, autoreset, stack_start=None):
         """Accumulate one vector step; return the workers whose transition was real."""
-        scores, lengths, prev_done = self.state
+        scores, lengths, prev_done, *starts = self.state
         active = ~prev_done
         done = np.logical_or(terminateds, truncateds) & active
         scores[active] += rewards[active]
@@ -105,6 +118,8 @@ class HostEpisodes:
             scores[idx] = 0.0
             lengths[idx] = 0
         self.state = scores, lengths, done & autoreset
+        if starts:
+            self.state = with_stack_start(self.state, stack_start)
         return active
 
 
