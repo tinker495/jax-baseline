@@ -98,7 +98,7 @@ class RolloutQueue:
         for worker in np.flatnonzero(self._lengths == self._rollout_size):
             # Interior successors come from the next active step. Only the cutoff needs s_T.
             for key, series in self._open.obs_series.items():
-                series[worker, -1] = step.next_obs[key][worker]
+                series[worker, -1] = np.reshape(step.next_obs[key][worker], series.shape[2:])
             # The copy leaves the open columns free for the worker's next rollout.
             self._put(jax.tree.map(lambda column: column[worker].copy(), self._open), stopping)
             self._lengths[worker] = 0

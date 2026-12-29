@@ -266,3 +266,132 @@ def test_rollout_to_optimizer(cls, action_type, images):
         assert not np.array_equal(previous, current)
     expected_steps = 1 if cls is IMPALA else 3 * 2
     assert int(agent.actor_opt_state.count) == int(agent.critic_opt_state.count) == expected_steps
+
+
+# Cutoff writes must accept the same reshape-compatible env data as regular writes.
+@pytest.mark.parametrize("shape, incoming", [((4,), (4, 1)), ((4, 1), (4,))])
+def test_cutoff_reshapes_like_a_regular_step(shape, incoming):
+    queue = RolloutQueue(1, 1, 0, 1, {"state": shape}, (1,), seed=0)
+    state = np.arange(4, dtype=np.float32).reshape(1, *incoming)
+    zeros = np.zeros(1)
+    queue.add(
+        VectorStep(
+            {"state": state},
+            zeros,
+            zeros,
+            zeros,
+            {"state": state + 4},
+            zeros,
+            zeros,
+            np.ones(1, bool),
+        ),
+        threading.Event(),
+    )
+    batch = queue.sample(lambda: pytest.fail("missing cutoff"))
+    np.testing.assert_array_equal(batch.obs_series["state"], np.arange(8).reshape(1, 2, *shape))
+
+
+# The weight belongs to the behavior policy. Unequal weights and distinct
+# probabilities expose a swapped mixture even when both policies are valid.
+def test_tppo_mu_ratio_weights_the_behavior_policy():
+    agent = IMPALA_TPPO(
+        ScriptedEnv("discrete", False),
+        small_model,
+        num_workers=2,
+        mu_ratio=0.3,
+        optimizer_factory=optax.sgd,
+    )
+    mu = np.log([[0.2], [0.9]])
+    pi = np.log([[0.8], [0.1]])
+    policy = jnp.log(jnp.array([[0.8, 0.2], [0.1, 0.9]]))
+    reference, mixed = agent._policy_reference(policy, jnp.asarray(mu), jnp.asarray(pi))
+    np.testing.assert_array_equal(reference, policy)
+    np.testing.assert_allclose(mixed, np.logaddexp(np.log(0.3) + mu, np.log(0.7) + pi), rtol=1e-6)
+
+
+# The default Atari encoder has three convolutions. After CPU XLA optimization,
+# each must see the complete series once, shared between the policy and value heads.
+def test_ppo_preprocess_encodes_one_atari_series():
+    from model_builder.flax.ac.ac_builder import model_builder_maker
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        rows, steps = 4, 256
+        env = ScriptedEnv("discrete", True)
+        env.env_info["observation_space"] = {"unified_image": (84, 84, 4)}
+        agent = IMPALA_PPO(
+            env,
+            model_builder_maker,
+            num_workers=2,
+            batch_size=steps,
+            sample_size=rows,
+            optimizer_factory=optax.sgd,
+        )
+        series = {"unified_image": jax.ShapeDtypeStruct((rows, steps + 1, 84, 84, 4), jnp.uint8)}
+        column = jax.ShapeDtypeStruct((rows, steps, 1), jnp.float32)
+        program = jax.jit(agent.preprocess).lower(
+            agent.actor_params,
+            agent.critic_params,
+            agent._train_key,
+            series,
+            column,
+            column,
+            column,
+            column,
+            column,
+        )
+        hlo = program.compile().as_text()
+    convolutions = [line for line in hlo.splitlines() if " convolution(" in line]
+    assert len(convolutions) == 3
+    batch_shape = "f32[{},".format(rows * (steps + 1))
+    assert all(batch_shape in line for line in convolutions)
+
+
+# The actor can share the T+1 encoder only if the per-worker cutoff is removed
+# before log-probabilities and V-trace. Compare with the analytic two-action model.
+@pytest.mark.parametrize("action_type", ["discrete", "continuous"])
+@pytest.mark.parametrize("images", [False, True], ids=["vectors", "pixels"])
+def test_preprocess_uses_only_the_first_t_policy_outputs_per_worker(action_type, images):
+    agent = IMPALA_PPO(
+        ScriptedEnv(action_type, images), small_model, num_workers=2, optimizer_factory=optax.sgd
+    )
+    ids = np.array([[1, 2, 99], [3, 4, 199]])
+    key = "image" if images else "state"
+    obs = observations(ids.ravel())[key]
+    series = {key: obs.reshape(2, 3, *obs.shape[1:])}
+    states = ids[:, :-1].reshape(4, 1) / (255 if images else 1)
+    output = states * np.array([[0.125, -0.125]])
+    if action_type == "discrete":
+        actions = np.array([[0], [1], [1], [0]])
+        expected = output - np.logaddexp(output[:, :1], output[:, 1:])
+        log_prob = np.take_along_axis(expected, actions, axis=1)
+    else:
+        actions = np.array([[0, 1], [1, 0], [-1, 0], [0, -1]])
+        expected = (output, np.zeros((1, 2)))
+        log_prob = -0.5 * np.sum((actions - output) ** 2, axis=1, keepdims=True) - np.log(2 * np.pi)
+
+    zeros = np.zeros((2, 2, 1), np.float32)
+    ones = np.ones_like(zeros)
+    _, _, targets, policy, pi, rho, adv = jax.jit(agent.preprocess)(
+        agent.actor_params,
+        agent.critic_params,
+        agent._train_key,
+        series,
+        actions.reshape(2, 2, -1).astype(np.float32),
+        zeros,
+        ones,
+        ones,
+        zeros,
+    )
+    for leaf, reference in zip(jax.tree.leaves(policy), jax.tree.leaves(expected), strict=True):
+        assert leaf.shape == reference.shape
+        np.testing.assert_allclose(leaf, reference, atol=1e-6)
+    # All transitions terminate with reward 1 and behavior log-probability 0.
+    values = states * 0.25
+    delta = np.exp(log_prob) * (1 - values)
+    for actual, reference in (
+        (pi, log_prob),
+        (rho, np.exp(log_prob)),
+        (adv, delta),
+        (targets, values + delta),
+    ):
+        np.testing.assert_allclose(actual, reference, atol=1e-6)

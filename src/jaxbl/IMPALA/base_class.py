@@ -218,9 +218,20 @@ class IMPALA_Family:
             return self.critic(critic_params, actor_params, key, convert_normalized_obs(obs))
 
         value, next_value = evaluate_series_values(value_fn, obs_series, self._series_spec)
-        states = extract_windows(obs_series, self._series_spec, range(actions.shape[1]))
-        obses, actions = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), (states, actions))
-        policy = self.actor(actor_params, key, convert_normalized_obs(obses))
+        # Match the critic's full batch so XLA can reuse the shared image encoder.
+        rows, steps = actions.shape[:2]
+        states = extract_windows(obs_series, self._series_spec, range(steps + 1))
+        flat = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), states)
+        policy = self.actor(actor_params, key, convert_normalized_obs(flat))
+
+        def without_cutoff(x):
+            if x.shape[0] != rows * (steps + 1):  # e.g. a shared (1, A) log_std
+                return x
+            series = x.reshape(rows, steps + 1, *x.shape[1:])
+            return series[:, :-1].reshape(rows * steps, *x.shape[1:])
+
+        obses, policy = jax.tree.map(without_cutoff, (flat, policy))
+        actions = actions.reshape(rows * steps, *actions.shape[2:])
         prob, pi_prob = self.get_logprob(policy, actions, key, out_prob=True)
         vs, rho, adv = self._compute_vtrace(
             pi_prob.reshape(value.shape),
