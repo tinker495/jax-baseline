@@ -14,7 +14,6 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.core.env_protocols import EnvAdapter
-from jaxbl.core.host_acting import copy_to_host_device
 from jaxbl.core.normalization import FlashSACRewardNormalizer
 from jaxbl.DDPG.base_class import (
     Deterministic_Policy_Gradient_Family,
@@ -181,7 +180,7 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
         self.opt_policy_state = self.optimizer.init(self.policy_params["params"])
         self.opt_critic_state = self.optimizer.init(self.critic_params["params"])
         self.opt_ent_coef_state = self.ent_coef_optimizer.init(self.log_ent_coef)
-        self._noise_count = jnp.asarray(0, dtype=jnp.int32)
+        self._noise_count = jnp.asarray(0, dtype=jnp.int32, device=self.memory_device)
 
     def _policy_action_from_state(self, state, obs, eval, steps):
         if eval:
@@ -201,12 +200,6 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
             self._noise_period,
         )
         return actions
-
-    def _move_action_carries_to_host(self):
-        super()._move_action_carries_to_host()
-        self._noise, self._noise_count, self._noise_period = copy_to_host_device(
-            (self._noise, self._noise_count, self._noise_period), self._host_device
-        )
 
     def _get_actions(self, state, obses, key, noise, count, period):
         (mean, log_std), _ = self.actor(state["policy"], None, convert_normalized_obs(obses), False)

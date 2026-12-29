@@ -12,6 +12,7 @@ never from the output of the compiled path.
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import replace
 from importlib import import_module
 from types import SimpleNamespace
@@ -159,22 +160,6 @@ def make_agent(name, *, compiled=True, replay=ScriptedReplay, **options):
     return agent
 
 
-@pytest.fixture
-def mirror(monkeypatch):
-    """Acting on the CPU as beside an accelerator; counts the downloads of acting parameters."""
-    copies = []
-    copy = base_class.copy_to_host_device
-
-    def counted(tree, device):
-        if isinstance(tree, dict):  # the acting state; PRNG keys and noise carries are not dicts
-            copies.append(jax.tree.map(np.array, tree))
-        return copy(tree, device)
-
-    monkeypatch.setattr(base_class, "host_acting_device", lambda: CPU)
-    monkeypatch.setattr(base_class, "copy_to_host_device", counted)
-    return copies
-
-
 def assert_same(actual, expected):
     jax.tree.map(np.testing.assert_array_equal, actual, expected)
 
@@ -185,10 +170,28 @@ def assert_close(actual, expected, rtol=1e-4, atol=1e-6):
     )
 
 
-# Author: ksjung (tinker495). Specifies #167: the CPU mirror is downloaded after an update that
-# changed the acting parameters and never otherwise, and always holds the live values. TD3, CrossQ
-# and TD7 delay the policy to every d-th update; the SAC family and XQC start with an actor update.
-# TD7 also acts through a fixed encoder that switches on its own period (here 5, with d = 2).
+def leaves_changed(before, after):
+    return any(
+        old is not new
+        for old, new in zip(jax.tree.leaves(before), jax.tree.leaves(after), strict=True)
+    )
+
+
+def assert_live_action(agent, step):
+    # Replay the same key and noise carries on a shallow copy, bypassing state selection.
+    state = agent.get_behavior_state()
+    with jax.transfer_guard("disallow"):
+        obs = jax.device_put(OBS, agent.memory_device)
+        expected = copy(agent)._policy_action_from_state(state, obs, False, step)
+        actual = agent.actions(OBS, step, eval=False)
+    assert isinstance(actual, np.ndarray)
+    assert_same(actual, jax.device_get(expected))
+    assert not leaves_changed(state, agent.get_behavior_state())
+    return actual
+
+
+# Author: ksjung (tinker495), adapted by Codex for #202. Acting arrays keep their identity between
+# scheduled updates. TD7 switches its fixed encoder independently of its delayed policy.
 @pytest.mark.parametrize(
     "name, options, updates_actor",
     [
@@ -199,83 +202,101 @@ def assert_close(actual, expected, rtol=1e-4, atol=1e-6):
         ("TQC", {"actor_update_period": 2}, lambda step: step % 2 == 1),
         ("FlashSAC", {"actor_update_period": 2}, lambda step: step % 2 == 1),
         ("XQC", {"policy_delay": 3}, lambda step: step % 3 == 1),
-        (
-            "TD7",
-            {"policy_delay": 2, "target_network_update_freq": 5},
-            lambda step: step % 2 == 0 or step % 5 == 0,
-        ),
+        ("TD7", {"policy_delay": 2, "target_network_update_freq": 5}, lambda step: step % 2 == 0),
     ],
 )
-def test_mirror_is_refreshed_only_when_acting_parameters_changed(
-    mirror, name, options, updates_actor
-):
+def test_behavior_state_changes_only_on_scheduled_updates(name, options, updates_actor):
     agent = make_agent(name, **options)
-    agent.actions(OBS, 1)
-    assert len(mirror) == 1  # the initial parameters
-    refreshed = []
+    assert_live_action(agent, 1)
     for step in range(1, 11):
+        before = agent.get_behavior_state()
         agent.train_step(step, 1)
-        before = len(mirror)
-        agent.actions(OBS, step + 1)
-        agent.actions(OBS, step + 1)
-        assert len(mirror) - before <= 1
-        if len(mirror) > before:
-            refreshed.append(step)
-        assert_same(mirror[-1], jax.device_get(agent.get_behavior_state()))
-    assert refreshed == [step for step in range(1, 11) if updates_actor(step)]
+        after = agent.get_behavior_state()
+        assert leaves_changed(before["policy"], after["policy"]) == updates_actor(step)
+        if name == "TD7":
+            assert leaves_changed(before["actor_encoder"], after["actor_encoder"]) == (
+                step % 5 == 0
+            )
+        assert_live_action(agent, step + 1)
+        assert_live_action(agent, step + 1)
 
 
-# Author: ksjung (tinker495). Specifies #167 for pulses of several updates: one download follows a
-# pulse that holds an actor update, however many it holds, and none follows a pulse without one.
+# Author: ksjung (tinker495), adapted by Codex for #202. A pulse replaces the acting arrays
+# exactly when it contains at least one actor update.
 @pytest.mark.parametrize(
     "period, pulse, expected",
     [(2, 4, [1, 2, 3, 4]), (4, 2, [1, 3]), (6, 4, [1, 2, 4])],
 )
-def test_mirror_follows_the_actor_schedule_across_pulses(mirror, period, pulse, expected):
+def test_behavior_state_follows_the_actor_schedule_across_pulses(period, pulse, expected):
     # Actor updates are 1, 1 + period, ...: with period 6 and pulses of 4, pulse 3 (9..12) has none.
     agent = make_agent("SAC", actor_update_period=period, gradient_steps=pulse, train_freq=pulse)
-    agent.actions(OBS, 1)
-    refreshed = []
+    assert_live_action(agent, 1)
+    changed = []
     for index in range(1, 5):
+        before = agent.get_behavior_state()
         agent.train_step(index, pulse)
-        before = len(mirror)
-        agent.actions(OBS, index + 1)
-        refreshed += [index] * (len(mirror) - before)
-    assert refreshed == expected
+        if leaves_changed(before, agent.get_behavior_state()):
+            changed.append(index)
+        assert_live_action(agent, index + 1)
+    assert changed == expected
 
 
-# Author: ksjung (tinker495). Specifies that a shrink-and-perturb reset, which rewrites the policy on
-# a critic-only update, and a checkpoint load both reach the mirror.
-def test_mirror_follows_resets_and_loads(mirror):
-    class Store:
-        def save(self, path, state):
-            self.state = jax.device_get(state)
+class Store:
+    def save(self, path, state):
+        self.state = jax.device_get(state)
 
-        def restore(self, path):
-            return self.state
+    def restore(self, path):
+        return self.state
 
-    agent = make_agent("TD3", policy_delay=4, scaled_by_reset=True, checkpoint_store=Store())
+
+# Author: ksjung (tinker495), adapted by Codex for #202. A shrink-and-perturb reset on a
+# critic-only update and a checkpoint load must both affect the very next behavior action.
+def test_actions_follow_resets_and_loads():
+    agent = make_agent(
+        "TD3", policy_delay=4, action_noise=0.0, scaled_by_reset=True, checkpoint_store=Store()
+    )
     agent.reset_freq = 3
     agent.save_params("start")
-    agent.actions(OBS, 1)
-    refreshed = []
+    initial = agent.get_behavior_state()
+    first = previous = assert_live_action(agent, 1)
     for step in range(1, 8):
+        before = agent.get_behavior_state()
         agent.train_step(step, 1)
-        before = len(mirror)
-        agent.actions(OBS, step + 1)
-        refreshed += [step] * (len(mirror) - before)
-    assert refreshed == [3, 4, 6]
+        changed = step in (3, 4, 6)
+        assert leaves_changed(before, agent.get_behavior_state()) == changed
+        action = assert_live_action(agent, step + 1)
+        assert np.array_equal(action, previous) != changed
+        previous = action
     agent.load_params("start")
-    agent.actions(OBS, 1)
-    assert len(mirror) == 5
-    assert_same(mirror[-1], mirror[0])
+    assert_same(agent.get_behavior_state(), initial)
+    assert_same(assert_live_action(agent, 1), first)
 
 
-# Author: ksjung (tinker495). Specifies that evaluation acts from the checkpoint snapshot and training
-# from the live policy, and that later updates leave the snapshot's values alone.
+# Author: Codex. Re-preparing DDPG and restoring FlashSAC used to strand their new counters
+# on a different device from the action key and noise carried over from the previous action.
+@pytest.mark.parametrize("name", ["DDPG", "FlashSAC"])
+@pytest.mark.parametrize("replay", [ScriptedReplay, device_replay])
+def test_action_carries_stay_together_after_prepare_or_restore(name, replay):
+    agent = make_agent(name, replay=replay, checkpoint_store=Store())
+    assert_live_action(agent, 1)
+    if name == "DDPG":
+        agent.prepare_run(2000)
+        carries = (agent._ou_noise, agent._exploration_step, agent._exploration_steps)
+    else:
+        agent.save_params("start")
+        agent.train_step(1, 1)
+        agent.load_params("start")
+        carries = (agent._noise, agent._noise_count, agent._noise_period)
+    devices = jax.device_put(OBS, agent.memory_device)["unified_obs"].devices()
+    assert all(value.devices() == devices for value in (agent._action_key, *carries))
+    assert_live_action(agent, 2)
+
+
+# Author: ksjung (tinker495), adapted by Codex for #202. Evaluation acts from the checkpoint
+# snapshot and training from the live policy, and later updates leave the snapshot's values alone.
 @pytest.mark.parametrize("name", ["TD3", "FlashSAC", "TD7"])
 @pytest.mark.parametrize("replay", [ScriptedReplay, device_replay])
-def test_snapshot_keeps_its_values_through_later_updates(mirror, name, replay):
+def test_snapshot_keeps_its_values_through_later_updates(name, replay):
     options = {"target_network_update_freq": 3} if name == "TD7" else {}
     agent = make_agent(name, replay=replay, use_checkpointing=True, **options)
     agent.train_step(1, 1)
@@ -285,14 +306,18 @@ def test_snapshot_keeps_its_values_through_later_updates(mirror, name, replay):
     for step in range(2, 8):
         agent.train_step(step, 1)
     assert_same(agent.eval_snapshot, frozen)
-    agent.actions(OBS, 8, eval=True)
-    assert_same(mirror[-1], frozen)
-    agent.actions(OBS, 8)
-    assert_same(mirror[-1], jax.device_get(agent.get_behavior_state()))
-    assert any(
-        not np.array_equal(a, b)
-        for a, b in zip(jax.tree.leaves(mirror[-1]), jax.tree.leaves(frozen))
-    )
+    obs = jax.device_put(OBS, agent.memory_device)
+    expected = agent._compiled_eval_actions(jax.device_put(frozen, agent.memory_device), obs)
+    live = agent._compiled_eval_actions(agent.get_behavior_state(), obs)
+    assert not np.array_equal(expected, live)
+    with jax.transfer_guard("disallow"):
+        evaluation = agent.actions(OBS, 8, eval=True)
+    assert_same(evaluation, jax.device_get(expected))
+    assert_live_action(agent, 8)
+    with jax.transfer_guard("disallow"):
+        evaluation = agent.actions(obs, 9, eval=True)
+    assert isinstance(evaluation, jax.Array)
+    assert_same(evaluation, expected)
 
 
 # Author: ksjung (tinker495). Specifies TD7's fixed encoder: it holds the online encoder as it was at
