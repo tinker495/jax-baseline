@@ -17,6 +17,7 @@ from jaxbl.core.env_info import get_local_env_info
 from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.eval import evaluate_policy, record_and_test
 from jaxbl.core.normalization import RewardNormalizer
+from jaxbl.core.replay_batching import transition_spec, unpack_minibatch
 from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
     PriorityNeed,
@@ -49,6 +50,8 @@ class Q_Network_Family:
 
     # A chunk of a host replay arrives as (chunk, batch, ...) unless the learner slices a flat chunk itself.
     flat_chunks = False
+    # Self-prediction overrides get_memory_setup and still consumes whole sequences.
+    _series_spec = None
     # IQN/FQF/SPR consume a PRNG key in every forward pass; the others only with param noise.
     _uses_rng = False
     # Every update runs the same program, whatever its position in the schedule.
@@ -290,6 +293,7 @@ class Q_Network_Family:
                 seed=self.seed,
             )
         )
+        self._series_spec = transition_spec(self.replay_buffer)
 
     def setup_model(self):
         pass
@@ -365,7 +369,7 @@ class Q_Network_Family:
         def train_one(carry, batch):
             state, key, count = carry
             state, key, count, outputs = self._update(
-                state, key, count, batch, diagnostics=diagnostics
+                state, key, count, unpack_minibatch(batch), diagnostics=diagnostics
             )
             return (state, key, count), outputs
 
@@ -420,13 +424,6 @@ class Q_Network_Family:
         # training stream does not depend on how often evaluation runs.
         self._action_key, self._eval_key, self._train_key = (next(self.key_seq) for _ in range(3))
         self._update_count = jnp.asarray(self.train_steps_count, dtype=jnp.int32)
-
-    def _sample_batch(self, batch_size):
-        """Common batch sampling logic for Q-Network family algorithms."""
-        if self.prioritized_replay:
-            return self.replay_buffer.sample(batch_size, self.prioritized_replay_beta0)
-        else:
-            return self.replay_buffer.sample(batch_size)
 
     def get_behavior_params(self):
         """Get parameters to use for behavior (training-time actions)."""

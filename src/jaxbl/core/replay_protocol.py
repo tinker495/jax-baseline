@@ -134,6 +134,16 @@ class DeviceReplayBuffer(ReplayBuffer, Protocol):
         ...
 
 
+@runtime_checkable
+class DeviceSeriesReplay(DeviceReplayBuffer, SeriesReplay, Protocol):
+    """A device replay that can draw series inside a compiled learner update."""
+
+    def _sample_series(
+        self, state: Any, key: jax.Array, batch_size: int, beta: float
+    ) -> tuple[jax.Array, dict[str, Any]]:
+        ...
+
+
 @dataclass(frozen=True, kw_only=True)
 class LocalReplayNeed:
     buffer_size: int

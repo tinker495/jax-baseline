@@ -20,6 +20,7 @@ import jax.numpy as jnp
 from jaxbl.core.replay_batching import (
     host_priority_values,
     resize_batch,
+    sample_batch,
     split_batch,
     update_from_replay,
     zeros_like_outputs,
@@ -87,7 +88,11 @@ class DPGTrainingLifecycle:
                 return learner, priorities, (None, metrics, counts)
 
             return update_from_replay(
-                carry, train, agent=agent, obs_stats=obs_stats, reward_stats=reward_stats
+                carry,
+                train,
+                agent=agent,
+                obs_stats=obs_stats,
+                reward_stats=reward_stats,
             )
 
         old_leaves = jax.tree.leaves(learner)
@@ -210,7 +215,7 @@ class DPGTrainingLifecycle:
         flags = self._chunk_flags(self.agent.train_steps_count, chunk_size, diagnostics)
         plan = self.agent._update_plan(flags)
         self.agent.train_steps_count += chunk_size
-        data = self._sample_batch(chunk_size * self.agent.batch_size)
+        data = sample_batch(self.agent, chunk_size * self.agent.batch_size)
         if not self._updates_compiled:
             self._compile_updates(data)
         report = self.agent._train_chunk(split_batch(data, chunk_size), plan)
@@ -278,14 +283,6 @@ class DPGTrainingLifecycle:
             agent._obs_stats(),
             None if agent.reward_normalizer is None else agent.reward_normalizer.stats,
         )
-
-    def _sample_batch(self, batch_size):
-        if self.agent.prioritized_replay:
-            return self.agent.replay_buffer.sample(
-                batch_size,
-                self.agent.prioritized_replay_beta0,
-            )
-        return self.agent.replay_buffer.sample(batch_size)
 
     def _update_priorities(self, data, report):
         if not self.agent.prioritized_replay:

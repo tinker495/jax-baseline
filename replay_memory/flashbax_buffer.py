@@ -118,11 +118,13 @@ class FlashbaxReplayBuffer:
             raise ValueError("priority alpha must be in [0, 1] and eps must be nonnegative")
         self.device = jax.devices("gpu")[0] if need.device is None else need.device
         self.max_size, self.worker_size = need.buffer_size, need.worker_size
+        self.observation_space = need.observation_space
         self.gamma, self.priority, self.seed = need.gamma, priority, need.seed
         self.prediction_depth = (
             need.prediction_depth if isinstance(need, SelfPredictionReplayNeed) else None
         )
-        self.depth = self.prediction_depth or need.n_step
+        self.n_step = need.n_step
+        self.depth = self.prediction_depth or self.n_step
         self.window = self.depth + 1
         # The newest ``depth`` steps are incomplete, so they come on top of the capacity. With two
         # complete ones per worker and the terminal observations that they can need, a replay with
@@ -180,6 +182,10 @@ class FlashbaxReplayBuffer:
         self._insert_ready = False
         self._add_compiled = jax.jit(self._add, donate_argnums=0)
         self._sample_compiled = jax.jit(self._sample, static_argnums=(2, 3))
+        self._sample_series_compiled = jax.jit(
+            self._sample_series,
+            static_argnames=("batch_size", "beta", "sequence_length", "uniform"),
+        )
         self._update_compiled = jax.jit(self._update_priorities, donate_argnums=0)
         self.clear()
 
@@ -427,6 +433,33 @@ class FlashbaxReplayBuffer:
         self._key, batch = self._sample_compiled(self.state, self._key, batch_size, beta)
         return batch
 
+    def series_spec(
+        self, *, sequence_length: int | None = None
+    ) -> dict[str, tuple[int, int | None]]:
+        return {key: (1, 1 if sequence_length is None else None) for key in self.observation_space}
+
+    def sample_series(
+        self,
+        batch_size: int,
+        beta: float = 0.4,
+        *,
+        sequence_length: int | None = None,
+        uniform: bool = False,
+    ) -> dict[str, Any]:
+        """Sample endpoints or a sequence within the replay's complete window."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        self.require_sampleable(beta)
+        self._key, batch = self._sample_series_compiled(
+            self.state,
+            self._key,
+            batch_size,
+            beta,
+            sequence_length=sequence_length,
+            uniform=uniform,
+        )
+        return batch
+
     def require_sampleable(self, beta):
         """Raise for an invalid ``beta`` or an empty replay, before any compiled sampling.
 
@@ -443,9 +476,17 @@ class FlashbaxReplayBuffer:
         return self._sample_compiled(self.state, self._key, batch_size, beta)[1]
 
     def _sample(self, state, key, batch_size, beta):
+        key, rows, info = self._draw_rows(state, key, batch_size, beta)
+        return key, {**self._read(state, rows, self.prediction_depth), **info}
+
+    def _sample_series(self, state, key, batch_size, beta, *, sequence_length=None, uniform=False):
+        key, rows, info = self._draw_rows(state, key, batch_size, beta, uniform)
+        return key, {**self._read(state, rows, sequence_length, series=True), **info}
+
+    def _draw_rows(self, state, key, batch_size, beta, uniform=False):
         key, sample_key = jax.random.split(key)
-        if self.priority is None:
-            return key, self._read(state, self._uniform_rows(state, sample_key, batch_size))
+        if self.priority is None or uniform:
+            return key, self._uniform_rows(state, sample_key, batch_size), {}
         tree = state.buf.sum_tree_state
         rows = _stratified_indexes(tree, sample_key, batch_size)
         priorities = sum_tree.get_batch(tree, rows)
@@ -455,7 +496,7 @@ class FlashbaxReplayBuffer:
             rows = jnp.where(empty, self._uniform_rows(state, sample_key, batch_size), rows)
             priorities = jnp.where(empty, 1, priorities)
         weights = (jnp.min(priorities) / priorities) ** beta
-        return key, {**self._read(state, rows), "weights": weights, "indexes": rows}
+        return key, rows, {"weights": weights, "indexes": rows}
 
     def _uniform_rows(self, state, key, batch_size):
         """Uniform live rows: the block that holds each random rank, then the row within it.
@@ -469,54 +510,81 @@ class FlashbaxReplayBuffer:
         live = jnp.cumsum(state.live.reshape(-1, BLOCK)[blocks], axis=1)
         return blocks * BLOCK + jnp.argmax(live > ranks[:, None], axis=1)
 
-    def _read(self, state, rows):
-        """Transitions that start at these rows, or sequences of them for self-prediction."""
+    def _read(self, state, rows, sequence_length, *, series=False):
+        """Read the same returns and episode boundaries for both observation formats."""
+        # Self-prediction may retain a longer window than the transition return needs.
+        depth = self.n_step if sequence_length is None else sequence_length
+        if sequence_length is None and depth > self.depth:
+            raise ValueError(
+                f"n_step={depth} exceeds prediction_depth={self.depth}; "
+                "request an explicit sequence_length"
+            )
+        if not 1 <= depth <= self.depth:
+            raise ValueError(f"sequence_length must be between 1 and {self.depth}")
         stored = dict(state.buf.experience)
         # N-step returns need only the first observation and the last one of a window.
-        obses = stored["obses"] if self.prediction_depth is not None else stored.pop("obses")
+        if sequence_length is None:
+            obses = stored.pop("obses")
         windows = prioritised_trajectory_buffer._get_sample_trajectories(
-            rows, self._times, 1, self.window, state.buf.replace(experience=stored)
+            rows, self._times, 1, depth + 1, state.buf.replace(experience=stored)
         )
-        samples, offsets = jnp.arange(len(rows)), jnp.arange(self.window)
-        ends = windows["ends"][:, : self.depth]
+        samples, positions = jnp.arange(len(rows)), jnp.arange(depth + 1)
+        ends = windows["ends"][:, :depth]
         ended = jnp.any(ends, axis=1)
-        steps = jnp.where(ended, jnp.argmax(ends, axis=1) + 1, self.depth)
+        steps = jnp.where(ended, jnp.argmax(ends, axis=1) + 1, depth)
         last = steps - 1
-        filled = offsets < steps[:, None]
+        filled = positions < steps[:, None]
         slots = windows["term_slot"][samples, last]
-
-        def observe(rows):
-            return jax.tree.map(lambda obs: obs[rows // self._times, rows % self._times], obses)
 
         def select(mask, value, other):
             return jnp.where(jnp.expand_dims(mask, range(mask.ndim, value.ndim)), value, other)
 
-        following = rows // self._times * self._times + (rows + steps) % self._times
-        successors = jax.tree.map(
-            lambda ring, obs: select(ended, ring[slots], obs),
-            state.terminal["obses"],
-            observe(following),
-        )
-        if self.prediction_depth is not None:
-            # Past an episode end, the last transition repeats.
-            repeated = samples[:, None], jnp.minimum(offsets[:-1], last[:, None])
+        if sequence_length is not None:
+            # The final state is already in the window unless the episode ended. In that
+            # case repeat the terminal observation from the end through the padded tail.
+            repeated = samples[:, None], jnp.minimum(positions[:-1], last[:, None])
+            observation_key = "obs_series" if series else "obses"
             return {
-                "obses": jax.tree.map(
-                    lambda obs, successor: select(filled, obs, successor[:, None]),
+                observation_key: jax.tree.map(
+                    lambda obs, ring: select(ended[:, None] & ~filled, ring[slots, None], obs),
                     windows["obses"],
-                    successors,
+                    state.terminal["obses"],
                 ),
                 **{key: windows[key][repeated] for key in ("actions", "rewards", "terminateds")},
                 "filled": filled[:, :-1],
             }
-        returns = jnp.sum(jnp.where(filled, windows["rewards"] * self.gamma**offsets, 0), axis=1)
-        return {
-            "obses": observe(rows),
+
+        def observe(indexes):
+            return jax.tree.map(
+                lambda obs: obs[indexes // self._times, indexes % self._times], obses
+            )
+
+        following = rows // self._times * self._times + (rows + steps) % self._times
+        returns = jnp.sum(
+            jnp.where(filled, windows["rewards"] * self.gamma**positions, 0), axis=1
+        )
+        batch = {
             "actions": windows["actions"][:, 0],
             "rewards": returns[:, None],
-            "nxtobses": successors,
             "terminateds": windows["terminateds"][samples, last].astype(jnp.float32)[:, None],
         }
+        if series:
+            # One (batch, 2) gather per key. Only a successor can be a terminal observation.
+            pairs = observe(jnp.stack((rows, following), axis=1))
+            terminal = jnp.stack((jnp.zeros_like(ended), ended), axis=1)
+            batch["obs_series"] = jax.tree.map(
+                lambda obs, ring: select(terminal, ring[slots, None], obs),
+                pairs,
+                state.terminal["obses"],
+            )
+        else:
+            batch["obses"] = observe(rows)
+            batch["nxtobses"] = jax.tree.map(
+                lambda obs, ring: select(ended, ring[slots], obs),
+                observe(following),
+                state.terminal["obses"],
+            )
+        return batch
 
     def update_priorities(self, indexes, priorities):
         if self.priority is None:

@@ -17,7 +17,11 @@ from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.eval import evaluate_policy, record_and_test
 from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
 from jaxbl.core.normalization import RewardNormalizer, RunningMeanStd
-from jaxbl.core.replay_batching import learner_batches
+from jaxbl.core.replay_batching import (
+    learner_batches,
+    transition_spec,
+    unpack_minibatch,
+)
 from jaxbl.core.replay_protocol import (
     DeviceReplayBuffer,
     LocalReplayNeed,
@@ -382,6 +386,7 @@ class Deterministic_Policy_Gradient_Family:
                 seed=self.seed,
             )
         )
+        self._series_spec = transition_spec(self.replay_buffer)
 
     def setup_model(self):
         pass
@@ -512,13 +517,11 @@ class Deterministic_Policy_Gradient_Family:
             outputs.append(output)
         return carry, jax.tree.map(lambda *values: jnp.stack(values), *outputs)
 
-    def _planned_updates(self, carry, batches, plan, update=None):
+    def _planned_updates(self, carry, batches, plan, update):
         """Run a chunk in update order: each segment scans `repeats` groups of its pattern.
 
-        `update` defaults to `_counted_update`. One that draws its own minibatch takes no
-        `batches`.
+        An update that draws its own minibatch takes no `batches`.
         """
-        update = self._counted_update if update is None else update
         outputs = []
         start = 0
         for pattern, repeats in plan:
@@ -579,11 +582,19 @@ class Deterministic_Policy_Gradient_Family:
             batches,
             agent=self,
             chunk_size=len(batches["rewards"]),
-            obs_stats=obs_stats,
             reward_stats=reward_stats,
         )
+
+        def update(carry, batch, flags):
+            batch = unpack_minibatch(
+                batch,
+                obs_apply=None if obs_stats is None else self.obs_rms.apply,
+                obs_stats=obs_stats,
+            )
+            return self._counted_update(carry, batch, flags)
+
         old_leaves = jax.tree.leaves(learner)
-        learner, outputs = self._planned_updates(learner, batches, plan)
+        learner, outputs = self._planned_updates(learner, batches, plan, update)
         return changed_leaves(learner, old_leaves), reward_state, outputs
 
     def _train_chunk(self, batches, plan):
