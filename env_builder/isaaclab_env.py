@@ -74,9 +74,9 @@ _app_device: str | None = None
 class IsaacLabVectorizedEnv(TorchVectorizedEnv):
     """Step a ``ManagerBasedRLEnv`` that resets finished episodes inside ``step()``.
 
-    Isaac Lab returns only the observation after that reset. The adapter observes the scene right
-    before it, so a finished episode's successor is its own last state, not the next episode's
-    first one. It also drops the root state caches at a reset, so the next episode's first
+    Isaac Lab returns only the observation after that reset. When the consumer needs a
+    terminal successor, the adapter observes the scene right before the reset. It always
+    drops the root state caches at a reset, so the next episode's first
     observation does not contain the finished episode's motion.
     """
 
@@ -93,6 +93,7 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
         jax_arrays=False,
         *,
         share_actor_obs=False,
+        capture_terminal_obs: bool = True,
         randomize_episode_starts=True,
     ):
         super().__init__(
@@ -101,12 +102,14 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
             observation_key=observation_key,
             jax_arrays=jax_arrays,
             share_actor_obs=share_actor_obs,
+            capture_terminal_obs=capture_terminal_obs,
         )
         self._randomize_episode_starts = randomize_episode_starts
         self._action_bound = _ACTION_BOUNDS.get(env_id, 1.0)
         self._stepping = False
-        self._terminal: Observation | None = None
-        reject_stateful_observations(env.observation_manager)
+        self._terminal = None
+        if capture_terminal_obs:
+            reject_stateful_observations(env.observation_manager)
         self._isaaclab_reset_idx = env._reset_idx
         env._reset_idx = self._reset_idx
         # The configuration already seeded the simulator's generators.
@@ -115,8 +118,10 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
 
     def _reset_idx(self, env_ids) -> None:
         """Replace ``ManagerBasedRLEnv._reset_idx``, which ``step()`` calls for finished rows."""
-        if self._stepping:
-            self._terminal = self._selected(self.env.observation_manager.compute())
+        if self._stepping and self.capture_terminal_obs:
+            # The reset may overwrite the selected buffers before step returns.
+            terminal = self._selected(self.env.observation_manager.compute())
+            self._terminal = {key: self._clone(value) for key, value in terminal.items()}
         self._isaaclab_reset_idx(env_ids)
         scene = self.env.scene
         for asset in (*scene.articulations.values(), *scene.rigid_objects.values()):
@@ -138,8 +143,7 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
             self.env.episode_length_buf = self._torch.randint_like(
                 self.env.episode_length_buf, high=int(self.env.max_episode_length)
             )
-        self._obs = self._selected(observation)
-        return self._obs, {}
+        return self._initial_observation(observation, {})
 
     def step(self, action: Any) -> None:
         actions = self._native_actions(action).clamp(-1.0, 1.0) * self._action_bound
@@ -149,15 +153,11 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
             observation, reward, terminated, truncated, _ = self.env.step(actions)
         finally:
             self._stepping = False
-        current = self._selected(observation)
-        reward = self._array(reward)
-        terminated, truncated = self._array(terminated.bool()), self._array(truncated.bool())
-        successor = (
-            current
-            if self._terminal is None
-            else self._with_done_rows(current, self._terminal, terminated, truncated)
+        (self._obs, reward, terminated, truncated, _), terminal = self._transfer(
+            self._selected(observation), reward, terminated, truncated, done_rows=self._terminal
         )
-        self._obs = current
+        self._terminal = None
+        successor = self._obs if terminal is None else terminal
         self._pending = successor, reward, terminated, truncated, {}
 
     def close(self) -> None:
@@ -353,6 +353,7 @@ def make_isaaclab_env(
     device="cuda:0",
     jax_arrays=False,
     share_actor_obs=False,
+    capture_terminal_obs: bool = True,
     *,
     for_evaluation=False,
 ) -> IsaacLabVectorizedEnv:
@@ -400,6 +401,7 @@ def make_isaaclab_env(
             observation_key,
             jax_arrays,
             share_actor_obs=share_actor_obs,
+            capture_terminal_obs=capture_terminal_obs,
             randomize_episode_starts=not for_evaluation,
         )
         if jax_arrays:
