@@ -8,11 +8,13 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from jaxbl.core.replay_batching import transition_spec
 from jaxbl.core.replay_protocol import (
     PriorityNeed,
     SelfPredictionReplayNeed,
     require_replay_factory,
 )
+from jaxbl.core.timeseries import extract_and_augment, extract_windows
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.DQN.base_class import Q_Network_Family, device_update_count
 from jaxbl.DQN.training import QNetTrainResult
@@ -55,8 +57,9 @@ def _random_crop(key: jax.Array, image: jax.Array, crop_sizes: Sequence[int]) ->
 
 
 def _take_step(sequence, index):
-    """``sequence[b, index[b]]`` for a B x K x H x W x C sequence and B x 1 indexes."""
-    return jnp.take_along_axis(sequence, jnp.reshape(index, (-1, 1, 1, 1, 1)), axis=1)[:, 0]
+    """``sequence[b, index[b]]`` for a B x K x ... sequence and B x 1 indexes."""
+    index = jnp.expand_dims(index, range(2, sequence.ndim))
+    return jnp.take_along_axis(sequence, index, axis=1)[:, 0]
 
 
 def scan_with_resets(body, carry, xs, resets):
@@ -132,8 +135,7 @@ class SPR(Q_Network_Family):
 
     def get_env_setup(self):
         super().get_env_setup()
-        # The latent transition is convolutional, and `_train_step` indexes and augments
-        # B x K x H x W x C sequences.
+        # The latent transition is convolutional.
         if any(len(shape) != 3 for shape in self.observation_space.values()):
             self.env.close()
             if self.eval_env is not self.env:
@@ -150,6 +152,7 @@ class SPR(Q_Network_Family):
             if self.prioritized_replay
             else None
         )
+        self._sequence_length = max(self.prediction_depth, self.n_step)
         self.replay_buffer = replay_factory(
             SelfPredictionReplayNeed(
                 buffer_size=self.buffer_size,
@@ -160,12 +163,17 @@ class SPR(Q_Network_Family):
                 gamma=self.gamma,
                 priority=priority,
                 compress_observations=self.compress_memory,
-                prediction_depth=max(self.prediction_depth, self.n_step),
+                prediction_depth=self._sequence_length,
                 memory_backend=self.memory_backend,
                 device=self.memory_device,
                 seed=self.seed,
             )
         )
+        self._series_spec = transition_spec(
+            self.replay_buffer, sequence_length=self._sequence_length
+        )
+        if self._series_spec is None:
+            raise TypeError(f"{type(self).__name__} requires a replay that implements SeriesReplay")
 
     def setup_model(self):
         model_builder = self.model_builder_maker(
@@ -240,6 +248,7 @@ class SPR(Q_Network_Family):
             self._update, static_argnames=("diagnostics", "resets", "horizon")
         )
         self._compiled_action_churn = jax.jit(self._action_churn)
+        self._compiled_peek = jax.jit(self._peek_series)
 
     def _updates_in(self, data):
         # `_train_step` scans every batch_size slice of `data` as its own update.
@@ -248,9 +257,6 @@ class SPR(Q_Network_Family):
     def _train_chunk(self, data, contexts):
         # One call runs the whole chunk: schedule from its first update, probe on its last.
         first, last = contexts[0], contexts[-1]
-        if last.collect_diagnostics:
-            # The churn probe reuses the device copy of the observations the update consumes.
-            data = {**data, "obses": jax.device_put(data["obses"])}
         online_before, target_before = self.params, self.target_params
         result = QNetTrainResult.from_values(
             *self._run_update(
@@ -265,7 +271,7 @@ class SPR(Q_Network_Family):
         if last.collect_diagnostics:
             result.report.metrics.update(
                 self._action_churn_metrics(
-                    online_before, target_before, data["obses"], len(contexts)
+                    online_before, target_before, data["obs_series"], len(contexts)
                 )
             )
         return result
@@ -274,13 +280,24 @@ class SPR(Q_Network_Family):
         if not contexts[-1].collect_diagnostics:
             return run(contexts)
         # Probe on the first minibatch of the chunk, as with a host replay.
-        batch = self.replay_buffer.peek(self.batch_size, self.prioritized_replay_beta0)
+        series = self._compiled_peek(self.replay_buffer.state, self.replay_buffer._key)
         online_before, target_before = self.params, self.target_params
         result = run(contexts)
         result.report.metrics.update(
-            self._action_churn_metrics(online_before, target_before, batch["obses"], len(contexts))
+            self._action_churn_metrics(online_before, target_before, series, len(contexts))
         )
         return result
+
+    def _peek_series(self, replay_state, replay_key):
+        """Observations of the minibatch that the next update on a device replay draws."""
+        _, batch = self.replay_buffer._sample_series(
+            replay_state,
+            replay_key,
+            self.batch_size,
+            self.prioritized_replay_beta0,
+            sequence_length=self._sequence_length,
+        )
+        return batch["obs_series"]
 
     def _update_plan(self, contexts):
         # Every update is its own `_train_step` call here, so a reset is always on index 0. The
@@ -298,17 +315,18 @@ class SPR(Q_Network_Family):
             for reset, updates in groupby(contexts, key=lambda context: context.reset)
         )
 
-    def _action_churn_metrics(self, online_before, target_before, obses, updates):
+    def _action_churn_metrics(self, online_before, target_before, obs_series, updates):
         return {
             **self._compiled_action_churn(
-                online_before, target_before, self.params, self.target_params, obses
+                online_before, target_before, self.params, self.target_params, obs_series
             ),
             "loss/action_churn_updates_spanned": device_update_count(updates),
         }
 
-    def _action_churn(self, online_before, target_before, online_after, target_after, obses):
+    def _action_churn(self, online_before, target_before, online_after, target_after, obs_series):
         """Greedy-action drift across one train call, on the first 32 sampled observations."""
-        first_obses = jax.tree.map(lambda value: value[:32, 0], obses)
+        first_rows = jax.tree.map(lambda value: value[:32], obs_series)
+        first_obses = extract_windows(first_rows, self._series_spec, 0)
         key = jax.random.PRNGKey(0)
         online_before, target_before, online_after, target_after = (
             self._get_actions(params, first_obses, key)
@@ -320,45 +338,61 @@ class SPR(Q_Network_Family):
             "loss/online_target_action_agreement": jnp.mean(online_after == target_after),
         }
 
-    def _image_augmentation(self, obs, key):
-        """Random shift + intensity augmentation for B x K x H x W x C images."""
+    def _augment(self, row_keys, obses, *, positions, states):
+        """Random shift and intensity for the images at ``positions`` (B x P) of each sequence.
 
-        def random_shift(obs, key):  # K x H x W x C
-            obs = jnp.pad(
-                obs,
-                (
-                    (self.shift_size, self.shift_size),
-                    (self.shift_size, self.shift_size),
-                    (0, 0),
-                ),
-                mode="constant",
+        Every state of a sequence has its own keys, wherever and with whichever others it is read.
+        Observations that are not images stay as they are.
+        """
+
+        def step_keys(row_key, positions):
+            shift, intensity = jax.random.split(row_key)
+            return (
+                jax.random.split(shift, states)[positions],
+                jax.random.split(intensity, states)[positions],
             )
-            obs = _random_crop(
-                key,
-                obs,
-                (
-                    obs.shape[0] - self.shift_size * 2,
-                    obs.shape[1] - self.shift_size * 2,
-                    obs.shape[2],
-                ),
+
+        def augment(image, shift_key, intensity_key):  # H x W x C
+            pad = (self.shift_size, self.shift_size)
+            shifted = _random_crop(
+                shift_key, jnp.pad(image, (pad, pad, (0, 0)), mode="constant"), image.shape
             )
-            return obs
+            noise = jnp.clip(jax.random.normal(intensity_key, (1, 1, 1)), -2.0, 2.0)
+            return shifted * (1.0 + noise * self.intensity_scale)
 
-        def Intensity(obs, key):
-            noise = (
-                1.0 + jnp.clip(jax.random.normal(key, (1, 1, 1)), -2.0, 2.0) * self.intensity_scale
-            )
-            return obs * noise
+        keys = jax.vmap(step_keys)(row_keys, positions)
+        return {
+            name: jax.vmap(jax.vmap(augment))(value, *keys) if value.ndim == 5 else value
+            for name, value in obses.items()
+        }
 
-        def augment(obs, key):
-            subkey1, subkey2 = jax.random.split(key)
-            obs_len = obs.shape[0]
-            obs = jax.vmap(random_shift)(obs, jax.random.split(subkey1, obs_len))
-            obs = jax.vmap(Intensity)(obs, jax.random.split(subkey2, obs_len))
-            return obs
+    def _augment_used_steps(self, obs_series, series_spec, filled, last_idxs, row_keys, horizon):
+        """Normalize and augment the observations that one update reads, and no others.
 
-        batch_size = obs.shape[0]
-        return jax.vmap(augment)(obs, jax.random.split(key, batch_size))
+        Returns those of step 0, of the steps 1..prediction_depth, and of the steps that the returns
+        bootstrap from.
+        """
+        depth = self.prediction_depth
+        positions = jnp.broadcast_to(jnp.arange(depth + 1), (len(filled), depth + 1))
+        if horizon > depth:
+            # A return can end later, at a different step in each sequence.
+            positions = jnp.concatenate((positions, last_idxs + 1), axis=1)
+        obses = extract_and_augment(
+            obs_series,
+            series_spec,
+            positions,
+            row_keys,
+            partial(self._augment, positions=positions, states=filled.shape[1] + 1),
+            filled=filled,
+        )
+        return (
+            jax.tree.map(lambda value: value[:, 0], obses),
+            jax.tree.map(lambda value: value[:, 1 : depth + 1], obses),
+            jax.tree.map(
+                lambda value: value[:, -1] if horizon > depth else _take_step(value, last_idxs + 1),
+                obses,
+            ),
+        )
 
     def get_last_idx(self, filled, n_step):
         """Index of the last step in each ``n_step`` return, and the mask of steps it sums."""
@@ -375,7 +409,8 @@ class SPR(Q_Network_Family):
         opt_state,
         steps,
         key,
-        obses,
+        obs_series,
+        series_spec,
         actions,
         rewards,
         terminateds,
@@ -386,39 +421,37 @@ class SPR(Q_Network_Family):
         horizon,
         diagnostics,
     ):
-        obses = convert_normalized_obs(obses)
-        actions = actions.astype(jnp.int32)
-        not_terminateds = 1.0 - terminateds
-        obses = jax.tree.map(lambda value: self._image_augmentation(value, key), obses)
-
-        batch_idxes = jnp.arange(next(iter(obses.values())).shape[0]).reshape(
-            -1, self.batch_size
-        )  # nbatches x batch_size
-        batched_obses = jax.tree.map(lambda value: value[batch_idxes], obses)
-        batched_actions = actions[batch_idxes]
-        batched_rewards = rewards[batch_idxes]
-        batched_not_terminateds = not_terminateds[batch_idxes]
-        batched_filled = filled[batch_idxes]
-        batched_weights = (
-            weights[batch_idxes] if self.prioritized_replay else jnp.ones(batch_idxes.shape)
+        rows = len(actions)
+        # nbatches x batch_size. The observations stay in their stored dtype here: each update
+        # converts and augments its own.
+        batches = jax.tree.map(
+            lambda value: value.reshape(-1, self.batch_size, *value.shape[1:]),
+            (
+                obs_series,
+                jax.random.split(key, rows),
+                actions.astype(jnp.int32),
+                rewards,
+                1.0 - terminateds,
+                filled,
+                weights if self.prioritized_replay else jnp.ones(rows),
+            ),
         )
         n_step, gamma = self._return_schedule(steps)
         gamma_steps = jnp.power(gamma, jnp.arange(self.n_step, dtype=jnp.float32))
 
         def f(updates, input, reset):
             params, target_params, opt_state, key = updates
-            obses, actions, rewards, not_terminateds, filled, weights = input
+            obs_series, augment_keys, actions, rewards, not_terminateds, filled, weights = input
             key, subkey = jax.random.split(key)
-            parsed_obses = jax.tree.map(lambda value: value[:, 0], obses)
+            last_idxs, parsed_filled = self.get_last_idx(filled, n_step)
+            parsed_obses, target_obses, parsed_nxtobses = self._augment_used_steps(
+                obs_series, series_spec, filled, last_idxs, augment_keys, horizon
+            )
             # The target network encodes steps 1..prediction_depth once; self-prediction and
             # a bootstrap that falls inside share them.
             target_features = jax.vmap(self.preproc, in_axes=(None, None, 1), out_axes=1)(
-                target_params,
-                key,
-                jax.tree.map(lambda value: value[:, 1 : self.prediction_depth + 1], obses),
+                target_params, key, target_obses
             )  # B x prediction_depth x feature
-            last_idxs, parsed_filled = self.get_last_idx(filled, n_step)
-            parsed_nxtobses = jax.tree.map(lambda value: _take_step(value, last_idxs + 1), obses)
             nxt_target_features = (
                 _take_step(target_features, last_idxs)
                 if horizon <= self.prediction_depth
@@ -484,17 +517,7 @@ class SPR(Q_Network_Family):
             )
 
         (params, target_params, opt_state, _), outputs = scan_with_resets(
-            f,
-            (params, target_params, opt_state, key),
-            (
-                batched_obses,
-                batched_actions,
-                batched_rewards,
-                batched_not_terminateds,
-                batched_filled,
-                batched_weights,
-            ),
-            resets,
+            f, (params, target_params, opt_state, key), batches, resets
         )
         centropy, qloss, rprloss, target_q, metrics = outputs
         qloss = jnp.mean(qloss)
