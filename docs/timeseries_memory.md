@@ -8,20 +8,32 @@ This guide explains why `jax-baseline` represents replay batches and rollouts as
 
 ______________________________________________________________________
 
+## Design Philosophy
+
+**Experience is a sequence, and a transition is a view of it.** A Markov transition `(s_t, a_t, r_t, s_{t+1})` describes an interaction; it does not require storing its endpoints as separate arrays. Within an episode, an agent receives a single stream of observations `o_0, o_1, o_2, …`. What RL code calls `obs` and `next_obs` are simply two captures taken along that stream, and a frame stack is just a wider capture of the same stream.
+
+The contract therefore treats the **raw observation sequence** as the primary data for storage, host↔device transport, and memory management, deferring view assembly and transformation to the compute boundary. Here, *raw* means preserving time order and the native stored dtype before learner-specific processing. Producers emit the sequence alongside a static view specification (`SeriesSpec`) that describes how to read it; frame stacking, dtype promotion, normalization, and augmentation happen inside the learner's compiled update.
+
+The model also respects where temporal continuity ends. Adjacent entries are successors only within an episode; at a reset, the terminal observation and the next episode's initial observation remain distinct. Episode flags together with `filled` and `episode_starts` masks mark where a view must stop, and when an `n`-step transition needs only two distant endpoints, its series packs just those two regions.
+
+Reductions in memory, transfer volume, and redundant compute are not ad-hoc tricks — they follow directly from the data model. Keeping observations intact in their sequential form until the point of use lets overlapping views share their underlying data instead of storing, moving, or evaluating duplicate copies.
+
+______________________________________________________________________
+
 ## Why Replace Separate `(obses, nxtobses)` Pairs?
 
-Traditional RL replay buffers and rollout buffers store and transfer `(obses, nxtobses)` as two separate arrays. That convention duplicates overlapping data at every stage of the pipeline:
+The traditional `(obses, nxtobses)` pair layout reverses that order: it materializes both views up front and stores and transfers them as separate arrays, so every stage of the pipeline pays for the overlap:
 
 1. **Frame-stacked visual transitions (`F = 4`, `n_step = 1`):** `obses` holds `[f_{t-3}, f_{t-2}, f_{t-1}, f_t]` and `nxtobses` holds `[f_{t-2}, f_{t-1}, f_t, f_{t+1}]`. Three of the four frames are identical, so the host rebuilds two 4-frame stacks and transfers **8 frames instead of 5** over PCIe.
 1. **Visual sequences (`SPR` `K = 5`, `BBF` `K = 10`):** Stacked sequences repeat overlapping frames at every step, transferring **24 frames instead of 9** (`SPR`) or **44 frames instead of 14** (`BBF`), and eager pre-scan conversion/augmentation inflates VRAM by 4× (`uint8 → float32`) across the entire chunk.
-1. **On-policy and IMPALA rollouts (`T` steps):** Consecutive steps share `obs_{t+1} == nxtobs_t`, yet storing `(obses, nxtobses)` duplicates **2T** observations instead of **T + 1** and evaluates the critic twice (**2WT** rows instead of **W(T + 1)**).
+1. **On-policy and IMPALA rollouts (`T` steps):** Within an episode, consecutive steps share `obs_{t+1} == nxtobs_t`, yet storing `(obses, nxtobses)` duplicates **2T** observations instead of **T + 1** and evaluates the critic twice (**2WT** rows instead of **W(T + 1)**).
 1. **Fragmented consumer logic:** Host replay (`ferrb`), GPU replay (`FlashbaxReplayBuffer`), `EpochBuffer`, compiled XLA rollouts, and `IMPALA` `RolloutQueue` previously each needed their own unpacking, dtype conversion, and critic evaluation paths.
 
 ______________________________________________________________________
 
 ## The Common Contract
 
-Every memory or rollout producer emits observations **once along a single time axis**, in their **raw stored dtype** (`uint8` or `float32`, never pre-normalized), paired with a compile-time static descriptor:
+Every memory or rollout producer emits observations along a **single time axis** (`obs_series`), in their **raw stored dtype** (`uint8` or `float32`, never pre-normalized), paired with a compile-time static descriptor:
 
 | Field        | Form                                                                         | JAX Kind                          |
 | ------------ | ---------------------------------------------------------------------------- | --------------------------------- |
@@ -46,6 +58,7 @@ class LeafView:
   - Compressed `n_step = 1` transitions use `LeafView(F, 1)` (`L = F + 1`).
   - Compressed `n_step >= 2` or `explicit_next` transitions pack `[s_t, s_{t+k}]` into `L = 2F` with static `LeafView(F, F)` — eliminating dynamic `offsets` even when an episode terminates early (`k < n_step`), while keeping full 4× storage compression.
 - **Sequences use `LeafView(F, None)` with `filled`:** Positions past the end of a sequence (`filled.sum()`) clamp to the last valid state, matching legacy tail-stack padding bit-for-bit.
+- **Unified on-policy & IMPALA truncation bootstrapping (#207):** When an episode truncates mid-rollout, slot `t + 1` holds the next episode's reset observation rather than the terminal successor, so on-policy GAE and IMPALA V-trace bootstrap truncated steps from `V(s_t)` (preserving exact `V(s_T)` at rollout cutoffs and exact `s_{t+1}^{terminal}` in off-policy replay).
 - **Compact raw `uint8` across `lax.scan`:** Extraction functions preserve stored dtype (`uint8` stays `uint8`), so multi-update and multi-epoch scans keep compact `uint8` tensors across scan boundaries and cast/normalize/augment only the active minibatch.
 - **Why static `LeafView` instead of literal `jnp.einsum`?** On a `(64, 7, 84, 84, 1)` `uint8` batch (`F = 4`) under CPU XLA:
   - **Static slice (`LeafView`)**: `0 FLOPs`, `3.6 MB` accessed, `1.8 MB` output, stays `uint8`, `NaN`-safe.
