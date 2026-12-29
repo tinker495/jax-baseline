@@ -20,7 +20,11 @@ from jaxbl.core.env_protocols import (
     log_environment_metrics,
     vector_autoreset_mask,
 )
-from jaxbl.core.epoch_buffer import EpochBuffer, encode_transition_flags
+from jaxbl.core.epoch_buffer import (
+    EpochBuffer,
+    clear_invalid_rows,
+    encode_transition_flags,
+)
 from jaxbl.core.eval import (
     _normalize_action_for_step,
     eval_due,
@@ -29,8 +33,8 @@ from jaxbl.core.eval import (
 )
 from jaxbl.core.normalization import (
     RunningMeanStd,
-    normalize_empirical_observation,
-    observe_empirical_observations,
+    apply_empirical,
+    update_moments_masked,
 )
 from jaxbl.core.replay_protocol import select_replay_device
 from jaxbl.core.rollout_stats import (
@@ -174,6 +178,7 @@ class Actor_Critic_Policy_Gradient_Family:
         )
         print("memory backend : ", self.memory_backend)
         self.obs_rms_norm = obs_rms_norm
+        self._train_key = None  # Only minibatch learners carry a shuffle key.
         with jax.default_device(self.memory_device):
             self.obs_rms = (
                 RunningMeanStd(epsilon=0.0, shapes=self.observation_space) if obs_rms_norm else None
@@ -196,10 +201,29 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.critic_params,
                 self._optimizer_states,
                 self._action_key,
+                self._train_key,
+                self._obs_rms_state,
             ) = jax.device_put(
-                (self.actor_params, self.critic_params, self._optimizer_states, self._action_key),
+                (
+                    self.actor_params,
+                    self.critic_params,
+                    self._optimizer_states,
+                    self._action_key,
+                    self._train_key,
+                    self._obs_rms_state,
+                ),
                 self.memory_device,
             )
+
+    @property
+    def _obs_rms_state(self):
+        rms = self.obs_rms
+        return None if rms is None else (rms.means, rms.vars, rms.count)
+
+    @_obs_rms_state.setter
+    def _obs_rms_state(self, state):
+        if self.obs_rms is not None:
+            self.obs_rms.means, self.obs_rms.vars, self.obs_rms.count = state
 
     @property
     def _optimizer_states(self):
@@ -236,12 +260,11 @@ class Actor_Critic_Policy_Gradient_Family:
         state = self.checkpoint_store.restore(path)
         if not isinstance(state, ACCheckpointState):
             raise TypeError("Expected ACCheckpointState with observation-normalization state")
-        with jax.default_device(self.memory_device):
-            obs_rms = (
-                RunningMeanStd.from_state(state.obs_rms_state)
-                if state.obs_rms_state is not None
-                else None
-            )
+        obs_rms = (
+            RunningMeanStd.from_state(state.obs_rms_state, device=self.memory_device)
+            if state.obs_rms_state is not None
+            else None
+        )
         if obs_rms is not None and (
             obs_rms.means.keys() != self.observation_space.keys()
             or any(
@@ -302,7 +325,27 @@ class Actor_Critic_Policy_Gradient_Family:
 
     def train_step(self, steps, logger_run=None, log_interval=None, batch=None):
         """Update from ``batch``, or from the rollout in ``self.buffer`` without one."""
-        raise NotImplementedError
+        diagnostics = self._metrics_due(steps, logger_run, log_interval)
+        batch = self.buffer.get_buffer() if batch is None else batch
+        result = self._train_step(
+            self.actor_params,
+            self.critic_params,
+            *self._optimizer_states,
+            self._train_key,
+            self._skipped_updates,
+            obs_rms_state=self._obs_rms_state,
+            diagnostics=diagnostics,
+            **jax.device_put(batch, self.memory_device),
+        )
+        if self.obs_rms is not None:
+            result, self._obs_rms_state = result
+        *state, self._skipped_updates, metrics = result
+        if self._train_key is not None:
+            self._train_key = state.pop()
+        self.actor_params, self.critic_params, *self._optimizer_states = state
+        if diagnostics:
+            self._log_train_metrics(metrics, steps, logger_run)
+        return metrics["loss/critic_loss"]
 
     def _metrics_due(self, steps, logger_run, log_interval):
         """Host-side schedule for the static ``diagnostics`` flag of the next update.
@@ -327,6 +370,12 @@ class Actor_Critic_Policy_Gradient_Family:
         mu, log_std = self.actor(actor_params, key, convert_normalized_obs(obses))
         return mu, jnp.exp(log_std), log_std
 
+    def _rollout_observation(self, obs):
+        """Share a host observation's upload between acting and GPU rollout storage."""
+        if self.memory_backend == "gpu" and not isinstance(next(iter(obs.values())), jax.Array):
+            return jax.device_put(obs, self.memory_device)
+        return obs
+
     def sample_actions(self, obs, device_env):
         """Run the compiled behavior-action stage once for one env step.
 
@@ -336,16 +385,19 @@ class Actor_Critic_Policy_Gradient_Family:
         ``device_get`` unless both buffer and env keep device arrays.
         """
         actions, step_actions, old_policy, self._action_key = self._sample_actions(
-            self.actor_params, jax.device_put(obs, self.memory_device), self._action_key
+            self.actor_params,
+            jax.device_put(obs, self.memory_device),
+            self._action_key,
+            None if self.obs_rms is None else self.obs_rms.stats,
         )
         if self.memory_backend == "cpu":
             return jax.device_get((actions, step_actions, old_policy))
         return actions, step_actions if device_env else jax.device_get(step_actions), old_policy
 
     @jax.jit(static_argnums=0)
-    def _sample_actions(self, actor_params, obs, key):
+    def _sample_actions(self, actor_params, obs, key, obs_stats=None):
         key, sample_key = jax.random.split(key)
-        policy = self._get_actions(actor_params, obs)
+        policy = self._get_actions(actor_params, apply_empirical(obs, obs_stats))
         if self.action_type == "discrete":
             actions = _sample_discrete(policy, sample_key)
             old_policy = (categorical_log_prob(policy, actions), policy)
@@ -357,8 +409,20 @@ class Actor_Critic_Policy_Gradient_Family:
             step_actions = self.conv_action(actions)
         return actions, step_actions, old_policy if self._store_old_policy else None, key
 
+    @staticmethod
+    def _normalize_rollout(obses, nxtobses, valid, obs_rms_state):
+        """Count valid current observations once and freeze the result for both endpoints."""
+        if obs_rms_state is not None:
+            obs_rms_state = update_moments_masked(obses, valid, *obs_rms_state)
+            stats = obs_rms_state[:2]
+            obses = apply_empirical(obses, stats)
+            nxtobses = apply_empirical(nxtobses, stats)
+        # Moments mask their own reductions. Clear model inputs once, after centering.
+        obses, nxtobses = clear_invalid_rows(valid, (obses, nxtobses))
+        return obses, nxtobses, obs_rms_state
+
     def _evaluate(self, critic_params, actor_params, key, obses, nxtobses):
-        """Values of a rollout's normalized observations and of their raw successors."""
+        """Evaluate current and successor observations under the same normalization."""
         critic = jax.vmap(self.critic, in_axes=(None, None, None, 0))
         return (
             critic(critic_params, actor_params, key, obses),
@@ -413,17 +477,18 @@ class Actor_Critic_Policy_Gradient_Family:
 
         Actions stay on device only for envs that return device observations.
         """
-        model_obs = normalize_empirical_observation(obs, self.obs_rms)
         actions = self._eval_actions(
-            self.actor_params, jax.device_put(model_obs, self.memory_device)
+            self.actor_params,
+            jax.device_put(obs, self.memory_device),
+            None if self.obs_rms is None else self.obs_rms.stats,
         )
         return (
             actions if isinstance(next(iter(obs.values())), jax.Array) else jax.device_get(actions)
         )
 
     @jax.jit(static_argnums=0)
-    def _eval_actions(self, actor_params, obs):
-        policy = self._get_actions(actor_params, obs)
+    def _eval_actions(self, actor_params, obs, obs_stats=None):
+        policy = self._get_actions(actor_params, apply_empirical(obs, obs_stats))
         if self.action_type == "discrete":
             return jnp.argmax(policy, axis=1, keepdims=True)
         return self.conv_action(policy[0])
@@ -551,7 +616,7 @@ class Actor_Critic_Policy_Gradient_Family:
         obs, _ = self.env.reset() if self._initial_reset is None else self._initial_reset
         self._initial_reset = None
         device_env = isinstance(next(iter(obs.values())), jax.Array)
-        obs = normalize_empirical_observation(batch_observation(obs), self.obs_rms)
+        obs = self._rollout_observation(batch_observation(obs))
         self.lossque = deque(maxlen=10)
         self.rollout_tracker = EpisodeTracker(ctx.logger_run.log_metric, ctx.log_interval)
         eval_result = None
@@ -573,13 +638,12 @@ class Actor_Critic_Policy_Gradient_Family:
             if terminated or truncated:
                 next_obs = {key: value.copy() for key, value in next_obs.items()}
                 action_observation, _ = self.env.reset()
-                action_observation = batch_observation(action_observation)
+                action_observation = self._rollout_observation(
+                    batch_observation(action_observation)
+                )
             else:
+                next_obs = self._rollout_observation(next_obs)
                 action_observation = next_obs
-            # Timeout bootstraps must not incorporate the next episode's reset sample.
-            next_obs, action_observation = observe_empirical_observations(
-                self.obs_rms, next_obs, action_observation
-            )
             self.buffer.add(
                 obs,
                 actions,
@@ -685,7 +749,7 @@ class Actor_Critic_Policy_Gradient_Family:
         transitions = no_transitions
         env_state, obs = self.env.begin_compiled_steps(self.memory_device)
         # Compile now what leftover steps need, not at the end of training. The result is dropped.
-        self._sample_actions(self.actor_params, obs, self._action_key)
+        self._sample_actions(self.actor_params, obs, self._action_key, None)
         rollout_size = self.batch_size * self.worker_size
         eval_result = None
         last_log_step = 0
@@ -736,7 +800,7 @@ class Actor_Critic_Policy_Gradient_Family:
                     env_state, obs = self.env.begin_compiled_steps(self.memory_device)
 
     def learn_VectorizedEnv(self, ctx):
-        # Running observation statistics change with every step, so they need the loop below.
+        # Compiled rollouts cache values before the learner can update observation statistics.
         if (
             not self._host_rollouts
             and self.obs_rms is None
@@ -746,9 +810,9 @@ class Actor_Critic_Policy_Gradient_Family:
             self._learn_compiled_rollouts(ctx)
             return
         self.rollout_tracker = EpisodeTracker(ctx.logger_run.log_metric, ctx.log_interval)
-        raw_obs = self.env.current_obs()
+        obs = self.env.current_obs()
         device_rollout = self.memory_backend == "gpu" and isinstance(
-            next(iter(raw_obs.values())), jax.Array
+            next(iter(obs.values())), jax.Array
         )
         if device_rollout:
             # Episode state and the live-transition count stay on device between log downloads.
@@ -772,7 +836,7 @@ class Actor_Critic_Policy_Gradient_Family:
         # the next send until train_step finishes so the new rollout cannot start
         # with an action sampled from the previous policy. Pair each step with its
         # successor so the final iteration does not leave an env result pending.
-        obs = normalize_empirical_observation(raw_obs, self.obs_rms)
+        obs = self._rollout_observation(obs)
         actions, step_actions, old_policy = self.sample_actions(obs, device_rollout)
         end = object()
         first = True
@@ -798,11 +862,13 @@ class Actor_Critic_Policy_Gradient_Family:
             )
             if log_due:
                 last_log_step = steps
-            action_observation = self.env.current_obs()
-            # Autoreset observations belong to the next action, not this successor.
-            next_obses, action_observation = observe_empirical_observations(
-                self.obs_rms, next_obses, action_observation
-            )
+            if next_step is not end:
+                # Reuse the upload only when the successor is also the next action's input.
+                # An autoreset can supply a distinct observation for the next action.
+                current_obs = self.env.current_obs()
+                action_observation = self._rollout_observation(current_obs)
+                if current_obs is next_obses:
+                    next_obses = action_observation
 
             train_due = (steps + self.worker_size) % (self.batch_size * self.worker_size) == 0
             if not train_due and next_step is not end:

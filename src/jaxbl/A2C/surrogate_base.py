@@ -102,29 +102,6 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         self._preprocess = jax.jit(self._preprocess)
         self._train_step = jax.jit(self._train_step, static_argnames="diagnostics")
 
-    def train_step(self, steps, logger_run=None, log_interval=None, batch=None):
-        diagnostics = self._metrics_due(steps, logger_run, log_interval)
-        batch = self.buffer.get_buffer() if batch is None else batch
-        (
-            self.actor_params,
-            self.critic_params,
-            *self._optimizer_states,
-            self._train_key,
-            self._skipped_updates,
-            metrics,
-        ) = self._train_step(
-            self.actor_params,
-            self.critic_params,
-            *self._optimizer_states,
-            self._train_key,
-            self._skipped_updates,
-            diagnostics=diagnostics,
-            **jax.device_put(batch, self.memory_device),
-        )
-        if diagnostics:
-            self._log_train_metrics(metrics, steps, logger_run)
-        return metrics["loss/critic_loss"]
-
     def _preprocess(
         self,
         actor_params,
@@ -137,10 +114,14 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         flags,
         old_policy,
         values=None,
+        obs_rms_state=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        obses, actions, rewards, nxtobses, old_policy, values = clear_invalid_rows(
-            valid, (obses, actions, rewards, nxtobses, old_policy, values)
+        actions, rewards, old_policy, values = clear_invalid_rows(
+            valid, (actions, rewards, old_policy, values)
+        )
+        obses, nxtobses, obs_rms_state = self._normalize_rollout(
+            obses, nxtobses, valid, obs_rms_state
         )
         obses = convert_normalized_obs(obses)
         value, next_value = (
@@ -165,7 +146,8 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         metrics = rollout_metrics(value, targets, adv, valid)
         if self.gae_normalize and self.gae_normalize_scope == "batch":
             adv = normalize_advantage(adv, valid)
-        return obses, actions, value, targets, old_policy, adv, valid, metrics
+        data = obses, actions, value, targets, old_policy, adv, valid, metrics
+        return data if obs_rms_state is None else (data, obs_rms_state)
 
     def _joint_loss(self, params, obs, act, oldv, target, old_policy, adv, key, valid):
         # Actor parameters own the shared encoder. Both losses differentiate it through
@@ -175,9 +157,9 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         value_loss = self._critic_loss(critic, actor, obs, oldv, target, key, valid)
         return objective + self.val_coef * value_loss, (objective, value_loss, metrics)
 
-    def _adapt_learning_rate(self, kl, *states):
+    def _adapt_learning_rate(self, kl, *states, allow_kl_adapt=None):
         learning_rate = states[0].hyperparams["learning_rate"]
-        learning_rate = jnp.where(
+        adapted_lr = jnp.where(
             kl > 2.0 * self.desired_kl,
             jnp.maximum(1e-5, learning_rate / 1.5),
             jnp.where(
@@ -186,8 +168,10 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                 learning_rate,
             ),
         )
+        if allow_kl_adapt is not None:
+            adapted_lr = jnp.where(allow_kl_adapt, adapted_lr, learning_rate)
         return tuple(
-            state._replace(hyperparams={**state.hyperparams, "learning_rate": learning_rate})
+            state._replace(hyperparams={**state.hyperparams, "learning_rate": adapted_lr})
             for state in states
         )
 
@@ -208,8 +192,9 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         values=None,
         *,
         diagnostics,
+        obs_rms_state=None,
     ):
-        obses, actions, old_values, targets, old_policy, adv, valid, metrics = self._preprocess(
+        data = self._preprocess(
             actor_params,
             critic_params,
             key,
@@ -220,7 +205,15 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             flags,
             old_policy,
             values,
+            obs_rms_state,
         )
+        allow_kl_adapt = None
+        if obs_rms_state is not None:
+            # The first empirical snapshot can shift the policy before any gradient step.
+            if self.desired_kl is not None:
+                allow_kl_adapt = obs_rms_state[2] > 0
+            data, obs_rms_state = data
+        obses, actions, old_values, targets, old_policy, adv, valid, metrics = data
 
         def i_f(vals, _):
             actor_params, critic_params, actor_opt_state, critic_opt_state, key = vals
@@ -251,7 +244,9 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                     joint_opt_state = actor_opt_state
                     if self.desired_kl is not None:
                         (joint_opt_state,) = self._adapt_learning_rate(
-                            batch_metrics["loss/kl_divergence"], joint_opt_state
+                            batch_metrics["loss/kl_divergence"],
+                            joint_opt_state,
+                            allow_kl_adapt=allow_kl_adapt,
                         )
                     delta, actor_opt_state = self.optimizer.update(
                         grads, joint_opt_state, params=params, diagnostics=diagnostics
@@ -267,7 +262,10 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                     actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
                     if self.desired_kl is not None:
                         actor_opt_state, critic_opt_state = self._adapt_learning_rate(
-                            batch_metrics["loss/kl_divergence"], actor_opt_state, critic_opt_state
+                            batch_metrics["loss/kl_divergence"],
+                            actor_opt_state,
+                            critic_opt_state,
+                            allow_kl_adapt=allow_kl_adapt,
                         )
                     actor_updates, actor_opt_state = self.optimizer.update(
                         actor_grad, actor_opt_state, params=actor_params, diagnostics=diagnostics
@@ -325,7 +323,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         # the same in whichever epoch they are.
         metrics.update(jax.tree.map(lambda loss: masked_mean(loss, has_valid), losses))
         skipped_updates = skipped_updates + jnp.sum(~has_valid)
-        return (
+        result = (
             actor_params,
             critic_params,
             actor_opt_state,
@@ -334,6 +332,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             skipped_updates,
             metrics,
         )
+        return result if obs_rms_state is None else (result, obs_rms_state)
 
     def _critic_loss(self, critic_params, actor_params, obses, old_value, targets, key, valid):
         values = self.critic(critic_params, actor_params, key, obses)

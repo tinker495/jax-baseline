@@ -31,30 +31,6 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         self._get_actions = jax.jit(self._get_actions)
         self._train_step = jax.jit(self._train_step, static_argnames="diagnostics")
 
-    def train_step(self, steps, logger_run=None, log_interval=None, batch=None):
-        diagnostics = self._metrics_due(steps, logger_run, log_interval)
-        batch = self.buffer.get_buffer() if batch is None else batch
-        (
-            self.actor_params,
-            self.critic_params,
-            self.actor_opt_state,
-            self.critic_opt_state,
-            self._skipped_updates,
-            metrics,
-        ) = self._train_step(
-            self.actor_params,
-            self.critic_params,
-            self.actor_opt_state,
-            self.critic_opt_state,
-            None,
-            self._skipped_updates,
-            diagnostics=diagnostics,
-            **jax.device_put(batch, self.memory_device),
-        )
-        if diagnostics:
-            self._log_train_metrics(metrics, steps, logger_run)
-        return metrics["loss/critic_loss"]
-
     def _train_step(
         self,
         actor_params,
@@ -71,11 +47,13 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         values=None,
         *,
         diagnostics,
+        obs_rms_state=None,
     ):
         old_state = (actor_params, critic_params, actor_opt_state, critic_opt_state)
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        obses, actions, rewards, nxtobses, values = clear_invalid_rows(
-            valid, (obses, actions, rewards, nxtobses, values)
+        actions, rewards, values = clear_invalid_rows(valid, (actions, rewards, values))
+        obses, nxtobses, obs_rms_state = self._normalize_rollout(
+            obses, nxtobses, valid, obs_rms_state
         )
         obses = convert_normalized_obs(obses)
         value, next_value = (
@@ -122,7 +100,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             metrics.update(optimizer_metrics(critic_opt_state, "critic"))
             metrics["loss/actor_objective"] = actor_objective
         metrics["loss/critic_loss"] = critic_loss
-        return (
+        result = (
             actor_params,
             critic_params,
             actor_opt_state,
@@ -130,6 +108,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             skipped_updates,
             metrics,
         )
+        return result if obs_rms_state is None else (result, obs_rms_state)
 
     def _critic_loss(self, critic_params, actor_params, obses, targets, key, valid):
         values = self.critic(critic_params, actor_params, key, obses)

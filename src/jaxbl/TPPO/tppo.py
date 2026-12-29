@@ -78,31 +78,6 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
         self._preprocess = jax.jit(self._preprocess)
         self._train_step = jax.jit(self._train_step, static_argnames="diagnostics")
 
-    def train_step(self, steps, logger_run=None, log_interval=None, batch=None):
-        diagnostics = self._metrics_due(steps, logger_run, log_interval)
-        batch = self.buffer.get_buffer() if batch is None else batch
-        (
-            self.actor_params,
-            self.critic_params,
-            self.actor_opt_state,
-            self.critic_opt_state,
-            self._train_key,
-            self._skipped_updates,
-            metrics,
-        ) = self._train_step(
-            self.actor_params,
-            self.critic_params,
-            self.actor_opt_state,
-            self.critic_opt_state,
-            self._train_key,
-            self._skipped_updates,
-            diagnostics=diagnostics,
-            **jax.device_put(batch, self.memory_device),
-        )
-        if diagnostics:
-            self._log_train_metrics(metrics, steps, logger_run)
-        return metrics["loss/critic_loss"]
-
     def _preprocess(
         self,
         actor_params,
@@ -115,10 +90,14 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
         flags,
         old_policy,
         values=None,
+        obs_rms_state=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        obses, actions, rewards, nxtobses, old_policy, values = clear_invalid_rows(
-            valid, (obses, actions, rewards, nxtobses, old_policy, values)
+        actions, rewards, old_policy, values = clear_invalid_rows(
+            valid, (actions, rewards, old_policy, values)
+        )
+        obses, nxtobses, obs_rms_state = self._normalize_rollout(
+            obses, nxtobses, valid, obs_rms_state
         )
         obses = convert_normalized_obs(obses)
         value, next_value = (
@@ -141,7 +120,8 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
         metrics = rollout_metrics(value, targets, adv, valid)
         if self.gae_normalize and self.gae_normalize_scope == "batch":
             adv = normalize_advantage(adv, valid)
-        return obses, actions, value, targets, prob, pi_prob, adv, valid, metrics
+        data = obses, actions, value, targets, prob, pi_prob, adv, valid, metrics
+        return data if obs_rms_state is None else (data, obs_rms_state)
 
     def _train_step(
         self,
@@ -160,18 +140,9 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
         values=None,
         *,
         diagnostics,
+        obs_rms_state=None,
     ):
-        (
-            obses,
-            actions,
-            old_value,
-            targets,
-            old_prob,
-            old_act_prob,
-            adv,
-            valid,
-            metrics,
-        ) = self._preprocess(
+        data = self._preprocess(
             actor_params,
             critic_params,
             key,
@@ -182,7 +153,21 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
             flags,
             old_policy,
             values,
+            obs_rms_state,
         )
+        if obs_rms_state is not None:
+            data, obs_rms_state = data
+        (
+            obses,
+            actions,
+            old_value,
+            targets,
+            old_prob,
+            old_act_prob,
+            adv,
+            valid,
+            metrics,
+        ) = data
 
         def i_f(vals, _):
             actor_params, critic_params, actor_opt_state, critic_opt_state, key = vals
@@ -274,7 +259,7 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
         # the same in whichever epoch they are.
         metrics.update(jax.tree.map(lambda loss: masked_mean(loss, has_valid), losses))
         skipped_updates = skipped_updates + jnp.sum(~has_valid)
-        return (
+        result = (
             actor_params,
             critic_params,
             actor_opt_state,
@@ -283,6 +268,7 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
             skipped_updates,
             metrics,
         )
+        return result if obs_rms_state is None else (result, obs_rms_state)
 
     def _critic_loss(self, critic_params, actor_params, obses, old_value, targets, key, valid):
         values = self.critic(critic_params, actor_params, key, obses)
