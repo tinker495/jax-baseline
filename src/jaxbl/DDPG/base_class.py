@@ -15,7 +15,6 @@ from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_def
 from jaxbl.core.env_info import get_local_env_info
 from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.eval import evaluate_policy, record_and_test
-from jaxbl.core.host_acting import copy_to_host_device, host_acting_device
 from jaxbl.core.normalization import RewardNormalizer, RunningMeanStd
 from jaxbl.core.replay_batching import (
     learner_batches,
@@ -135,13 +134,6 @@ class Deterministic_Policy_Gradient_Family:
     ):
         if memory_backend not in ("auto", "cpu", "gpu"):
             raise ValueError("memory_backend must be 'auto', 'cpu', or 'gpu'")
-        # Envs that return host observations act on the CPU backend: one small compiled call
-        # per step instead of an accelerator round trip (0.25 vs 2.0 ms for FlashSAC's actor on
-        # Humanoid under WSL2). Observation statistics live on the accelerator, so obs_rms_norm
-        # keeps the device path.
-        self._host_device = None if obs_rms_norm else host_acting_device()
-        self._host_state = None
-        self._host_state_source = None
         self.env_builder = env_builder
         self.model_builder_maker = model_builder_maker
         self.num_workers = num_workers
@@ -647,39 +639,11 @@ class Deterministic_Policy_Gradient_Family:
         obs = self._normalize_action_observation(obs, eval, steps)
         if not eval and steps <= self.learning_starts:
             actions = self._random_warmup_actions()
-        elif self._host_device is not None and not device_env:
-            return self._host_policy_actions(obs, eval, steps)
         else:
             state = self._select_action_state(eval, steps)
-            actions = self._policy_action_from_state(state, jax.device_put(obs), eval, steps)
+            obs = jax.device_put(obs, self.memory_device)
+            actions = self._policy_action_from_state(state, obs, eval, steps)
         return actions if device_env else jax.device_get(actions)
-
-    def _host_policy_actions(self, obs, eval, steps):
-        """Act on the CPU backend from a mirror of the acting parameters.
-
-        The mirror is refreshed only when an acting array is replaced (by an update that changed
-        it, a load or a snapshot switch), and the action carries move to the CPU once, so each
-        step costs one host-side compiled call. The PRNG stream is unchanged; CPU float32 matmuls
-        differ slightly from the accelerator's default precision.
-        """
-        state = self._select_action_state(eval, steps)
-        leaves = jax.tree.leaves(state)
-        source = self._host_state_source
-        if (
-            source is None
-            or len(source) != len(leaves)
-            or any(new is not old for new, old in zip(leaves, source))
-        ):
-            self._host_state = copy_to_host_device(state, self._host_device)
-            self._host_state_source = leaves
-        if self._action_key.devices() != {self._host_device}:
-            self._move_action_carries_to_host()
-        obs = jax.device_put(obs, self._host_device)
-        return np.asarray(self._policy_action_from_state(self._host_state, obs, eval, steps))
-
-    def _move_action_carries_to_host(self):
-        """Move every array ``_policy_action_from_state`` carries between calls to the CPU backend."""
-        self._action_key = copy_to_host_device(self._action_key, self._host_device)
 
     def _random_warmup_actions(self):
         shape = (self.worker_size, self.action_size[0])

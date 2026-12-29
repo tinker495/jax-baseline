@@ -143,7 +143,7 @@ The speed comes from how each step is executed:
 - **Update chunking** (`train_freq` and `gradient_steps` both 32): 32 updates run as one compiled scan every 32 env steps, keeping one update per env step.
   - The acting policy can be up to 32 updates behind, where upstream updates after every step.
 - **Host-simulated envs:**
-  - Actions are computed on the CPU backend from a mirror of the policy parameters. The mirror refreshes only when the parameters change. Under WSL2 this took 0.25 ms per step, against 2.0 ms for the GPU round trip.
+  - Actions run on the default accelerator with one explicit observation upload and one action download per step, matching every other synchronous learner (the published WSL2 Humanoid timings above were recorded with an earlier CPU-mirror path that avoided WSL2's 2.0 ms GPU round trips; on native Linux, default-device acting avoids parameter downloads and is faster for high-cadence updates).
   - Reward-normalizer records are queued and uploaded together with the next replay batch.
 - **Device-simulated envs (mjlab):**
   - Observations reach JAX through DLPack without a host copy.
@@ -179,4 +179,4 @@ python train.py --config_name flashSAC_base --overrides seed=0 --overrides env=m
   - It warmed upstream's inductor cache.
   - JAX compiles the length of the learning-rate schedule into the update, so the shorter probe did not warm the JAX update cache.
   - The first timed JAX mjlab run compiled it, about 47 s. On Humanoid the effect was not visible.
-- WSL2 makes GPU round trips expensive, which inflates the gain from acting on the CPU. On native Linux the Humanoid gap may be smaller.
+- The published Humanoid timings above were captured under WSL2 with the earlier CPU-acting mirror; WSL2 makes GPU round trips expensive, so native Linux timings with default-device acting differ.

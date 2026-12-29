@@ -55,8 +55,7 @@ class DPGTrainReport:
 def changed_leaves(new, old_leaves):
     """``new`` with None in place of every leaf that an update passed through untouched.
 
-    An array that a compiled call returns is always a new one: an untouched leaf would cost a
-    copy, and an untouched actor a download to the CPU acting mirror.
+    A compiled call returns new arrays, so returning an untouched leaf would cost a copy.
     """
     leaves, treedef = jax.tree.flatten(new)
     return treedef.unflatten(
