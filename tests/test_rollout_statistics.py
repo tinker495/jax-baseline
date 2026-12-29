@@ -42,10 +42,9 @@ def test_all_reset_rows_preserve_every_moment(count):
     actual = jax.jit(update_moments_masked)(xs, valid, *state)
     jax.tree.map(np.testing.assert_array_equal, actual, state)
     # The nonzero means must not reintroduce nonzero inputs on cleared rows.
-    cleared = {"x": np.zeros_like(xs["x"])}
-    obs, successor, _ = jax.jit(A2C._normalize_rollout)(cleared, cleared, valid, state)
+    cleared = {"x": np.zeros((valid.size, 2), np.float32)}
+    obs = jax.jit(A2C._model_inputs)(cleared, state[:2], valid)
     np.testing.assert_array_equal(obs["x"], cleared["x"])
-    np.testing.assert_array_equal(successor["x"], cleared["x"])
 
 
 # Author: ksjung (tinker495). #209 counts each valid worker/time row once, with no initial variance
@@ -116,11 +115,10 @@ def log_policy(x):
 
 def rollout(algo=PPO, valid=None):
     valid = np.ones((1, 4), bool) if valid is None else valid
-    obs = np.where(valid, SERIES[None, :-1], np.nan)
-    successor = np.where(valid, SERIES[None, 1:], np.nan)
+    # Every rollout has a final observation, which belongs to no step.
+    series = np.where(np.pad(valid, ((0, 0), (0, 1)), constant_values=True), SERIES[None], np.nan)
     batch = dict(
-        obses={"x": obs[..., None]},
-        nxtobses={"x": successor[..., None]},
+        obs_series={"x": series[..., None]},
         rewards=np.where(valid, REWARDS[None], np.nan),
         actions=np.zeros((1, 4, 1), np.int32),
         flags=encode_transition_flags(np.zeros_like(valid), np.zeros_like(valid), valid),
@@ -156,7 +154,8 @@ def test_gae_telescopes_under_new_snapshot_and_preserves_behavior(monkeypatch, a
     )
     norm = (SERIES - SERIES[:-1].mean()) / (SERIES[:-1].std() + 0.01)
     expected = discounted_targets(REWARDS, norm[-1])
-    np.testing.assert_allclose(data[0]["x"][:, 0], norm[:-1], atol=1e-6)
+    # Observations stay raw until their minibatch.
+    np.testing.assert_array_equal(data[0]["x"][:, 0], SERIES[:-1])
     np.testing.assert_allclose(data[2][:, 0], norm[:-1], atol=1e-6)
     np.testing.assert_allclose(data[3][:, 0], expected, atol=1e-6)
     np.testing.assert_allclose(data[-3][:, 0], expected - norm[:-1], atol=1e-6)
@@ -236,7 +235,7 @@ def test_rollout_keeps_raw_endpoints_and_frozen_policy(monkeypatch, env_type):
     batches = []
 
     def collect(*args, **kwargs):
-        batches.append(agent.buffer.get_buffer())
+        batches.append(agent.buffer.get_series())
         return 0.0
 
     monkeypatch.setattr(agent, "train_step", collect)
@@ -250,8 +249,7 @@ def test_rollout_keeps_raw_endpoints_and_frozen_policy(monkeypatch, env_type):
     agent.run_training_loop(ctx)
     jax.tree.map(np.testing.assert_array_equal, agent.obs_rms.to_state(), initial)
     (batch,) = batches
-    np.testing.assert_array_equal(batch["obses"]["x"][0, :, 0], SERIES[:-1])
-    np.testing.assert_array_equal(batch["nxtobses"]["x"][0, :, 0], SERIES[1:])
+    np.testing.assert_array_equal(batch["obs_series"]["x"][0, :, 0], SERIES)
     expected = log_policy((SERIES[:-1] - 3) / 2.01)
     np.testing.assert_allclose(batch["old_policy"][1][0], expected, atol=1e-6)
     assert agent._policy_actions({"x": np.float32([[2]])}).item() == 1
@@ -279,20 +277,18 @@ def test_checkpoint_round_trip_and_continued_update(monkeypatch, tmp_path):
 
 
 # Author: ksjung (tinker495). #209 requires logged continuous PPO updates to use the
-# same valid-row snapshot for every key and both endpoints. A timeout still bootstraps
-# from its own successor, even when the following reset-only row contains NaNs.
+# same valid-row snapshot for every key and entry. A timeout bootstraps from its own
+# observation (#211), so the following reset-only row may contain NaNs.
 def test_continuous_ppo_diagnostics_with_timeout_and_masked_dict_observations(monkeypatch):
     agent = learner(monkeypatch, continuous=True)
     valid = np.array([[True, True, False, True]])
     timeout = np.array([[False, True, False, False]])
-    obs = {"x": np.float32([2, 4, np.nan, 8]), "y": np.float32([1, -2, np.nan, 3])}
-    successor = {"x": np.float32([4, 6, np.nan, 12]), "y": np.float32([-2, 5, np.nan, -1])}
+    obs = {"x": np.float32([2, 4, np.nan, 8, 12]), "y": np.float32([1, -2, np.nan, 3, -1])}
     # Sample at the behavior mean with unit variance to give a known log density and KL.
-    mu = obs["x"][None, :, None] / 1.01
+    mu = obs["x"][None, :-1, None] / 1.01
     log_std = np.where(valid[..., None], np.float32(0), np.float32(np.nan))
     batch = dict(
-        obses={key: x[None, :, None] for key, x in obs.items()},
-        nxtobses={key: x[None, :, None] for key, x in successor.items()},
+        obs_series={key: x[None, :, None] for key, x in obs.items()},
         actions=mu,
         old_policy=(log_std - np.float32(0.5 * np.log(2 * np.pi)), (mu, log_std)),
         rewards=np.where(valid, REWARDS[None], np.nan),
@@ -308,23 +304,23 @@ def test_continuous_ppo_diagnostics_with_timeout_and_masked_dict_observations(mo
         agent.train_step(1, logger_run=logger, log_interval=1, batch=batch)
 
     assert agent.obs_rms.count == 3
-    current, bootstrap = {}, {}
+    current, final = {}, {}
     for key, x in obs.items():
-        rows = x[valid[0]]
+        rows = x[:-1][valid[0]]
         mean, var = rows.mean(), rows.var()
         np.testing.assert_allclose(agent.obs_rms.means[key], [mean], rtol=1e-6)
         np.testing.assert_allclose(agent.obs_rms.vars[key], [var], rtol=1e-6)
         current[key] = (rows - mean) / (np.sqrt(var) + 0.01)
-        bootstrap[key] = (successor[key][[1, 3]] - mean) / (np.sqrt(var) + 0.01)
+        final[key] = (x[-1] - mean) / (np.sqrt(var) + 0.01)
 
-    timeout_value, cutoff_value = sum(bootstrap.values())
+    values = sum(current.values())
+    timeout_value, cutoff_value = values[1], sum(final.values())
     targets = np.concatenate(
         (
             discounted_targets(REWARDS[:2], timeout_value),
             discounted_targets(REWARDS[3:], cutoff_value),
         )
     )
-    values = sum(current.values())
     critic_loss = np.mean((targets - values) ** 2)
     kl = 0.5 * np.square(mu[valid].ravel() - current["x"]).mean()
     assert all(np.isfinite(value).all() for value in metrics.values())

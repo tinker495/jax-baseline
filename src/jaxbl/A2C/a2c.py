@@ -4,7 +4,6 @@ import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
 from jaxbl.core.epoch_buffer import clear_invalid_rows, decode_transition_flags
-from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
 from jaxbl.math.param_updates import add_shared_critic_grad, select_update
 from jaxbl.math.policy_math import categorical_entropy
@@ -39,36 +38,33 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         critic_opt_state,
         key,
         skipped_updates,
-        obses,
-        actions,
-        rewards,
-        nxtobses,
-        flags,
-        values=None,
+        obses=None,
+        actions=None,
+        rewards=None,
+        nxtobses=None,
+        flags=None,
         *,
+        obs_series=None,
         diagnostics,
         obs_rms_state=None,
     ):
         old_state = (actor_params, critic_params, actor_opt_state, critic_opt_state)
         terminateds, truncateds, valid = decode_transition_flags(flags)
-        actions, rewards, values = clear_invalid_rows(valid, (actions, rewards, values))
-        obses, nxtobses, obs_rms_state = self._normalize_rollout(
-            obses, nxtobses, valid, obs_rms_state
+        actions, rewards = clear_invalid_rows(valid, (actions, rewards))
+        obs_series = self._as_series(obs_series, obses, nxtobses)
+        obses, value, next_value, obs_rms_state = self._evaluate_rollout(
+            actor_params, critic_params, key, obs_series, valid, obs_rms_state
         )
-        obses = convert_normalized_obs(obses)
-        value, next_value = (
-            self._evaluate(critic_params, actor_params, key, obses, nxtobses)
-            if values is None
-            else values
+        targets = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, 0, None, 0))(
+            rewards, terminateds, truncateds, value, next_value, self.gamma, valid
         )
-        targets = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, None, 0))(
-            rewards, terminateds, truncateds, next_value, self.gamma, valid
-        )
-        obses = {key: jnp.vstack(value) for key, value in obses.items()}
         actions = jnp.vstack(actions)
         value = jnp.vstack(value)
         targets = jnp.vstack(targets)
         valid = valid.reshape(-1, 1)
+        # The single minibatch of this update is the whole rollout.
+        obs_stats = None if obs_rms_state is None else obs_rms_state[:2]
+        obses = self._model_inputs(obses, obs_stats, valid)
         adv = jnp.where(valid, targets - value, 0)
         (actor_objective, metrics), actor_grad = jax.value_and_grad(self._actor_loss, has_aux=True)(
             actor_params, obses, actions, adv, key, valid

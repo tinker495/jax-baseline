@@ -325,7 +325,9 @@ def reference_targets(algo, batch, values, next_values):
         for t in range(step, STEPS):
             if not valid[worker, t]:
                 break
-            bootstrap = 0.0 if terminal[worker, t] else next_values[worker, t]
+            # A timeout bootstraps from its own observation (epic #207).
+            bootstrap = (values if timeout[worker, t] else next_values)[worker, t]
+            bootstrap = 0.0 if terminal[worker, t] else bootstrap
             delta = batch["rewards"][worker, t] + GAMMA * bootstrap - values[worker, t]
             target += discount * delta
             if terminal[worker, t] or timeout[worker, t]:
@@ -342,10 +344,9 @@ CASES = [(algo, BREAKOUT, 25) for algo in ALGOS] + [
 
 
 # Everything that the update reads and does is that of the step-by-step loop: transitions, sampled
-# actions, old policy, the losses it logs, parameters and optimizer state. The compiled batch has
-# acting-time values in place of successor observations, and these equal the critic at the
-# successors that the other loop stores, for timeouts and for the last row as well. Breakout with a
-# time limit mixes life losses and timeouts; without one, it reaches game overs.
+# actions, old policy, the losses it logs, parameters and optimizer state. The compiled batch holds
+# each observation once, and its entries are the observations and successors of the other loop.
+# Breakout with a time limit mixes life losses and timeouts; without one, it reaches game overs.
 @pytest.mark.parametrize("algo, env_id, limit", CASES)
 def test_compiled_rollouts_train_like_the_step_by_step_loop(algo, env_id, limit, horizon):
     horizon(limit)
@@ -364,22 +365,25 @@ def test_compiled_rollouts_train_like_the_step_by_step_loop(algo, env_id, limit,
         assert timeout.any()
     if env_id == BREAKOUT:
         assert (terminal & valid).any()
-    assert batches[0]["nxtobses"] is None
     for batch, reference in zip(batches, expected, strict=True):
-        shared = reference.keys() - {"nxtobses"}
+        shared = reference.keys() - {"obses", "nxtobses"}
+        assert batch.keys() == shared | {"obs_series"}
         assert_close({k: batch[k] for k in shared}, {k: reference[k] for k in shared})
-        assert_identical(batch["obses"], reference["obses"])
+        for name, value in batch["obs_series"].items():
+            assert value.dtype == reference["obses"][name].dtype
+            assert_identical(value[:, :-1], reference["obses"][name])
+            assert_identical(value[:, 1:], reference["nxtobses"][name])
         assert_identical(batch["flags"], reference["flags"])
 
     # The values of the first rollout belong to the initial parameters.
     values, next_values = (
         values_of(agent, initial, expected[0][name]) for name in ("obses", "nxtobses")
     )
-    assert_close(batches[0]["values"], (values[..., None], next_values[..., None]))
     if algo != "A2C":
         out = agent._preprocess(initial[0], initial[1], None, **batches[0])
         targets = reference_targets(algo, expected[0], values, next_values)
         rows = decode_transition_flags(expected[0]["flags"])[2]
+        assert_close(np.asarray(out[2]).reshape(rows.shape)[rows], values[rows])
         assert_close(np.asarray(out[3]).reshape(rows.shape)[rows], targets[rows], atol=1e-4)
 
     assert_close(learner_state(agent), learner_state(twin))
@@ -388,19 +392,18 @@ def test_compiled_rollouts_train_like_the_step_by_step_loop(algo, env_id, limit,
     assert progress.env_steps == expected_progress.env_steps == valid.sum()
     assert progress.update_steps == expected_progress.update_steps
 
-    # What a reset-only row holds, now also its value, reaches nothing (issue #178).
+    # What a reset-only row holds reaches nothing (issue #178).
     batch = next(b for b in batches if not decode_transition_flags(b["flags"])[2].all())
     rows = decode_transition_flags(batch["flags"])[2]
-    poisoned = jax.tree.map(
-        lambda x: np.where(rows.reshape(rows.shape + (1,) * (x.ndim - 2)), x, np.nan),
-        batch["values"],
-    )
+    poisoned = jax.tree.map(np.copy, batch["obs_series"])
+    for value in poisoned.values():
+        value[:, :-1][~rows] = 255 if value.dtype == np.uint8 else np.nan
     key = None if algo == "A2C" else agent._train_key
     results = [
         agent._train_step(
             *learner_state(agent), key, jnp.int32(0), diagnostics=True, **jax.device_put(data)
         )
-        for data in (batch, batch | {"values": poisoned})
+        for data in (batch, batch | {"obs_series": poisoned})
     ]
     assert_identical(*results)
     assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(results[0][:4]))
@@ -433,7 +436,7 @@ def test_compiled_rollouts_train_like_the_step_by_step_loop(algo, env_id, limit,
 
 # A2C has no separate preprocessing stage, so its returns are read off the critic loss: with a
 # learning rate of 0, the loss is the mean squared distance between values and returns.
-def test_a2c_returns_bootstrap_from_acting_values(horizon):
+def test_a2c_returns_bootstrap_timeouts_and_the_rollout_cutoff(horizon):
     horizon(25)
     agent = make_agent("A2C", learning_rate=0.0)
     params = jax.device_get((agent.actor_params, agent.critic_params))
@@ -441,10 +444,13 @@ def test_a2c_returns_bootstrap_from_acting_values(horizon):
     losses = {step: value for name, value, step in log if name == "loss/critic_loss"}
     assert decode_transition_flags(batches[1]["flags"])[1].any()
     batch = batches[1]
-    values = values_of(agent, params, batch["obses"])
-    successors = np.concatenate(
-        (values[:, 1:], values_of(agent, params, batches[2]["obses"])[:, :1]), 1
+    # The entry after the last step is the first observation of the next rollout.
+    assert_identical(
+        batch["obs_series"]["unified_obs"][:, -1],
+        batches[2]["obs_series"]["unified_obs"][:, 0],
     )
+    series_values = values_of(agent, params, batch["obs_series"])
+    values, successors = series_values[:, :-1], series_values[:, 1:]
     valid = decode_transition_flags(batch["flags"])[2]
     targets = reference_targets("A2C", batch, values, successors)
     expected = np.square(targets - values)[valid].mean()
@@ -519,18 +525,16 @@ def test_a_rollout_is_one_compiled_call_without_transfers(monkeypatch, tmp_path)
     assert names.count("CommonPjRtLoadedExecutable::ExecutePrepare") == 2 * 12 + 3 + 1
 
 
-# Policy and value share the CNN, whose features a step needs once: three convolutions for the steps
-# of the rollout and three for the value after its last one.
+# A rollout only acts, which takes the three convolutions of the policy. The learner evaluates the
+# critic in one batch.
 def test_acting_evaluates_the_shared_cnn_once():
     from model_builder.flax.ac.ac_builder import model_builder_maker
 
     agent = make_agent("PPO", model=model_builder_maker)
     env_state, obs = agent.env.begin_compiled_steps(None)
     carry = env_state, obs, agent._action_key, *agent._device_episode_state()
-    program = type(agent)._compiled_rollout.lower(
-        agent, agent.actor_params, agent.critic_params, carry
-    )
-    assert program.compile().as_text().count(" convolution(") == 6
+    program = type(agent)._compiled_rollout.lower(agent, agent.actor_params, None, carry)
+    assert program.compile().as_text().count(" convolution(") == 3
 
 
 # Evaluation uses its own environments and the parameters at its step, so it neither disturbs
@@ -675,17 +679,19 @@ def test_an_explicit_cpu_memory_backend_steps_from_the_host(backend, compiled, m
     agent = make_agent("PPO", "CartPole-v1", memory_backend=backend)
     assert agent.memory_backend == ("gpu" if backend == "gpu" else "cpu")
     batches, _, progress = run_loop(agent, 2 * ROLLOUT)
-    assert [batch["nxtobses"] is None for batch in batches] == [compiled] * 2
+    # The step-by-step loop of this file reads its buffer as pairs.
+    assert ["obs_series" in batch for batch in batches] == [compiled] * 2
     assert progress.update_steps == agent.actor_opt_state.count == 8
 
 
-# Running observation statistics change with every step, so this option keeps the other loop.
-def test_observation_normalization_keeps_the_step_by_step_loop():
+# Observation statistics stay frozen until the update (issue #209), so a compiled rollout can act with
+# them and stores raw observations.
+def test_observation_normalization_runs_compiled_rollouts():
     agent = make_agent("PPO", "CartPole-v1", obs_rms_norm=True)
-    agent._compiled_rollout = None
     batches, _, progress = run_loop(agent, 2 * ROLLOUT)
-    assert len(batches) == 2 and batches[0]["nxtobses"] is not None
-    assert progress.env_steps > 0
+    assert len(batches) == 2 and all("obs_series" in batch for batch in batches)
+    # Every real step counts once, the entry after the last step does not.
+    assert agent.obs_rms.count == progress.env_steps > 0
 
 
 # --- 64-bit mode --------------------------------------------------------------------------------

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal, NotRequired, TypedDict
+from functools import partial
+from typing import Any, Literal, NotRequired, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -12,16 +13,30 @@ _Array = np.ndarray | jax.Array
 OldPolicy = tuple[_Array, _Array | tuple[_Array, _Array]]
 
 
-class EpochBatch(TypedDict):
-    obses: dict[str, np.ndarray | jax.Array]
-    actions: np.ndarray | jax.Array
-    rewards: np.ndarray | jax.Array
-    # None in a batch that has ``values``.
-    nxtobses: dict[str, np.ndarray | jax.Array] | None
-    flags: np.ndarray | jax.Array
+class SeriesEpochBatch(TypedDict):
+    """Worker-major rollout of ``T`` steps that stores every observation once.
+
+    ``obs_series`` has ``T + 1`` entries in their stored dtype, to be read with ``LeafView(1, 1)``.
+    The last one is the observation after the rollout. The entry after an episode end belongs to the
+    next episode, so a timeout bootstraps from its own observation.
+    """
+
+    obs_series: dict[str, _Array]
+    actions: _Array
+    rewards: _Array
+    flags: _Array
     old_policy: NotRequired[OldPolicy]
-    # Values of the observations and of their successors, if the rollout computed them.
-    values: NotRequired[tuple[_Array, _Array]]
+
+
+class EpochBatch(TypedDict):
+    """Legacy rollout with each successor stored next to its observation; removed in #218."""
+
+    obses: dict[str, _Array]
+    actions: _Array
+    rewards: _Array
+    nxtobses: dict[str, _Array]
+    flags: _Array
+    old_policy: NotRequired[OldPolicy]
 
 
 _TERMINATED, _TRUNCATED, _VALID = np.uint8(1), np.uint8(2), np.uint8(4)
@@ -65,9 +80,21 @@ def _per_worker(value, dtype, worker_size):
     return xp.asarray(value, dtype).reshape(worker_size)
 
 
-@jax.jit
-def _stack_transitions(transitions: list[EpochBatch]) -> EpochBatch:
-    return jax.tree.map(lambda *values: jnp.stack(values, axis=1), *transitions)
+def _stack_rollout(xp, transitions, final_obs):
+    """Join the steps along axis 1, and ``final_obs`` to the observations as their last entry."""
+    obses = [transition["obses"] for transition in transitions]
+    steps = [
+        {name: value for name, value in transition.items() if name != "obses"}
+        for transition in transitions
+    ]
+    batch = jax.tree.map(lambda *values: xp.stack(values, axis=1), *steps)
+    if final_obs is not None:
+        obses.append(final_obs)
+    batch["obs_series"] = jax.tree.map(lambda *values: xp.stack(values, axis=1), *obses)
+    return batch
+
+
+_stack_series = jax.jit(partial(_stack_rollout, jnp))
 
 
 class EpochBuffer:
@@ -106,27 +133,42 @@ class EpochBuffer:
         self.action_shape = (
             (action_space,) if isinstance(action_space, int) else tuple(action_space)
         )
-        self._transitions: list[EpochBatch] = []
+        self._transitions: list[dict[str, Any]] = []
+        self._final_obs: dict[str, _Array] | None = None
+
+    def clear(self):
+        """Drop the rows of a rollout that was interrupted before its update."""
+        self._transitions.clear()
+        self._final_obs = None
+
+    def _check_keys(self, obs):
+        if not isinstance(obs, dict) or obs.keys() != self.observation_space.keys():
+            raise ValueError("Observation keys must match observation_space")
+
+    def _check_shapes(self, obs):
+        for key, shape in self.observation_space.items():
+            expected = (self.worker_size, *shape)
+            if obs[key].shape != expected:
+                raise ValueError(f"Expected observation {key!r} with shape {expected}")
 
     def add(
         self,
         obs_t,
         action,
         reward,
-        nxtobs_t,
-        flags,
+        nxtobs_t=None,
+        flags=None,
         *,
         old_policy: OldPolicy | None = None,
     ):
-        if len(self._transitions) >= self.epoch_size:
+        """Store one step. ``nxtobs_t`` is only for legacy callers of ``get_buffer`` (#218)."""
+        if len(self._transitions) >= self.epoch_size or self._final_obs is not None:
             raise ValueError("EpochBuffer is full; consume the rollout before adding transitions")
-        if (
-            not isinstance(obs_t, dict)
-            or not isinstance(nxtobs_t, dict)
-            or obs_t.keys() != self.observation_space.keys()
-            or nxtobs_t.keys() != obs_t.keys()
-        ):
-            raise ValueError("Observation keys must match observation_space")
+        if flags is None:
+            raise ValueError("A transition needs its flags")
+        self._check_keys(obs_t)
+        if nxtobs_t is not None:
+            self._check_keys(nxtobs_t)
         if old_policy is not None:
             log_prob, distribution = old_policy
             if log_prob.shape != (self.worker_size, 1):
@@ -144,13 +186,14 @@ class EpochBuffer:
                 or distribution.shape[1] < 1
             ):
                 raise ValueError("Expected old-policy probabilities with shape (workers, actions)")
-        transition: EpochBatch = {
+        transition: dict[str, Any] = {
             "obses": obs_t,
             "actions": action,
             "rewards": _per_worker(reward, None, self.worker_size),
-            "nxtobses": nxtobs_t,
             "flags": _per_worker(flags, np.uint8, self.worker_size),
         }
+        if nxtobs_t is not None:
+            transition["nxtobses"] = nxtobs_t
         if old_policy is not None:
             transition["old_policy"] = old_policy
         # One explicit transfer to the memory device (device leaves download to a CPU buffer,
@@ -160,13 +203,9 @@ class EpochBuffer:
             if self.memory_backend == "cpu"
             else jax.device_put(transition, self._device)
         )
-        for key, shape in self.observation_space.items():
-            expected = (self.worker_size, *shape)
-            if (
-                transition["obses"][key].shape != expected
-                or transition["nxtobses"][key].shape != expected
-            ):
-                raise ValueError(f"Expected observation {key!r} with shape {expected}")
+        self._check_shapes(transition["obses"])
+        if nxtobs_t is not None:
+            self._check_shapes(transition["nxtobses"])
         if transition["actions"].shape != (self.worker_size, *self.action_shape):
             raise ValueError(
                 f"Expected actions with shape {(self.worker_size, *self.action_shape)}"
@@ -181,14 +220,56 @@ class EpochBuffer:
             )
         self._transitions.append(transition)
 
-    def get_buffer(self) -> EpochBatch:
+    @property
+    def finished(self) -> bool:
+        """Whether the rollout has its final observation and waits for its update."""
+        return self._final_obs is not None
+
+    def finish(self, final_obs):
+        """End the rollout with the observation that follows its last step."""
+        if not self._transitions:
+            raise ValueError("Cannot finish an empty EpochBuffer")
+        if self.finished:
+            raise ValueError("The rollout already has its final observation")
+        self._check_keys(final_obs)
+        final_obs = (
+            jax.tree.map(lambda value: np.array(value, copy=True), jax.device_get(final_obs))
+            if self.memory_backend == "cpu"
+            else jax.device_put(final_obs, self._device)
+        )
+        self._check_shapes(final_obs)
+        self._final_obs = final_obs
+
+    def _consume(self):
         if not self._transitions:
             raise ValueError("Cannot consume an empty EpochBuffer")
         if self.memory_backend == "cpu":
-            transitions: EpochBatch = jax.tree.map(
-                lambda *values: np.stack(values, axis=1), *self._transitions
-            )
+            batch = _stack_rollout(np, self._transitions, self._final_obs)
         else:
-            transitions = _stack_transitions(self._transitions)
-        self._transitions.clear()
-        return transitions
+            batch = _stack_series(self._transitions, self._final_obs)
+        self.clear()
+        return batch
+
+    def get_series(self, final_obs=None) -> SeriesEpochBatch:
+        """Consume the rollout. ``final_obs`` is for a rollout that ``finish`` has not ended."""
+        if final_obs is not None:
+            self.finish(final_obs)
+        if self._transitions and not self.finished:
+            raise ValueError("A rollout needs the observation that follows its last step")
+        batch = self._consume()
+        batch.pop("nxtobses", None)
+        return batch
+
+    def get_buffer(self) -> EpochBatch:
+        """Legacy view of the rollout as pairs of an observation and its successor (#218).
+
+        Without explicit successors, a finished rollout pairs each entry of its series with the next.
+        """
+        if self._transitions and "nxtobses" not in self._transitions[0] and not self.finished:
+            raise ValueError("A rollout needs the observation that follows its last step")
+        steps = len(self._transitions)
+        batch = self._consume()
+        series = batch.pop("obs_series")
+        successors = {key: value[:, 1:] for key, value in series.items()}
+        obses = {key: value[:, :steps] for key, value in series.items()}
+        return {"obses": obses, "nxtobses": successors, **batch}

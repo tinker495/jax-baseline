@@ -1,35 +1,30 @@
 import jax
 import jax.numpy as jnp
 
+# Both estimators below bootstrap a timeout from the value of its own observation, V(s_t): the next
+# entry of a rollout may already belong to the next episode. The last step of a rollout that ends
+# neither way bootstraps from the exact V(s_T).
 
-def discount_with_terminated(rewards, terminateds, truncateds, next_values, gamma, valid):
+
+def discount_with_terminated(rewards, terminateds, truncateds, values, next_values, gamma, valid):
+    """Discounted returns of one worker, ``[T, 1]``."""
     # Rows that are not valid return 0 and pass nothing on to the steps before them.
     # rewards/terminateds/truncateds arrive flat ([T]) from the scalar-per-step
-    # buffer, while the critic's next_values keep a trailing unit dim ([T, 1]).
-    # Reshape so the scan stays [T, 1] (otherwise truncateds[-1] is a scalar and
-    # the boundary-set below fails to broadcast). Mirrors get_gaes' flat->[T,1]
-    # alignment.
-    rewards = rewards.reshape(next_values.shape)
-    terminateds = terminateds.reshape(next_values.shape).astype(bool)
-    truncateds = truncateds.reshape(next_values.shape).astype(bool)
-    valid = valid.reshape(next_values.shape)
+    # buffer, while the critic's values keep a trailing unit dim ([T, 1]).
+    # Align them so the scan stays [T, 1], as in get_gaes.
+    rewards = rewards.reshape(values.shape)
+    terminateds = terminateds.reshape(values.shape).astype(bool)
+    truncateds = truncateds.reshape(values.shape).astype(bool)
+    valid = valid.reshape(values.shape)
 
     def f(ret, info):
-        reward, term, trunc, nextval, valid = info
-        # done marks the episode boundary (terminated OR truncated); the return
-        # accumulation resets there. At a boundary the value is bootstrapped from
-        # nextval only on truncation (term == 0), never on a true terminal.
-        done = jnp.logical_or(term, trunc)
-        bootstrap = jnp.where(term, jnp.zeros_like(nextval), nextval)
-        ret = jnp.where(valid, reward + gamma * jnp.where(done, bootstrap, ret), 0)
+        reward, term, trunc, value, valid = info
+        bootstrap = jnp.where(term, jnp.zeros_like(value), jnp.where(trunc, value, ret))
+        ret = jnp.where(valid, reward + gamma * bootstrap, 0)
         return ret, ret
 
-    truncateds = truncateds.at[-1].set(jnp.ones((1,), dtype=bool))
     _, discounted = jax.lax.scan(
-        f,
-        jnp.zeros((1,), dtype=jnp.float32),
-        (rewards, terminateds, truncateds, next_values, valid),
-        reverse=True,
+        f, next_values[-1], (rewards, terminateds, truncateds, values, valid), reverse=True
     )
     return discounted
 
@@ -43,7 +38,9 @@ def get_gaes(rewards, terminateds, truncateds, values, next_values, gamma, lamda
     rewards = rewards.reshape(values.shape)
     terminateds = terminateds.reshape(values.shape).astype(bool)
     truncateds = truncateds.reshape(values.shape).astype(bool)
-    bootstrap = jnp.where(terminateds, jnp.zeros_like(next_values), next_values)
+    bootstrap = jnp.where(
+        terminateds, jnp.zeros_like(values), jnp.where(truncateds, values, next_values)
+    )
     valid = valid.reshape(values.shape)
     deltas = jnp.where(valid, rewards + gamma * bootstrap - values, jnp.zeros_like(values))
 

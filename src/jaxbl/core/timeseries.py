@@ -230,24 +230,49 @@ def extract_and_augment(
     return augment_fn(key, obses)
 
 
+def _map_batches(fn, xs, batch_size):
+    """``fn(xs)`` one batch of rows after the other.
+
+    ``lax.map`` has a ``batch_size`` of its own, but it calls ``fn`` with single rows under ``vmap``.
+    """
+    rows = len(jax.tree.leaves(xs)[0])
+    if batch_size is None or batch_size >= rows:
+        return fn(xs)
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    batches, rest = divmod(rows, batch_size)
+    batched = jax.tree.map(
+        lambda x: x[: rows - rest].reshape(batches, batch_size, *x.shape[1:]), xs
+    )
+    values = jax.lax.map(fn, batched)
+    values = values.reshape(-1, *values.shape[2:])
+    if rest:
+        values = jnp.concatenate((values, fn(jax.tree.map(lambda x: x[rows - rest :], xs))))
+    return values
+
+
 def evaluate_series_values(
     value_fn: Callable[[Observation], jax.Array],
     series: Observation,
     spec: SeriesSpec,
     *,
     episode_starts: jax.Array | None = None,
+    batch_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Values of the ``T`` states of a rollout and of their successors, from one critic pass.
 
     ``value_fn`` maps a batch of raw states ``(N, *state)`` to ``(N, ...)``. It closes over the
-    parameters and the normalization of the critic.
+    parameters and the normalization of the critic. With ``batch_size``, it reads the states in
+    batches of that many, the last of which may be smaller, so only one batch of ``uint8`` pixels
+    is float32 at a time.
     """
     lengths = {leaf.shape[1] - spec[key].window + 1 for key, leaf in series.items()}
     if len(lengths) != 1:
         raise ValueError(f"Observation keys hold different numbers of states: {sorted(lengths)}")
     states = lengths.pop()
     obses = extract_windows(series, spec, range(states), episode_starts=episode_starts)
-    values = value_fn(jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), obses))
+    obses = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), obses)
+    values = _map_batches(value_fn, obses, batch_size)
     values = values.reshape(-1, states, *values.shape[1:])
     return values[:, :-1], values[:, 1:]
 

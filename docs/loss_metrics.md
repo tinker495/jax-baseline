@@ -25,6 +25,26 @@ A2C·PPO·SPO·TPPO에 적용한다. 표의 키는 `loss/` 접두사를 생략�
 이 항은 `actor_objective`에는 없지만 `optim/actor_grad_norm_pre_clip`에는 포함된다.
 Critic 전용 파라미터에는 가중치를 적용하지 않는다.
 
+### Timeout과 rollout cutoff의 bootstrap
+
+A2C·PPO·SPO·TPPO의 value target은 step `t`가 끝난 방식에 따라 다음 값으로 bootstrap한다.
+Rollout은 관측을 `s_0 … s_T`로 한 번씩만 저장하고, critic은 업데이트 전에 `T + 1`개 전체를 한 번만 평가한다.
+
+| step `t`                                      | bootstrap                     |
+| --------------------------------------------- | ----------------------------- |
+| 종료 (`terminated`)                           | `0`                           |
+| Timeout (`truncated`이고 `terminated`는 아님) | `V(s_t)`, 자기 관측의 value   |
+| Rollout의 마지막 step이며 episode는 계속 진행 | 정확한 `V(s_T)`               |
+| 그 밖의 step                                  | `V(s_{t+1})` 또는 다음 return |
+
+Timeout 뒤의 저장 항목은 다음 episode의 첫 관측일 수 있어 `V(s_{t+1})`로 쓸 수 없다. 대신
+`rsl_rl`, IsaacGymEnvs처럼 `V(s_t)`를 사용한다. 정확한 terminal 관측으로 bootstrap할 때와의
+차이는 해당 step에서 `gamma * (V(s_t) - V(s_{t+1}))`이며, 인접한 상태의 value가 비슷한 긴
+episode에서는 작다. Rollout이 episode 중간에서 끊기는 경우에는 이 근사를 쓰지 않는다.
+Reset 전용 row는 target, 통계, 손실에서 모두 제외된다.
+
+### 공유 encoder와 공동 최적화
+
 PPO·SPO에서 `--joint_optimization`을 켜면 `--val_coef`가 공유 CNN과 critic 전용 파라미터를
 포함한 critic 손실 전체에 적용된다. 하나의 optimizer가 모든 파라미터를 갱신하며 지표는
 `optim/joint_*`에 기록한다. `--max_grad_norm`을 지정하면 `optim/joint_grad_norm_pre_clip`으로
