@@ -23,6 +23,11 @@ Training and algorithm code (`src/jaxbl/`, `experiments/`) stays simple, minimal
 - **CLI options**: Runners offer only functional controls, such as `--logger none`, `--eval_num 0`, and `--skip_test`. They have no audit or guard options.
 - **External measurement**: All auditing lives in [`.agents/skills/perf-audit/`](.agents/skills/perf-audit/SKILL.md), which attaches to an unmodified run: steady-state throughput, implicit transfers (`--strict_transfers`), late compiles (`--strict_compiles`), call sites of explicit transfers (`--trace_transfers`), XSpace profiles (`--profile_steps`), and a JSON report (`--json`). If a measurement needs a new hook, extend the audit script, not the training code.
 
+## Design and Planning
+
+- **Unify by default**: Prefer one shared contract, layout, and mathematical rule across every algorithm family, environment backend, and memory device. Keep a special case only when an underlying semantic or hardware invariant requires it, and document why.
+- **Record designs in GitHub issues, not repository Markdown**: Capture multi-PR designs and architectural plans as one canonical backlog epic issue linked to a structured chain of per-PR child issues, rather than committing standalone design or plan `.md` files to the repository.
+
 ## Code Review Rules
 
 These rules are shared by human and AI reviewers. Mechanical checks such as formatting and linting belong to automated tooling, so reviews do not cover them.
