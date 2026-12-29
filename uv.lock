@@ -1050,8 +1050,8 @@ wheels = [
 
 [[package]]
 name = "ferrb"
-version = "0.2.0"
-source = { git = "https://github.com/tinker495/ferrb?tag=v0.2.0#7f40d6be1b72d3fad5699cf326dad5b1b19b5615" }
+version = "0.3.0"
+source = { git = "https://github.com/tinker495/ferrb?tag=v0.3.0#8c70410b7ace291ea918ec1b68ab1b25ce451f93" }
 dependencies = [
     { name = "numpy" },
 ]
@@ -1701,7 +1701,7 @@ all-reference = [
     { name = "box2d-kengz" },
     { name = "dm-haiku" },
     { name = "envpool" },
-    { name = "ferrb", git = "https://github.com/tinker495/ferrb?tag=v0.2.0" },
+    { name = "ferrb", git = "https://github.com/tinker495/ferrb?tag=v0.3.0" },
     { name = "flashbax", specifier = ">=0.1.3,<0.2" },
     { name = "flax" },
     { name = "gymnasium" },
@@ -1743,7 +1743,7 @@ mjlab = [{ name = "mjlab", marker = "python_full_version < '3.14'", specifier = 
 mujoco = [{ name = "gymnasium", extras = ["mujoco"] }]
 other = [{ name = "gymnasium", extras = ["other"] }]
 reference = [
-    { name = "ferrb", git = "https://github.com/tinker495/ferrb?tag=v0.2.0" },
+    { name = "ferrb", git = "https://github.com/tinker495/ferrb?tag=v0.3.0" },
     { name = "flashbax", specifier = ">=0.1.3,<0.2" },
     { name = "flax" },
     { name = "gymnasium" },
