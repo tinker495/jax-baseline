@@ -10,6 +10,7 @@ intensities, each split over all K + 1 steps. The two layouts of a sequence are 
 same frames, so that an update must not tell them apart.
 """
 
+import inspect
 from importlib import import_module
 from itertools import pairwise
 from unittest.mock import Mock, patch
@@ -18,13 +19,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from test_offpolicy_hotpath import CPU, MLP, assert_same
-from test_offpolicy_series import Builder, device_replay, fill_agent
+from test_offpolicy_hotpath import CPU, MLP, assert_close, assert_same
+from test_offpolicy_series import Builder, device_replay, fill_agent, q_agent
 
 from experiments.optimizers import make_optimizer_factory
+from jaxbl.BBF.bbf import BBF
 from jaxbl.core.replay_batching import transition_spec
+from jaxbl.core.replay_protocol import DeviceSeriesReplay, SeriesReplay
 from jaxbl.core.timeseries import LeafView, SeriesSpec
 from jaxbl.DQN import base_class
+from replay_memory.flashbax_buffer import FlashbaxReplayBuffer
 from replay_memory.replay_factory import make_replay_buffer
 
 BATCH, SIZE, FRAMES, DEPTH = 3, 36, 4, 5
@@ -100,10 +104,11 @@ class Log:
         pass
 
 
-def make_agent(name, factory, *, compute_dtype="float32", **options):
+def make_agent(name, factory, *, cls=None, compute_dtype="float32", **options):
     module = name.lower()
     maker = import_module(f"model_builder.flax.qnet.{module}_builder").model_builder_maker
-    return getattr(import_module(f"jaxbl.{name}.{module}"), name)(
+    cls = cls or getattr(import_module(f"jaxbl.{name}.{module}"), name)
+    return cls(
         Builder((SIZE, SIZE, FRAMES)),
         maker,
         **{
@@ -353,3 +358,114 @@ def test_replay_without_series_is_rejected():
     assert transition_spec(PairReplay(), sequence_length=5) is None
     with pytest.raises(TypeError, match="SPR requires a replay that implements SeriesReplay"):
         make_agent("SPR", lambda need: PairReplay())
+
+
+class TransitionReplay:
+    """Host replay of transitions whose series methods do not know of sequences."""
+
+    def __init__(self, need):
+        self.replay = make_replay_buffer(need)
+
+    def __len__(self):
+        return len(self.replay)
+
+    def add(self, *args, **kwargs):
+        self.replay.add(*args, **kwargs)
+
+    def sample(self, *_):
+        raise AssertionError("legacy sample")
+
+    def series_spec(self):
+        return self.replay.series_spec()
+
+    def sample_series(self, batch_size):
+        return self.replay.sample_series(batch_size)
+
+
+def transition_ring(need):
+    """The device ring with equally narrow series methods."""
+    ring = device_replay(need)
+    spec, sample = ring.series_spec, ring._sample_series
+    ring.series_spec = lambda: spec()
+    ring._sample_series = lambda state, key, batch_size, beta: sample(state, key, batch_size, beta)
+    return ring
+
+
+# Author: ksjung (tinker495). Regression from the review of #214: only learners of sequences pass a
+# sequence length. A custom replay of transitions that has no such parameter must train as before,
+# with the same result as the replay that it wraps.
+@pytest.mark.parametrize(
+    "narrow, full", [(TransitionReplay, make_replay_buffer), (transition_ring, device_replay)]
+)
+def test_transition_replays_need_no_sequence_length(narrow, full):
+    states = []
+    for factory in (narrow, full):
+        agent = q_agent(factory)
+        fill_agent(agent)
+        agent.train_step(1, 2)
+        assert int(agent._update_count) == 2
+        states.append(agent._train_state)
+    assert agent._series_spec == SeriesSpec.from_mapping({KEY: (1, 1)})
+    assert_same(*states)
+
+
+# Author: ksjung (tinker495). The protocols declare all that the learners pass, so a replay written
+# against them can serve sequences. The device ring must accept every declared parameter by the same
+# name, in the same way and with the same default.
+@pytest.mark.parametrize(
+    "protocol, method",
+    [
+        (DeviceSeriesReplay, "_sample_series"),
+        (SeriesReplay, "sample_series"),
+        (SeriesReplay, "series_spec"),
+    ],
+)
+def test_protocols_declare_the_sequence_length(protocol, method):
+    declared = inspect.signature(getattr(protocol, method)).parameters
+    length = declared["sequence_length"]
+    assert length.kind is inspect.Parameter.KEYWORD_ONLY and length.default is None
+    implemented = inspect.signature(getattr(FlashbaxReplayBuffer, method)).parameters
+    for name, parameter in declared.items():
+        assert implemented[name].kind is parameter.kind
+        assert implemented[name].default == parameter.default
+    extra = [implemented[name] for name in implemented.keys() - declared.keys()]
+    assert all(parameter.default is not inspect.Parameter.empty for parameter in extra)
+
+
+class ShortCycleBBF(BBF):
+    """BBF that resets every 40 updates instead of 40,000."""
+
+    def _compile_common_functions(self):
+        self.soft_reset_freq = 40
+        super()._compile_common_functions()
+
+
+# Author: ksjung (tinker495). BBF anneals its return from 10 steps to 3 over the first quarter of a
+# reset period: by hand, round(10 - 0.7 * update) first is 5 at update 7 of 40. From there on an
+# update reads only the prediction depth. That bound is no more than a saving: training across the
+# switch must give what the bound of 10 gives. The update that resets perturbs the online parameters
+# after the target network has followed them, so against no reset only the former may differ.
+@pytest.mark.parametrize("factory", [lambda need: FrameReplay(FRAMES), device_replay])
+def test_bbf_trains_across_the_horizon_switch_and_a_reset(factory):
+    def train(updates_done, pulses, **changes):
+        agent = make_agent("BBF", factory, cls=type("BBF", (ShortCycleBBF,), changes))
+        if factory is device_replay:
+            fill_agent(agent)
+        agent.train_steps_count = updates_done
+        agent._update_count = jax.device_put(np.int32(updates_done))
+        for pulse in range(1, pulses + 1):
+            assert np.isfinite(agent.train_step(pulse, 2))
+        assert int(agent._update_count) == updates_done + 2 * pulses
+        return agent
+
+    annealed = train(5, 2)  # updates 6 and 7, then 8 and 9
+    assert [annealed._return_horizon(update) for update in (6, 7, 39, 40)] == [10, 5, 5, 10]
+    assert_close(
+        annealed._train_state, train(5, 2, _return_horizon=lambda self, _: 10)._train_state
+    )
+
+    reset, kept = train(38, 1), train(38, 1, _reset_period=None)  # updates 39 and 40
+    assert_close(reset.target_params, kept.target_params)
+    changed = jax.tree.map(lambda a, b: not np.allclose(a, b, rtol=1e-3), reset.params, kept.params)
+    assert any(jax.tree.leaves(changed))
+    assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(reset._train_state))

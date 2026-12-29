@@ -18,6 +18,16 @@ from jaxbl.core.replay_protocol import (
 from jaxbl.core.timeseries import SeriesSpec, extract_obs_pair
 
 
+def _of_sequences(method, sequence_length):
+    """A series method of a replay, bound to a sequence length if there is one.
+
+    Transition replays need not know the argument, so they are never passed it.
+    """
+    if sequence_length is None:
+        return method
+    return partial(method, sequence_length=sequence_length)
+
+
 def transition_spec(replay, *, sequence_length: int | None = None) -> SeriesSpec | None:
     """Resolve the layout once, when the learner creates its replay.
 
@@ -31,19 +41,13 @@ def transition_spec(replay, *, sequence_length: int | None = None) -> SeriesSpec
         not isinstance(replay, DeviceSeriesReplay) or not callable(replay._sample_series)
     ):
         raise TypeError("Device series replay requires a callable _sample_series")
-    return SeriesSpec.from_mapping(replay.series_spec(sequence_length=sequence_length))
-
-
-def _of_sequences(sample, agent):
-    """``sample``, bound to the sequence length of a learner that has one."""
-    length = getattr(agent, "_sequence_length", None)
-    return sample if length is None else partial(sample, sequence_length=length)
+    return SeriesSpec.from_mapping(_of_sequences(replay.series_spec, sequence_length)())
 
 
 def sample_batch(agent, batch_size):
     replay = agent.replay_buffer
     sample = replay.sample_series if agent._series_spec is not None else replay.sample
-    sample = _of_sequences(sample, agent)
+    sample = _of_sequences(sample, getattr(agent, "_sequence_length", None))
     if agent.prioritized_replay:
         return sample(batch_size, agent.prioritized_replay_beta0)
     return sample(batch_size)
@@ -139,7 +143,7 @@ def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
     learner, replay_state, replay_key = carry
     replay = agent.replay_buffer
     sample = replay._sample_series if agent._series_spec is not None else replay._sample
-    sample = _of_sequences(sample, agent)
+    sample = _of_sequences(sample, getattr(agent, "_sequence_length", None))
     replay_key, data = sample(
         replay_state, replay_key, agent.batch_size, agent.prioritized_replay_beta0
     )
