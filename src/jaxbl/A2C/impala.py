@@ -25,6 +25,7 @@ class IMPALA(IMPALA_Family):
         rewards,
         terminateds,
         truncateds,
+        episode_starts=None,
     ):
         train_key, key = jax.random.split(train_key)
         obses, actions, vs, _, _, rho, adv = self.preprocess(
@@ -37,6 +38,7 @@ class IMPALA(IMPALA_Family):
             rewards,
             terminateds,
             truncateds,
+            episode_starts,
         )
         obses = convert_normalized_obs(obses)
         (_, (actor_loss, entropy_loss)), actor_grad = jax.value_and_grad(

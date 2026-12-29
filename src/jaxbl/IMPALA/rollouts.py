@@ -10,7 +10,9 @@ import jax
 import numpy as np
 
 from jaxbl.core.env_protocols import Observation, ObservationSpace
+from jaxbl.core.rollout_frames import frame_history, newest_frame, rollout_spec
 from jaxbl.core.sebulba import VectorStep
+from jaxbl.core.timeseries import SeriesSpec
 
 # How long a waiting thread sleeps before it checks whether the other one is still there.
 _POLL_SECONDS = 0.1
@@ -25,6 +27,7 @@ class ImpalaBatch(NamedTuple):
     rewards: Any
     terminateds: Any
     truncateds: Any
+    episode_starts: Any = None
 
 
 class RolloutQueue:
@@ -46,6 +49,7 @@ class RolloutQueue:
         observation_space: ObservationSpace,
         action_shape: tuple[int, ...],
         seed: int,
+        series_spec: SeriesSpec | None = None,
     ):
         self._rollout_size = rollout_size
         self._sample_size = sample_size
@@ -56,15 +60,20 @@ class RolloutQueue:
         def column(shape, dtype=np.float32):
             return np.zeros((num_workers, rollout_size, *shape), dtype)
 
+        self.series_spec = series_spec or rollout_spec(observation_space)
+        stacked = any(view.window > 1 for view in self.series_spec.values())
+
+        def series(key, shape):
+            depth = self.series_spec[key].window
+            dtype = np.uint8 if len(shape) >= 3 else np.float32
+            if depth > 1:
+                shape = (*shape[:-1], shape[-1] // depth)
+            return np.zeros((num_workers, rollout_size + depth, *shape), dtype)
+
         # The unfinished rollout of every worker, and how many transitions it has.
         self._open = ImpalaBatch(
-            obs_series={
-                key: np.zeros(
-                    (num_workers, rollout_size + 1, *shape),
-                    np.uint8 if len(shape) >= 3 else np.float32,
-                )
-                for key, shape in observation_space.items()
-            },
+            obs_series={k: series(k, shape) for k, shape in observation_space.items()},
+            episode_starts=np.empty((num_workers, rollout_size + 1), bool) if stacked else None,
             actions=column(action_shape),
             mu_log_prob=column((1,)),
             rewards=column((1,)),
@@ -81,24 +90,39 @@ class RolloutQueue:
         def write(column, values):
             column[slots] = np.reshape(values[workers], (len(workers), *column.shape[2:]))
 
-        jax.tree.map(
-            write,
-            self._open,
-            ImpalaBatch(
-                obs_series=step.obs,
-                actions=step.actions,
-                mu_log_prob=step.log_probs,
-                rewards=step.rewards,
-                terminateds=step.terminateds,
-                truncateds=step.truncateds,
-            ),
-        )
+        opened = self._open
+        for column, values in (
+            (opened.actions, step.actions),
+            (opened.mu_log_prob, step.log_probs),
+            (opened.rewards, step.rewards),
+            (opened.terminateds, step.terminateds),
+            (opened.truncateds, step.truncateds),
+        ):
+            write(column, values)
+        for key, series in opened.obs_series.items():
+            depth = self.series_spec[key].window
+            if depth == 1:
+                write(series, step.obs[key])
+                continue
+            first = workers[slots[1] == 0]
+            if first.size:
+                series[first, : depth - 1] = frame_history(step.obs[key][first], depth)
+            series[workers, slots[1] + depth - 1] = newest_frame(step.obs[key], depth)[workers]
+        if opened.episode_starts is not None:
+            if step.episode_start is None or step.next_episode_start is None:
+                raise ValueError("Stacked rollouts require the actor's episode-start masks")
+            opened.episode_starts[slots] = step.episode_start[workers]
         self._lengths[workers] += 1
 
         for worker in np.flatnonzero(self._lengths == self._rollout_size):
             # Interior successors come from the next active step. Only the cutoff needs s_T.
             for key, series in self._open.obs_series.items():
-                series[worker, -1] = np.reshape(step.next_obs[key][worker], series.shape[2:])
+                frame = newest_frame(step.next_obs[key], self.series_spec[key].window)
+                series[worker, -1] = np.reshape(frame[worker], series.shape[2:])
+            if opened.episode_starts is not None:
+                # A terminal NEXT_STEP cutoff still has its old stack. A SAME_STEP
+                # reset has already supplied the next episode's first frame.
+                opened.episode_starts[worker, -1] = step.next_episode_start[worker]
             # The copy leaves the open columns free for the worker's next rollout.
             self._put(jax.tree.map(lambda column: column[worker].copy(), self._open), stopping)
             self._lengths[worker] = 0

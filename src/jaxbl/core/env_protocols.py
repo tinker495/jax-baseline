@@ -197,6 +197,7 @@ class CompiledStep(NamedTuple):
     terminateds: jax.Array
     truncateds: jax.Array
     autoreset: jax.Array
+    history_continues: jax.Array | None = None
 
 
 @runtime_checkable

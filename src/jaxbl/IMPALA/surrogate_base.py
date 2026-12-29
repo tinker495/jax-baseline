@@ -44,6 +44,7 @@ class MinibatchIMPALA(IMPALA_Family):
         rewards,
         terminateds,
         truncateds,
+        episode_starts=None,
     ):
         obses, actions, vs, prob, pi_prob, rho, adv = self.preprocess(
             actor_params,
@@ -55,6 +56,7 @@ class MinibatchIMPALA(IMPALA_Family):
             rewards,
             terminateds,
             truncateds,
+            episode_starts,
         )
 
         reference = self._policy_reference(prob, mu_log_prob.reshape(-1, 1), pi_prob)

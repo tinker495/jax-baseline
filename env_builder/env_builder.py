@@ -254,6 +254,7 @@ def get_env_builder(
             from env_builder.atari_wrappers import make_wrap_atari
 
             env = make_wrap_atari(env_name, clip_rewards=True)
+            depth = env.n_frames
         else:
             env = gym.make(env_name, render_mode=render_mode)
         env = gym.wrappers.TransformObservation(
@@ -274,7 +275,12 @@ def get_env_builder(
             if seed is None:
                 env.reset()
         seed_env(env, seed)
-        return GymLoggingWrapper(env, env_id=env_name, seed=seed, is_atari=env_type == "atari_env")
+        wrapped = GymLoggingWrapper(
+            env, env_id=env_name, seed=seed, is_atari=env_type == "atari_env"
+        )
+        if env_type == "atari_env":
+            wrapped.frame_stack = {"unified_obs": depth}
+        return wrapped
 
     def make_eval_env(num_workers, seed, training_info):
         if env_backend == "isaaclab":
@@ -432,6 +438,10 @@ class EnvPoolVectorizedEnv(CompiledVectorizedEnv):
             )
 
         self.env = envpool.make(envpool_env_id, env_type="gymnasium", **env_kwargs)
+        if self._is_atari:
+            self.frame_stack = {"unified_obs": env_kwargs["stack_num"]}
+            # A lost life preserves frames across a skipped NEXT_STEP row.
+            self.stack_spans_resets = True
 
         # Determine environment type for compatibility
         env_type = "atari_env" if self._is_atari else "envpool"
@@ -591,7 +601,13 @@ class EnvPoolVectorizedEnv(CompiledVectorizedEnv):
             game_over = truncateds | (terminateds & (infos["lives"] == 0))
             games = track_games(games, infos["reward"], autoreset, game_over)
         obs = self._process_observations(obs, None, array_converter=jnp.asarray)
-        return (handle, games), CompiledStep(obs, rewards, terminateds, truncateds, autoreset)
+        return (handle, games), CompiledStep(
+            obs, rewards, terminateds, truncateds, autoreset, self.history_continues(infos)
+        )
+
+    def history_continues(self, infos):
+        """On reset-only rows, a lost life advances the stack, a new game pads it."""
+        return infos["elapsed_step"] != 0 if self._is_atari else None
 
     def end_compiled_steps(self, state, obs):
         # Reading the state also waits until the environments are idle.
@@ -686,6 +702,11 @@ class GymVectorizedEnv(VectorizedEnv):
         # Create vectorized environment using gymnasium
         # For Atari, we need to use custom wrappers, so we use AsyncVectorEnv with explicit constructors
         self._is_atari = get_env_type(env_id) == "atari_env"
+        if self._is_atari:
+            from env_builder.atari_wrappers import ATARI_FRAME_STACK
+
+            self.frame_stack = {"unified_obs": ATARI_FRAME_STACK}
+        self.reset_count = 0
         spec = gym.spec(env_id)
 
         def make_env(worker_index):
@@ -793,6 +814,8 @@ class GymVectorizedEnv(VectorizedEnv):
             # Restart the game before outer wrappers rebuild their frame/reward state.
             self.env.set_attr("was_real_done", True)
         obs, info = self.env.reset(seed=seed)
+        if not self._evaluation_active:
+            self.reset_count += 1
         self.obs = normalize_observation(obs, self._observation_key)
         self._metrics.reset()
         return self.obs, info

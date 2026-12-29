@@ -114,6 +114,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         old_policy=None,
         *,
         obs_series=None,
+        episode_starts=None,
         obs_rms_state=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
@@ -121,7 +122,14 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         obs_series = self._as_series(obs_series, obses, nxtobses)
         # The observations keep their stored dtype; each minibatch converts its own rows.
         obses, value, next_value, obs_rms_state = self._evaluate_rollout(
-            actor_params, critic_params, key, obs_series, valid, obs_rms_state
+            actor_params,
+            critic_params,
+            key,
+            obs_series,
+            valid,
+            obs_rms_state,
+            episode_starts,
+            flags,
         )
         pi_prob, old_distribution = old_policy
         if self.action_type == "continuous":
@@ -184,6 +192,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         old_policy=None,
         *,
         obs_series=None,
+        episode_starts=None,
         diagnostics,
         obs_rms_state=None,
     ):
@@ -198,6 +207,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             flags,
             old_policy,
             obs_series=obs_series,
+            episode_starts=episode_starts,
             obs_rms_state=obs_rms_state,
         )
         obs_stats = None
