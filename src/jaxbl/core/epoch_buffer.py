@@ -229,9 +229,11 @@ class EpochBuffer:
         """End the rollout with the observation that follows its last step."""
         if not self._transitions:
             raise ValueError("Cannot finish an empty EpochBuffer")
+        if self.finished:
+            raise ValueError("The rollout already has its final observation")
         self._check_keys(final_obs)
         final_obs = (
-            jax.device_get(final_obs)
+            jax.tree.map(lambda value: np.array(value, copy=True), jax.device_get(final_obs))
             if self.memory_backend == "cpu"
             else jax.device_put(final_obs, self._device)
         )
@@ -249,7 +251,7 @@ class EpochBuffer:
         return batch
 
     def get_series(self, final_obs=None) -> SeriesEpochBatch:
-        """Consume the rollout; ``final_obs`` finishes it unless ``finish`` already did."""
+        """Consume the rollout. ``final_obs`` is for a rollout that ``finish`` has not ended."""
         if final_obs is not None:
             self.finish(final_obs)
         if self._transitions and not self.finished:

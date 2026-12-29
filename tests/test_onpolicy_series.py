@@ -96,6 +96,24 @@ def test_a_rollout_needs_its_final_observation():
         buffer.add(frames(3), np.zeros((2, 1)), np.zeros(2), flags=np.full(2, 4))
 
 
+# As ``add`` does: an environment may reuse the arrays that it returned.
+def test_the_final_observation_is_a_copy():
+    buffer, final = filled_buffer(3), frames(7)
+    buffer.finish(final)
+    final["pixels"][:] = 99
+    assert_identical(buffer.get_series()["obs_series"]["pixels"][:, -1], frames(7)["pixels"])
+
+
+# A second final observation would silently replace the state that the cutoff bootstraps from.
+def test_a_rollout_ends_only_once():
+    buffer = filled_buffer(3)
+    buffer.finish(frames(7))
+    for end in (buffer.finish, buffer.get_series):
+        with pytest.raises(ValueError, match="already"):
+            end(frames(8))
+    assert_identical(buffer.get_series()["obs_series"]["pixels"][:, -1], frames(7)["pixels"])
+
+
 def test_clear_drops_the_rows_and_the_final_observation():
     buffer = filled_buffer(3)
     buffer.finish(frames(3))
@@ -215,6 +233,24 @@ def test_the_critic_reads_every_stored_observation_once(monkeypatch, algo):
     assert rows == [5]
 
 
+# #206: as float32, the pixels of a whole rollout are the largest array of the update, so the critic
+# reads uint8 observations in minibatches. 33 states do not divide into batches of 4. Vector
+# observations keep the single call. The value is the mean of the pixels in [0, 1].
+@pytest.mark.parametrize("dtype, batches", [(np.uint8, [4, 1]), (np.float32, [33])])
+def test_the_critic_reads_only_pixels_in_minibatches(monkeypatch, dtype, batches):
+    agent = make_agent(monkeypatch, "PPO", shape=(2, 2, 1), steps=32, minibatch_size=4)
+    traced, critic = [], agent.critic
+    agent.critic = lambda *args: (traced.append(len(args[-1]["x"])), critic(*args))[1]
+    pixels = np.random.default_rng(0).integers(0, 256, (1, 33, 2, 2, 1)).astype(dtype)
+    _, values, next_values, _ = agent._evaluate_rollout(
+        agent.actor_params, agent.critic_params, None, {"x": pixels}, np.ones((1, 32), bool), None
+    )
+    assert traced == batches
+    expected = pixels.mean((2, 3, 4)) / (255 if dtype == np.uint8 else 1)
+    np.testing.assert_allclose(values[..., 0], expected[:, :-1], rtol=1e-6)
+    np.testing.assert_allclose(next_values[..., 0], expected[:, 1:], rtol=1e-6)
+
+
 # --- Ignored rows -------------------------------------------------------------------------------
 
 
@@ -307,6 +343,9 @@ def test_pixels_stay_uint8_until_their_minibatch(monkeypatch, algo, obs_rms_norm
     assert largest(inputs, jnp.uint8) == steps * pixels
     assert largest(inputs, jnp.float32) < minibatch * pixels
     assert largest(inside, jnp.float32) == minibatch * pixels
+    if not obs_rms_norm:
+        # Nor does the critic pass expand the rollout. The moments of the statistics still do.
+        assert largest(variables(closed.jaxpr), jnp.float32) < steps * pixels
 
 
 # --- Rollout loops ------------------------------------------------------------------------------
@@ -348,9 +387,13 @@ class CountingEnv:
         return np.zeros(1, bool)
 
 
-def run_loop(agent, slots, step=1):
-    """Run a loop outside a session and return the batches that its updates read."""
-    batches, update = [], agent._train_step
+def run_loop(agent, slots, step=1, batches=None):
+    """Run a loop outside a session and return the batches that its updates read.
+
+    ``batches`` also receives them, which helps if the loop raises.
+    """
+    batches = [] if batches is None else batches
+    update = agent._train_step
 
     def spy(*args, **kwargs):
         batches.append(
@@ -453,3 +496,91 @@ def test_compiled_rollouts_equal_the_step_by_step_loop(algo, obs_rms_norm, monke
     assert progress.env_steps == expected_progress.env_steps
     if obs_rms_norm:
         assert state[1][2] == valid.sum()
+
+
+# --- Interrupted runs ---------------------------------------------------------------------------
+
+
+# With a limit of 8 steps, all 8 workers of CartPole time out together at step 8, and EnvPool ignores
+# their next action. An interruption anywhere after that step was sent must not make the next run take
+# this reset for a real transition: 0 of its 8 rows are valid. It continues at the observation that the
+# environment really has, also when the interrupted loop had not collected the step yet.
+@pytest.mark.parametrize(
+    "compiled, interrupted",
+    [
+        # After the update of the first rollout, which ends with step 8.
+        (True, "update"),
+        (False, "update"),
+        # Before the ninth action, inside a rollout or among the steps left over after the last one.
+        (True, "action"),
+        (False, "action"),
+        # While step 7 is stored and step 8 is still in flight.
+        (False, "storage"),
+    ],
+)
+def test_an_interrupted_run_keeps_the_pending_reset(monkeypatch, compiled, interrupted):
+    envpool = pytest.importorskip("envpool")
+    from env_builder.env_builder import EnvPoolVectorizedEnv
+
+    make, workers = envpool.make, 8
+    monkeypatch.setattr(envpool, "make", lambda *a, **kw: make(*a, max_episode_steps=8, **kw))
+    env, eval_env = (EnvPoolVectorizedEnv("CartPole-v1", workers, seed=s) for s in (3, 4))
+    if not compiled:
+        env.supports_compiled_steps = lambda platform: False
+    spec = PreparedEnvSpec(env, eval_env, env.get_info())
+    steps = 8 if interrupted == "update" else 16
+    agent = PPO(
+        SimpleNamespace(prepare_envs=lambda **_: spec),
+        linear_model,
+        num_workers=workers,
+        optimizer_factory=make_optimizer_factory("adam"),
+        batch_size=steps,
+        minibatch_size=32,
+        obs_rms_norm=True,
+    )
+
+    def interrupt(owner, name, call, after=False):
+        """Raise at the given call, after its work or in place of it."""
+        original, calls = getattr(owner, name), []
+
+        def interrupted_call(*args, **kwargs):
+            calls.append(name)
+            if len(calls) == call and not after:
+                raise KeyboardInterrupt
+            result = original(*args, **kwargs)
+            if len(calls) == call:
+                raise KeyboardInterrupt
+            return result
+
+        patch.setattr(owner, name, interrupted_call)
+
+    trained = []
+    with monkeypatch.context() as patch:
+        if interrupted == "update":
+            interrupt(agent, "train_step", 1, after=True)
+        elif interrupted == "action":
+            interrupt(agent, "sample_actions", 9)
+        else:
+            interrupt(agent.buffer, "add", 7)
+        with pytest.raises(KeyboardInterrupt):
+            # Without a whole rollout, a compiled run takes all of its steps one by one.
+            slots = (12 if compiled and steps == 16 else 2 * steps) * workers
+            run_loop(agent, slots, workers, trained)
+    counted = int(agent.obs_rms.count)
+    assert counted == (64 if interrupted == "update" else 0)
+
+    current = env.current_obs()
+    if interrupted == "update":
+        for name, value in trained[0]["obs_series"].items():
+            assert_identical(current[name], value[:, -1])
+    (batch,), progress = run_loop(agent, steps * workers, workers)
+    for name, value in batch["obs_series"].items():
+        assert_identical(value[:, 0], current[name])
+    _, timeout, valid = decode_transition_flags(batch["flags"])
+    # A reset, then 8 real steps, another reset and 6 steps.
+    expected = np.ones((workers, steps), bool)
+    expected[:, ::9] = False
+    assert not valid[:, 0].any()
+    assert_identical(valid, expected)
+    assert timeout[:, 8:9].all()
+    assert int(agent.obs_rms.count) - counted == progress.env_steps == expected.sum()

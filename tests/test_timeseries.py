@@ -423,6 +423,42 @@ def test_one_critic_pass_values_all_states_and_successors(window):
     np.testing.assert_allclose(next_values, expected[:, 1:], rtol=1e-6)
 
 
+# Batches bound the memory of the critic pass and change nothing else. The remainder is its own batch:
+# 16 * 129 = 2064 states are 8 batches of 256 and one of 16. Integer weights make all sums exact.
+@pytest.mark.parametrize(
+    "rows, states, batch_size, shapes",
+    [
+        (16, 129, 256, [256, 16]),
+        (3, 4, 6, [6]),
+        (3, 4, 5, [5, 2]),
+        (3, 4, 12, [12]),
+        (3, 4, 256, [12]),
+    ],
+)
+def test_critic_pass_in_batches_equals_a_single_one(rows, states, batch_size, shapes):
+    leaf = random_series(states, (3,), rows=rows)
+    weights = np.arange(1, 4, dtype=np.float32)
+    traced = []
+
+    def critic(obses):
+        traced.append(len(obses["obs"]))
+        return obses["obs"].astype(jnp.float32) @ weights[:, None]
+
+    series, spec = {"obs": leaf}, spec_of(obs=(1, 1))
+    values, next_values = evaluate_series_values(critic, series, spec, batch_size=batch_size)
+    assert traced == shapes
+    expected = (leaf.astype(np.float32) @ weights)[..., None]
+    np.testing.assert_array_equal(values, expected[:, :-1])
+    np.testing.assert_array_equal(next_values, expected[:, 1:])
+
+
+def test_critic_pass_rejects_empty_batches():
+    with pytest.raises(ValueError, match="positive"):
+        evaluate_series_values(
+            lambda obses: obses["obs"], {"obs": random_series(4)}, spec_of(obs=(1, 1)), batch_size=0
+        )
+
+
 def test_critic_pass_respects_episode_starts():
     leaf = np.array([[[1.0], [2.0], [4.0], [8.0]]], np.float32)
     values, next_values = evaluate_series_values(

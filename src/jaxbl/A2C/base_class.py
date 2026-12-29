@@ -467,9 +467,12 @@ class Actor_Critic_Policy_Gradient_Family:
             )
 
         spec = SeriesSpec.from_mapping(dict.fromkeys(obs_series, LeafView(1, 1)))
+        # As float32, all pixels of a rollout would take more memory than anything else here.
+        pixels = any(value.dtype == jnp.uint8 for value in obs_series.values())
+        batch_size = (getattr(self, "minibatch_size", None) or 256) if pixels else None
         values, next_values = (
             value.reshape(*valid.shape, *value.shape[2:])
-            for value in evaluate_series_values(critic, obs_series, spec)
+            for value in evaluate_series_values(critic, obs_series, spec, batch_size=batch_size)
         )
         obses = {key: value.reshape(-1, *value.shape[2:]) for key, value in obses.items()}
         return obses, clear_invalid_rows(valid, values), next_values, obs_rms_state
@@ -747,18 +750,16 @@ class Actor_Critic_Policy_Gradient_Family:
             self.memory_device,
         )
 
-    def _step_without_training(self, ctx, steps, episode_state):
-        """Take the steps after the last whole rollout from the host; return the episode state."""
-        episodes = HostEpisodes(self.rollout_tracker.record, episode_state)
+    def _step_without_training(self, ctx, steps, episodes):
+        """Take the steps after the last whole rollout from the host and add them to ``episodes``."""
         for step in steps:
             _, step_actions, _ = self.sample_actions(self.env.current_obs(), device_env=False)
             self.env.step(step_actions)
             _, rewards, terminateds, truncateds, infos = self.env.get_result()
-            log_environment_metrics(self.env, ctx.logger_run, step, flush=False)
             autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
             active = episodes.step(step, rewards, terminateds, truncateds, autoreset)
             ctx.progress.env_steps += int(active.sum())
-        return episodes.state
+            log_environment_metrics(self.env, ctx.logger_run, step, flush=False)
 
     def _learn_compiled_rollouts(self, ctx):
         """``learn_VectorizedEnv`` with one compiled call for each whole rollout.
@@ -777,57 +778,69 @@ class Actor_Critic_Policy_Gradient_Family:
         )
         episode_state, no_transitions = self._device_episode_state()
         transitions = no_transitions
-        env_state, obs = self.env.begin_compiled_steps(self.memory_device)
-        # Compile now what leftover steps need, not at the end of training. The result is dropped.
-        self._sample_actions(self.actor_params, obs, self._action_key, self._obs_stats)
+        leftover_episodes = None
         rollout_size = self.batch_size * self.worker_size
         eval_result = None
         last_log_step = 0
         end = object()
-        for steps, next_step in pairwise(chain(ctx.pbar, (end,))):
-            train_due = (steps + self.worker_size) % rollout_size == 0
-            if train_due:
-                carry = env_state, obs, self._action_key, episode_state, transitions
-                carry, batch, completed = self._compiled_rollout(
-                    self.actor_params, self._obs_stats, carry
-                )
-                env_state, obs, self._action_key, episode_state, transitions = carry
-                first_step = steps - (self.batch_size - 1) * self.worker_size
-                reports.add(np.arange(first_step, steps + 1, self.worker_size), completed)
-                loss = self.train_step(
-                    steps, logger_run=ctx.logger_run, log_interval=ctx.log_interval, batch=batch
-                )
-                # Free the frames before the next rollout allocates its own.
-                del batch
-                ctx.progress.update_steps += self._optimizer_updates_per_train_step()
-                self.lossque.append(loss)
+        compiled_steps = False
+        try:
+            env_state, obs = self.env.begin_compiled_steps(self.memory_device)
+            compiled_steps = True
+            # Compile now what leftover steps need, not at the end of training. The result is dropped.
+            self._sample_actions(self.actor_params, obs, self._action_key, self._obs_stats)
+            for steps, next_step in pairwise(chain(ctx.pbar, (end,))):
+                train_due = (steps + self.worker_size) % rollout_size == 0
+                if train_due:
+                    carry = env_state, obs, self._action_key, episode_state, transitions
+                    carry, batch, completed = self._compiled_rollout(
+                        self.actor_params, self._obs_stats, carry
+                    )
+                    env_state, obs, self._action_key, episode_state, transitions = carry
+                    first_step = steps - (self.batch_size - 1) * self.worker_size
+                    reports.add(np.arange(first_step, steps + 1, self.worker_size), completed)
+                    loss = self.train_step(
+                        steps, logger_run=ctx.logger_run, log_interval=ctx.log_interval, batch=batch
+                    )
+                    # Free the frames before the next rollout allocates its own.
+                    del batch
+                    ctx.progress.update_steps += self._optimizer_updates_per_train_step()
+                    self.lossque.append(loss)
 
-            # Before the last step of a rollout, the policy is still the one that acts in it.
-            if eval_due(steps, ctx.eval_freq):
-                eval_result = self.eval(ctx, steps)
+                # Before the last step of a rollout, the policy is still the one that acts in it.
+                if eval_due(steps, ctx.eval_freq):
+                    eval_result = self.eval(ctx, steps)
 
-            log_due = train_due and steps - last_log_step >= ctx.log_interval
-            if log_due or next_step is end:
-                last_log_step = steps
-                # One download for the episodes and everything that the environment measured.
-                count, env_state = reports.flush((transitions, env_state))
-                ctx.progress.env_steps += int(count)
-                transitions = no_transitions
-                self.env.end_compiled_steps(env_state, obs)
-                if next_step is end:
-                    if not train_due:
+                log_due = train_due and steps - last_log_step >= ctx.log_interval
+                if log_due or next_step is end:
+                    last_log_step = steps
+                    # One download for the episodes and everything that the environment measured.
+                    count, env_state = reports.flush((transitions, env_state))
+                    ctx.progress.env_steps += int(count)
+                    transitions = no_transitions
+                    self.env.end_compiled_steps(env_state, obs)
+                    compiled_steps = False
+                    if next_step is end and not train_due:
                         leftover = range(steps - steps % rollout_size, steps + 1, self.worker_size)
-                        episode_state = self._step_without_training(
-                            ctx, leftover, jax.device_get(episode_state)
+                        leftover_episodes = HostEpisodes(
+                            self.rollout_tracker.record, jax.device_get(episode_state)
                         )
-                    self._keep_episodes(episode_state)
-                log_environment_metrics(self.env, ctx.logger_run, steps)
-                losses = self._download_progress(ctx.progress, self.lossque)
-                if losses:
-                    ctx.pbar.set_description(self.description(losses, eval_result))
-                ctx.progress.log(ctx.logger_run, steps)
-                if next_step is not end:
-                    env_state, obs = self.env.begin_compiled_steps(self.memory_device)
+                        self._step_without_training(ctx, leftover, leftover_episodes)
+                    log_environment_metrics(self.env, ctx.logger_run, steps)
+                    losses = self._download_progress(ctx.progress, self.lossque)
+                    if losses:
+                        ctx.pbar.set_description(self.description(losses, eval_result))
+                    ctx.progress.log(ctx.logger_run, steps)
+                    if next_step is not end:
+                        env_state, obs = self.env.begin_compiled_steps(self.memory_device)
+                        compiled_steps = True
+        finally:
+            # The next run continues from here, also after an interruption.
+            if compiled_steps:
+                self.env.end_compiled_steps(env_state, obs)
+            self._keep_episodes(
+                episode_state if leftover_episodes is None else leftover_episodes.state
+            )
 
     def learn_VectorizedEnv(self, ctx):
         if (
@@ -844,6 +857,7 @@ class Actor_Critic_Policy_Gradient_Family:
         device_rollout = self.memory_backend == "gpu" and isinstance(
             next(iter(obs.values())), jax.Array
         )
+        device_state = transitions = None
         if device_rollout:
             # Episode state and the live-transition count stay on device between log downloads.
             device_state, no_transitions = self._device_episode_state()
@@ -853,6 +867,27 @@ class Actor_Critic_Policy_Gradient_Family:
             )
         else:
             episodes = HostEpisodes(self.rollout_tracker.record, self._resume_episodes())
+
+        def track_episodes(steps, obs, result):
+            """Add one vector step to the episodes; return what the buffer stores of it."""
+            nonlocal device_state, transitions
+            _, rewards, terminateds, truncateds, infos = result
+            autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
+            if device_rollout:
+                device_state, transitions, rewards, flags, completed = _device_rollout_step(
+                    device_state, transitions, rewards, terminateds, truncateds, autoreset
+                )
+                reports.add(steps, completed)
+                return obs, rewards, flags
+            if isinstance(rewards, jax.Array):
+                # A device simulator's step leaves the device here, in one explicit download.
+                obs, rewards, terminateds, truncateds, autoreset = jax.device_get(
+                    (obs, rewards, terminateds, truncateds, autoreset)
+                )
+            active = episodes.step(steps, rewards, terminateds, truncateds, autoreset)
+            ctx.progress.env_steps += int(active.sum())
+            return obs, rewards, encode_transition_flags(terminateds, truncateds, active)
+
         self.lossque = deque(maxlen=10)
         eval_result = None
         # Workers that ended an episode last step emit an autoreset dummy step
@@ -866,92 +901,85 @@ class Actor_Critic_Policy_Gradient_Family:
         # the next send until train_step finishes so the new rollout cannot start
         # with an action sampled from the previous policy. Pair each step with its
         # successor so the final iteration does not leave an env result pending.
-        obs = self._rollout_observation(obs)
-        actions, step_actions, old_policy = self.sample_actions(obs, device_rollout)
         end = object()
         first = True
         steps = 0
         last_log_step = 0
-        for steps, next_step in pairwise(chain(ctx.pbar, (end,))):
-            if first:
-                self.env.step(step_actions)
-                first = False
-            _, rewards, terminateds, truncateds, infos = self.env.get_result()
-            log_due = steps - last_log_step >= ctx.log_interval
-            log_environment_metrics(
-                self.env,
-                ctx.logger_run,
-                steps,
-                flush=log_due,
-            )
-            if log_due:
-                last_log_step = steps
-            train_due = (steps + self.worker_size) % (self.batch_size * self.worker_size) == 0
-            if train_due or next_step is not end:
-                # One upload serves the next action, its row, and the end of this rollout.
-                action_observation = self._rollout_observation(self.env.current_obs())
-
-            if not train_due and next_step is not end:
-                # Keep the async overlap except when train_step changes the policy.
-                next_actions, next_step_actions, next_old_policy = self.sample_actions(
-                    action_observation, device_rollout
+        result = None  # Received, but not part of the episodes yet.
+        in_flight = False
+        try:
+            obs = self._rollout_observation(obs)
+            actions, step_actions, old_policy = self.sample_actions(obs, device_rollout)
+            for steps, next_step in pairwise(chain(ctx.pbar, (end,))):
+                if first:
+                    self.env.step(step_actions)
+                    first = False
+                in_flight = False
+                result = self.env.get_result()
+                log_due = steps - last_log_step >= ctx.log_interval
+                log_environment_metrics(
+                    self.env,
+                    ctx.logger_run,
+                    steps,
+                    flush=log_due,
                 )
-                self.env.step(next_step_actions)
+                if log_due:
+                    last_log_step = steps
+                train_due = (steps + self.worker_size) % (self.batch_size * self.worker_size) == 0
+                if train_due or next_step is not end:
+                    # One upload serves the next action, its row, and the end of this rollout.
+                    action_observation = self._rollout_observation(self.env.current_obs())
 
-            if device_rollout:
-                device_state, transitions, rewards, flags, completed = _device_rollout_step(
-                    device_state,
-                    transitions,
-                    rewards,
-                    terminateds,
-                    truncateds,
-                    vector_autoreset_mask(self.env, terminateds, truncateds, infos),
-                )
-                self.buffer.add(obs, actions, rewards, flags=flags, old_policy=old_policy)
-                reports.add(steps, completed)
-                if log_due or next_step is end:
-                    # Episode stats are only read when logging: one download.
-                    ctx.progress.env_steps += int(reports.flush(transitions))
-                    transitions = no_transitions
-            else:
-                autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
-                if isinstance(rewards, jax.Array):
-                    # A device simulator's step leaves the device here, in one explicit download.
-                    obs, rewards, terminateds, truncateds, autoreset = jax.device_get(
-                        (obs, rewards, terminateds, truncateds, autoreset)
-                    )
-                active = episodes.step(steps, rewards, terminateds, truncateds, autoreset)
-                ctx.progress.env_steps += int(active.sum())
-                flags = encode_transition_flags(terminateds, truncateds, active)
-                self.buffer.add(obs, actions, rewards, flags=flags, old_policy=old_policy)
-
-            if train_due:
-                self.buffer.finish(action_observation)
-                loss = self.train_step(
-                    steps, logger_run=ctx.logger_run, log_interval=ctx.log_interval
-                )
-                ctx.progress.update_steps += self._optimizer_updates_per_train_step()
-                self.lossque.append(loss)
-                if next_step is not end:
+                if not train_due and next_step is not end:
+                    # Keep the async overlap except when train_step changes the policy.
                     next_actions, next_step_actions, next_old_policy = self.sample_actions(
                         action_observation, device_rollout
                     )
                     self.env.step(next_step_actions)
+                    in_flight = True
 
-            if next_step is not end:
-                obs = action_observation
-                actions = next_actions
-                old_policy = next_old_policy
+                obs, rewards, flags = track_episodes(steps, obs, result)
+                result = None
+                self.buffer.add(obs, actions, rewards, flags=flags, old_policy=old_policy)
+                if device_rollout and (log_due or next_step is end):
+                    # Episode stats are only read when logging: one download.
+                    ctx.progress.env_steps += int(reports.flush(transitions))
+                    transitions = no_transitions
 
-            if eval_due(steps, ctx.eval_freq):
-                eval_result = self.eval(ctx, steps)
+                if train_due:
+                    self.buffer.finish(action_observation)
+                    loss = self.train_step(
+                        steps, logger_run=ctx.logger_run, log_interval=ctx.log_interval
+                    )
+                    ctx.progress.update_steps += self._optimizer_updates_per_train_step()
+                    self.lossque.append(loss)
+                    if next_step is not end:
+                        next_actions, next_step_actions, next_old_policy = self.sample_actions(
+                            action_observation, device_rollout
+                        )
+                        self.env.step(next_step_actions)
+                        in_flight = True
 
-            if log_due and len(self.lossque) > 0:
-                losses = self._download_progress(ctx.progress, self.lossque)
-                ctx.pbar.set_description(self.description(losses, eval_result))
-            if log_due:
-                ctx.progress.log(ctx.logger_run, steps)
-        self._keep_episodes(device_state if device_rollout else episodes.state)
+                if next_step is not end:
+                    obs = action_observation
+                    actions = next_actions
+                    old_policy = next_old_policy
+
+                if eval_due(steps, ctx.eval_freq):
+                    eval_result = self.eval(ctx, steps)
+
+                if log_due and len(self.lossque) > 0:
+                    losses = self._download_progress(ctx.progress, self.lossque)
+                    ctx.pbar.set_description(self.description(losses, eval_result))
+                if log_due:
+                    ctx.progress.log(ctx.logger_run, steps)
+        finally:
+            # The next run continues where the environment is now, also after an interruption.
+            if result is not None:
+                track_episodes(steps, {}, result)
+            if in_flight:
+                track_episodes(steps + self.worker_size, {}, self.env.get_result())
+            self._keep_episodes(device_state if device_rollout else episodes.state)
         log_environment_metrics(self.env, ctx.logger_run, steps)
         self._download_progress(ctx.progress)
         ctx.progress.log(ctx.logger_run, steps)

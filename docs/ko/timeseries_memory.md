@@ -130,6 +130,6 @@ values, next_values = evaluate_series_values(
 - **`extract_windows(series, spec, positions, *, filled=None, episode_starts=None)`**: 정수·정수 시퀀스·traced 배열 위치에서 상태를 추출합니다. 윈도우 덧셈 전 `int32`로 확장해 `window = 255`에서도 오버플로가 없으며 저장 dtype을 유지합니다.
 - **`extract_obs_pair(series, spec)`**: 전이 배치를 정적 슬라이스로 `(obses, nxtobses)`로 분해합니다.
 - **`extract_and_normalize(...)` / `extract_and_augment(...)`**: 윈도우를 추출하고 필요 시 `uint8 → float32 / 255.0` 변환 후, 스택이 완성된 상태에서 키별 정규화(`obs_apply`) 또는 증강을 적용합니다.
-- **`evaluate_series_values(value_fn, series, spec, *, episode_starts=None)`**: `(rows, states)`를 단일 배치로 펼쳐 크리틱을 한 번만 호출하고 `(values[:, :-1], values[:, 1:])`를 반환합니다.
+- **`evaluate_series_values(value_fn, series, spec, *, episode_starts=None, batch_size=None)`**: `(rows, states)`를 단일 배치로 펼쳐 크리틱을 한 번만 호출하고 `(values[:, :-1], values[:, 1:])`를 반환합니다. `batch_size`를 지정하면 크리틱이 상태를 그 수만큼씩 나눠 읽으므로 `uint8` 롤아웃 전체가 한꺼번에 `float32`로 변환되지 않습니다.
 - **`pack_endpoints(obses, nxtobses)` / `ensure_series_batch(data, spec)`**: 레거시 쌍 배치 과도기 호환 헬퍼입니다(#218에서 이관 완료 후 제거 예정).
 - **`SeriesReplay` (`core/replay_protocol.py`)**: `series_spec(*, sequence_length=None)`과 `sample_series(...)` 프로토콜입니다. `replay_memory/replay_factory.py`는 `ferrb 0.2.0`만 투명하게 어댑팅하며 네이티브 `SeriesReplay`(`ferrb >= 0.3.0`, `FlashbaxReplayBuffer`)는 래핑 없이 그대로 반환합니다.
