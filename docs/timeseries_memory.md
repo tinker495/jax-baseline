@@ -4,7 +4,7 @@
 
 This guide explains why `jax-baseline` represents replay batches and rollouts as a single observation time series (`obs_series`) paired with a static descriptor (`SeriesSpec`), what benefits it unlocks, and how to use [`src/jaxbl/core/timeseries.py`](../src/jaxbl/core/timeseries.py).
 
-> **Note on rollout status:** This document describes the contract implemented in `src/jaxbl/core/timeseries.py` and `SeriesReplay` (#208). Consumer migrations across off-policy, on-policy, IMPALA, APE-X, and `ferrb v0.3.0` are tracked in backlog epic [#207](https://github.com/tinker495/jax-baseline/issues/207).
+> Off-policy, on-policy, IMPALA, and APE-X learners all consume `obs_series` with a static `SeriesSpec`. The migration is documented in [#207](https://github.com/tinker495/jax-baseline/issues/207).
 
 ______________________________________________________________________
 
@@ -133,5 +133,5 @@ values, next_values = evaluate_series_values(
 - **`extract_obs_pair(series, spec)`**: Static-slice `(obses, nxtobses)` extraction for transitions.
 - **`extract_and_normalize(...)` / `extract_and_augment(...)`**: Extracts windows, converts `uint8 → float32 / 255.0` (optional), then applies per-key normalization (`obs_apply`) or augmentation *after* stacking.
 - **`evaluate_series_values(value_fn, series, spec, *, episode_starts=None, batch_size=None, valid=None)`**: Flattens `(rows, states)` into one batched critic call and returns `(values[:, :-1], values[:, 1:])`. With `batch_size`, the critic reads that many states at a time, so a `uint8` rollout is never `float32` as a whole. The optional `valid` mask clears invalid states after stacking.
-- **`pack_endpoints(obses, nxtobses)` / `ensure_series_batch(data, spec)`**: Transitional helpers for legacy pair batches (removed in #218 once migration completes).
-- **`SeriesReplay` (`core/replay_protocol.py`)**: Protocol requiring `series_spec(*, sequence_length=None)` and `sample_series(...)`. In `replay_memory/replay_factory.py`, `ferrb 0.2.0` buffers are adapted transparently while native `SeriesReplay` buffers (`ferrb >= 0.3.0`, `FlashbaxReplayBuffer`) pass through unwrapped.
+- `EpochBuffer.add` stores the current observation at each step. Supply the final observation once with `finish(final_obs)`, then consume the rollout with `get_series()`. The compiled rollout produces the same layout.
+- Both `ferrb >= 0.3.0` and `FlashbaxReplayBuffer` implement the `SeriesReplay` protocol directly. Use `series_spec()` and `sample_series(...)` for transitions. For sequences, pass the same `sequence_length` to both methods. Device learners call `DeviceSeriesReplay._sample_series` inside the compiled update.

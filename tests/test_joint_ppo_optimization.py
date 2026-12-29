@@ -79,8 +79,7 @@ def rollout(agent, valid=True, old_mean=0.01):
     terminal = np.ones((1, n), bool)
     return jax.device_put(
         dict(
-            obses=obs,
-            nxtobses=obs,
+            obs_series=jax.tree.map(lambda x: np.concatenate((x, x[:, -1:]), axis=1), obs),
             actions=actions,
             rewards=np.full((1, n), 2, np.float32),
             flags=encode_transition_flags(terminal, ~terminal, valid),
@@ -115,9 +114,8 @@ def close(actual, expected, atol=1e-6):
 
 def reference(agent, batch):
     """Differentiate the two terms independently at the rollout parameters."""
-    obs, actions, (old_logp, _) = jax.tree.map(
-        lambda x: x[0], (batch["obses"], batch["actions"], batch["old_policy"])
-    )
+    obs = jax.tree.map(lambda x: x[0, :-1], batch["obs_series"])
+    actions, (old_logp, _) = jax.tree.map(lambda x: x[0], (batch["actions"], batch["old_policy"]))
     target = batch["rewards"].T
     actor, critic = agent.actor_params, agent.critic_params
     baseline = agent.critic(critic, actor, None, obs)
@@ -231,7 +229,7 @@ def test_schedules_and_empty_updates(monkeypatch, algo, adaptive):
     agent = learner(monkeypatch, algo, joint_optimization=True, **schedule)
     batch = rollout(agent, old_mean=2)
     empty = rollout(agent, valid=False)
-    monkeypatch.setattr(agent.buffer, "get_buffer", lambda: batch)
+    monkeypatch.setattr(agent.buffer, "get_series", lambda: batch)
     with jax.transfer_guard("disallow"):
         agent.prepare_run(4 * agent.batch_size)
         agent.train_step(1)

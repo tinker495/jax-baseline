@@ -50,8 +50,6 @@ class Q_Network_Family:
 
     # A chunk of a host replay arrives as (chunk, batch, ...) unless the learner slices a flat chunk itself.
     flat_chunks = False
-    # Self-prediction overrides get_memory_setup and still consumes whole sequences.
-    _series_spec = None
     # IQN/FQF/SPR consume a PRNG key in every forward pass; the others only with param noise.
     _uses_rng = False
     # Every update runs the same program, whatever its position in the schedule.

@@ -71,13 +71,23 @@ class Builder:
 
 
 def transitions(rng, rows):
+    obs = rng.normal(size=(rows, 3)).astype(np.float32)
     return {
-        "obses": {"unified_obs": rng.normal(size=(rows, 3)).astype(np.float32)},
         "actions": rng.uniform(-1, 1, (rows, 2)).astype(np.float32),
         "rewards": rng.normal(size=(rows, 1)).astype(np.float32),
-        "nxtobses": {"unified_obs": rng.normal(size=(rows, 3)).astype(np.float32)},
+        "obs_series": {
+            "unified_obs": np.stack((obs, rng.normal(size=(rows, 3)).astype(np.float32)), axis=1)
+        },
         "terminateds": (rng.random((rows, 1)) < 0.2).astype(np.float32),
     }
+
+
+def update_inputs(batch):
+    """The pure algorithm update takes each endpoint separately."""
+    series = batch.pop("obs_series")
+    batch["obses"] = jax.tree.map(lambda x: x[:, 0], series)
+    batch["nxtobses"] = jax.tree.map(lambda x: x[:, 1], series)
+    return batch
 
 
 class ScriptedReplay:
@@ -94,7 +104,10 @@ class ScriptedReplay:
     def add(self, *_, **__):
         pass
 
-    def sample(self, rows, *_):
+    def series_spec(self):
+        return {"unified_obs": (1, 1)}
+
+    def sample_series(self, rows, *_):
         data = transitions(self.rng, rows)
         if self.prioritized:
             data["weights"] = self.rng.uniform(0.1, 1, (rows, 1)).astype(np.float32)
@@ -109,7 +122,7 @@ class ScriptedReplay:
 def device_replay(need):
     """The GPU replay, stored on the CPU backend."""
     replay = FlashbaxReplayBuffer(replace(need, device=CPU, memory_backend="gpu"))
-    rows = transitions(np.random.default_rng(0), 64)
+    rows = update_inputs(transitions(np.random.default_rng(0), 64))
     for row in range(64):
         obs, action, reward, next_obs, terminated = (
             jax.tree.map(lambda value, row=row: value[row : row + 1], rows[name])
@@ -334,6 +347,7 @@ def test_pulses_equal_sequential_updates(name, pulses):
         agent.train_step(index, updates)
     rows = jax.tree.map(lambda *values: np.concatenate(values), *agent.replay_buffer.samples)
     rows.pop("indexes", None)
+    rows = update_inputs(rows)
     for step in range(1, 5):
         batch = jax.tree.map(
             lambda value, step=step: value[(step - 1) * BATCH : step * BATCH], rows
@@ -528,11 +542,11 @@ def test_pulse_records_normalizes_and_trains_in_order(name, options, replay):
     period, offset = agent._actor_schedule
     for step in range(1, 5):
         if replay is device_replay:
-            replay_key, data = buffer._sample(state, replay_key, BATCH, 0.4)
+            replay_key, data = buffer._sample_series(state, replay_key, BATCH, 0.4)
         else:
             [sample] = buffer.samples
             data = jax.tree.map(lambda v, step=step: v[(step - 1) * BATCH : step * BATCH], sample)
-        batch = {field: value for field, value in data.items() if field != "indexes"}
+        batch = update_inputs({field: value for field, value in data.items() if field != "indexes"})
         if "weights" in batch:
             batch["weights"] = batch["weights"] / batch["weights"].max()
         if agent.obs_rms_norm:

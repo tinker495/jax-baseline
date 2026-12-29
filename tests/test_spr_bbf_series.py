@@ -13,14 +13,20 @@ same frames, so that an update must not tell them apart.
 import inspect
 from importlib import import_module
 from itertools import pairwise
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from test_offpolicy_hotpath import CPU, MLP, assert_close, assert_same
-from test_offpolicy_series import Builder, device_replay, fill_agent, q_agent
+from test_offpolicy_series import (
+    Builder,
+    device_replay,
+    fill_agent,
+    no_legacy_sample,
+    q_agent,
+)
 
 from experiments.optimizers import make_optimizer_factory
 from jaxbl.BBF.bbf import BBF
@@ -320,9 +326,7 @@ def test_real_replays_train_without_late_compiles(name, factory, caplog):
         agent = make_agent(name, factory, n_step=10, memory_backend=backend)
     fill_agent(agent)
     assert agent._series_spec == STACKED
-    legacy = Mock(side_effect=AssertionError("legacy sample"))
-    methods = ("sample", "_sample", "peek") if on_device else ("sample",)
-    with patch.multiple(agent.replay_buffer, **dict.fromkeys(methods, legacy)):
+    with no_legacy_sample(agent):
         agent.train_step(1, 2, Log(), 1)
         log = Log()
         with jax.log_compiles(), jax.transfer_guard("disallow"):
@@ -355,8 +359,9 @@ def test_replay_without_series_is_rejected():
         def sample(self, *_):
             raise AssertionError("legacy sample")
 
-    assert transition_spec(PairReplay(), sequence_length=5) is None
-    with pytest.raises(TypeError, match="SPR requires a replay that implements SeriesReplay"):
+    with pytest.raises(TypeError, match="SeriesReplay"):
+        transition_spec(PairReplay(), sequence_length=5)
+    with pytest.raises(TypeError, match="SeriesReplay"):
         make_agent("SPR", lambda need: PairReplay())
 
 

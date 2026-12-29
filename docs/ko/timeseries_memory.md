@@ -4,7 +4,7 @@
 
 이 문서는 `jax-baseline`이 리플레이 배치와 롤아웃을 기존의 분리된 `(obses, nxtobses)` 쌍 대신 **단일 관측 시계열** `obs_series`와 **정적 디스크립터** `SeriesSpec`으로 통일한 이유, 얻는 이점, 정량적 개선 폭, 그리고 [`src/jaxbl/core/timeseries.py`](../../src/jaxbl/core/timeseries.py) 사용법을 안내합니다.
 
-> **적용 현황 안내:** 이 문서는 `src/jaxbl/core/timeseries.py`와 `SeriesReplay`(#208)에 구현된 공통 규약을 설명합니다. 오프폴리시·온폴리시·IMPALA·APE-X·`ferrb v0.3.0` 전반의 단계별 전환은 백로그 에픽 [#207](https://github.com/tinker495/jax-baseline/issues/207)에서 추적합니다.
+> 오프폴리시·온폴리시·IMPALA·APE-X 학습기는 모두 `obs_series`와 정적 `SeriesSpec`을 사용합니다. 전환 과정은 [#207](https://github.com/tinker495/jax-baseline/issues/207)에 기록되어 있습니다.
 
 ______________________________________________________________________
 
@@ -133,5 +133,5 @@ values, next_values = evaluate_series_values(
 - **`extract_obs_pair(series, spec)`**: 전이 배치를 정적 슬라이스로 `(obses, nxtobses)`로 분해합니다.
 - **`extract_and_normalize(...)` / `extract_and_augment(...)`**: 윈도우를 추출하고 필요 시 `uint8 → float32 / 255.0` 변환 후, 스택이 완성된 상태에서 키별 정규화(`obs_apply`) 또는 증강을 적용합니다.
 - **`evaluate_series_values(value_fn, series, spec, *, episode_starts=None, batch_size=None, valid=None)`**: `(rows, states)`를 단일 배치로 펼쳐 크리틱을 한 번만 호출하고 `(values[:, :-1], values[:, 1:])`를 반환합니다. `batch_size`를 지정하면 크리틱이 상태를 그 수만큼씩 나눠 읽으므로 `uint8` 롤아웃 전체가 한꺼번에 `float32`로 변환되지 않습니다. 선택적 `valid` 마스크는 스택을 복원한 뒤 유효하지 않은 상태를 0으로 채웁니다.
-- **`pack_endpoints(obses, nxtobses)` / `ensure_series_batch(data, spec)`**: 레거시 쌍 배치 과도기 호환 헬퍼입니다(#218에서 이관 완료 후 제거 예정).
-- **`SeriesReplay` (`core/replay_protocol.py`)**: `series_spec(*, sequence_length=None)`과 `sample_series(...)` 프로토콜입니다. `replay_memory/replay_factory.py`는 `ferrb 0.2.0`만 투명하게 어댑팅하며 네이티브 `SeriesReplay`(`ferrb >= 0.3.0`, `FlashbaxReplayBuffer`)는 래핑 없이 그대로 반환합니다.
+- `EpochBuffer.add`는 매 스텝 현재 관측을 저장합니다. `finish(final_obs)`로 마지막 관측을 한 번 전달한 뒤 `get_series()`로 롤아웃을 가져옵니다. 컴파일된 롤아웃도 같은 형식을 사용합니다.
+- `ferrb >= 0.3.0`과 `FlashbaxReplayBuffer`는 모두 `SeriesReplay` 규약을 직접 구현합니다. 전이에는 `series_spec()`과 `sample_series(...)`를 사용합니다. 시퀀스에는 두 메서드에 동일한 `sequence_length`를 전달합니다. 디바이스 리플레이를 사용하는 학습기는 컴파일된 업데이트 안에서 `DeviceSeriesReplay._sample_series`를 호출합니다.

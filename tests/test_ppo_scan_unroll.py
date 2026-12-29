@@ -57,10 +57,9 @@ def _inputs(agent):
         agent.actor_params, {"unified_obs": obs[:-1]}, agent._action_key
     )
     rollout = (
-        {"unified_obs": obs[None, :-1]},
+        {"unified_obs": obs[None]},
         actions[None],
         rng.standard_normal((1, size), dtype=np.float32),
-        {"unified_obs": obs[None, 1:]},
         encode_transition_flags(*np.zeros((2, 1, size), dtype=bool), True),
         jax.tree.map(lambda x: x[None], policy),
     )

@@ -1,6 +1,6 @@
 """Regression coverage for #210. Author: ksjung (tinker495).
 
-The legacy replay and sequential algorithm updates specify the samples and training results.
+The recorded transitions and sequential algorithm updates specify the samples and training results.
 The series layout, gather count and scan dtypes come from the contract in #207.
 """
 
@@ -22,6 +22,7 @@ from test_offpolicy_hotpath import (
     assert_close,
     assert_same,
     make_agent,
+    update_inputs,
 )
 
 from experiments.optimizers import make_optimizer_factory
@@ -84,32 +85,45 @@ def fill_ring(replay):
 # returns and exact terminal observations even when the sampled window wraps around.
 @pytest.mark.parametrize("prioritized", [False, True])
 @pytest.mark.parametrize("n_step", [1, 3])
-def test_series_matches_legacy_draw(n_step, prioritized):
+def test_series_matches_recorded_transitions(n_step, prioritized):
     replay = ring(n_step, prioritized)
     fill_ring(replay)
     assert isinstance(replay, SeriesReplay)
     spec = SeriesSpec.from_mapping(replay.series_spec())
     assert dict(spec) == {"policy": LeafView(), "pixels": LeafView()}
     sample = jax.jit(replay._sample_series, static_argnums=(2, 3))
+    draw = jax.jit(replay._draw_rows, static_argnums=(2, 3))
     with jax.transfer_guard("disallow"):
-        key, legacy = replay._sample_compiled(replay.state, replay._key, 128, 0.7)
+        key, rows, info = draw(replay.state, replay._key, 128, 0.7)
         series_key, data = sample(replay.state, replay._key, 128, 0.7)
     assert_same(series_key, key)
-    series = data.pop("obs_series")
+    series = data["obs_series"]
     assert series["pixels"].shape == (128, 2, 3, 4, 1)
     assert series["pixels"].dtype == jnp.uint8
-    data["obses"], data["nxtobses"] = extract_obs_pair(series, spec)
-    assert_same(data, legacy)
-    # A truncated endpoint is exact even though the learner will bootstrap from it.
-    successors = np.asarray(series["pixels"][:, 1, 0, 0, 0])
-    assert np.any((successors >= 100) & (np.asarray(data["terminateds"][:, 0]) == 0))
+    # Row t % capacity contains the latest step t written to that slot.
+    starts = 23 - (23 - np.asarray(rows)) % replay._times
+    ends = starts.copy()
+    for _ in range(n_step - 1):
+        ends += ~np.isin(ends % 5, [1, 4])
+    successors = ends + np.where(np.isin(ends % 5, [1, 4]), 100, 1)
+    for states, times in zip(extract_obs_pair(series, spec), (starts, successors)):
+        expected = jax.tree.map(lambda *x: np.concatenate(x), *map(ring_obs, times))
+        assert_same(states, expected)
+    steps = np.arange(n_step)
+    rewards = np.where(steps <= (ends - starts)[:, None], starts[:, None] + steps, 0)
+    expected = jnp.sum(jnp.asarray(rewards, jnp.float32) * 0.99 ** jnp.arange(n_step), axis=1)
     assert_same(
-        replay.sample_series(128, 0.7),
+        {k: v for k, v in data.items() if k != "obs_series"},
         {
-            "obs_series": series,
-            **{k: v for k, v in legacy.items() if k not in ("obses", "nxtobses")},
+            **info,
+            "actions": starts[:, None],
+            "rewards": expected[:, None],
+            "terminateds": (ends % 5 == 4)[:, None],
         },
     )
+    # A truncated endpoint is exact even though the learner will bootstrap from it.
+    assert np.any((successors >= 100) & (np.asarray(data["terminateds"][:, 0]) == 0))
+    assert_same(replay.sample_series(128, 0.7), data)
     assert_same(replay._key, key)
 
 
@@ -119,8 +133,9 @@ def test_series_matches_legacy_draw(n_step, prioritized):
 def test_series_sequences_and_uniform_override(prioritized):
     replay = ring(5, prioritized, prediction_depth=5)
     fill_ring(replay)
-    expected = replay.peek(32)
-    expected["obs_series"] = expected.pop("obses")
+    _, expected = replay._sample_series_compiled(
+        replay.state, replay._key, 32, 0.4, sequence_length=5
+    )
     assert replay.series_spec(sequence_length=5) == {"policy": (1, None), "pixels": (1, None)}
     assert_same(replay.sample_series(32, sequence_length=5), expected)
     batch = replay.sample_series(32, uniform=True, sequence_length=3)
@@ -276,8 +291,10 @@ def no_legacy_sample(agent):
     """Training inside may draw series only, and must draw some."""
     replay = agent.replay_buffer
     if isinstance(replay, DeviceSeriesReplay):
-        with patch.object(replay, "_sample", side_effect=AssertionError("legacy sample")):
-            yield
+        assert not any(hasattr(replay, name) for name in ("sample", "_sample", "peek"))
+        key = np.asarray(replay._key)
+        yield
+        assert not np.array_equal(key, replay._key)
         return
     spy = SeriesOnly(replay)
     with patch.object(agent, "replay_buffer", spy):
@@ -297,8 +314,8 @@ def test_dqn_trains_on_series(factory):
         key = replay._key
         batches = []
         for _ in range(2):
-            key, batch = replay._sample_compiled(replay.state, key, BATCH, 0.4)
-            batches.append(batch)
+            key, batch = replay._sample_series_compiled(replay.state, key, BATCH, 0.4)
+            batches.append(update_inputs(batch))
     else:
         reference = q_agent(factory)
         fill_agent(reference)
@@ -419,20 +436,24 @@ def test_compressed_frames_enter_the_scan_unchanged(cls, shift):
     [frames] = [v.aval for v in scan.invars if v.aval.ndim >= 6]
     assert frames.dtype == jnp.uint8
     assert frames.shape == ((2, 2) if cls is DQN else (2, 1, 2)) + (4 + shift, 36, 36, 1)
-    legacy = dict(data)
-    pixels = legacy.pop("obs_series")["unified_obs"]
-    for name, start in (("obses", 0), ("nxtobses", shift)):
-        legacy[name] = {"unified_obs": np.concatenate([pixels[:, start + i] for i in range(4)], -1)}
-    compiled = jax.jit(run)
-    expected = compiled(legacy)
-    assert_close(compiled(data), expected)
-    if cls is DQN:
-        # Negative controls: the current state and (for disjoint stacks) the overlapping
-        # successor must both be distinguishable at the parity assertion's tolerance.
-        for start in (0,) if shift == 1 else (0, 1):
-            wrong = np.concatenate([pixels[:, start + i] for i in range(4)], -1)
-            changed = compiled({**legacy, "nxtobses": {"unified_obs": wrong}})
-            assert not np.isclose(expected[-1][1], changed[-1][1], rtol=1e-4, atol=1e-6)
+    pixels = data["obs_series"]["unified_obs"]
+
+    def stack(start):
+        return np.concatenate([pixels[:, start + i] for i in range(4)], -1)
+
+    def whole(start):
+        return {**data, "obs_series": {"unified_obs": np.stack((stack(0), stack(start)), axis=1)}}
+
+    actual = jax.jit(run)(data)
+    with patch.object(agent, "_series_spec", SeriesSpec.from_mapping({"unified_obs": (1, 1)})):
+        compiled = jax.jit(lambda batch: run(batch))
+        expected = compiled(whole(shift))
+        assert_close(actual, expected)
+        if cls is DQN:
+            # Negative controls: a repeated state and an incorrectly overlapping successor.
+            for start in (0,) if shift == 1 else (0, 1):
+                changed = compiled(whole(start))
+                assert not np.isclose(expected[-1][1], changed[-1][1], rtol=1e-4, atol=1e-6)
 
 
 # Author: ksjung (tinker495). Until #214 the two self-prediction learners must receive

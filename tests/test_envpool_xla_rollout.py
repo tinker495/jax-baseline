@@ -287,7 +287,7 @@ def run_loop(agent, slots, *, log_interval=ROLLOUT, eval_freq=None):
     train_step = agent.train_step
 
     def spy(steps, logger_run=None, log_interval=None, batch=None):
-        batch = agent.buffer.get_buffer() if batch is None else batch
+        batch = agent.buffer.get_series() if batch is None else batch
         batches.append(batch)
         return train_step(steps, logger_run, log_interval, batch=batch)
 
@@ -376,20 +376,19 @@ def test_compiled_rollouts_train_like_the_step_by_step_loop(algo, env_id, limit,
     if env_id == BREAKOUT:
         assert (terminal & valid).any()
     for batch, reference in zip(batches, expected, strict=True):
-        shared = reference.keys() - {"obses", "nxtobses"}
         stored = {"obs_series", "episode_starts"} if env_id == BREAKOUT else {"obs_series"}
-        assert batch.keys() == shared | stored
-        assert_close({k: batch[k] for k in shared}, {k: reference[k] for k in shared})
+        assert batch.keys() == reference.keys() and stored <= batch.keys()
+        assert_close(batch, reference)
+        expected_states = rollout_states(twin, reference)
         for name, value in rollout_states(agent, batch).items():
-            assert value.dtype == reference["obses"][name].dtype
-            assert_identical(value[:, :-1], reference["obses"][name])
-            assert_identical(value[:, 1:], reference["nxtobses"][name])
+            assert value.dtype == expected_states[name].dtype
+            assert_identical(value[:, :-1], expected_states[name][:, :-1])
+            assert_identical(value[:, 1:], expected_states[name][:, 1:])
         assert_identical(batch["flags"], reference["flags"])
 
     # The values of the first rollout belong to the initial parameters.
-    values, next_values = (
-        values_of(agent, initial, expected[0][name]) for name in ("obses", "nxtobses")
-    )
+    first = values_of(agent, initial, rollout_states(twin, expected[0]))
+    values, next_values = first[:, :-1], first[:, 1:]
     if algo != "A2C":
         out = agent._preprocess(initial[0], initial[1], None, **batches[0])
         targets = reference_targets(algo, expected[0], values, next_values)
@@ -697,9 +696,18 @@ def test_an_explicit_cpu_memory_backend_steps_from_the_host(backend, compiled, m
         monkeypatch.setattr(base_class, "EpochBuffer", lambda *_, **__: None)
     agent = make_agent("PPO", "CartPole-v1", memory_backend=backend)
     assert agent.memory_backend == ("gpu" if backend == "gpu" else "cpu")
+    # Both loops emit series. Only the compiled loop invokes _compiled_rollout.
+    calls = []
+    rollout = agent._compiled_rollout
+
+    def record(*args):
+        calls.append(True)
+        return rollout(*args)
+
+    monkeypatch.setattr(agent, "_compiled_rollout", record)
     batches, _, progress = run_loop(agent, 2 * ROLLOUT)
-    # The step-by-step loop of this file reads its buffer as pairs.
-    assert ["obs_series" in batch for batch in batches] == [compiled] * 2
+    assert len(batches) == 2 and all("obs_series" in batch for batch in batches)
+    assert len(calls) == (2 if compiled else 0)
     assert progress.update_steps == agent.actor_opt_state.count == 8
 
 

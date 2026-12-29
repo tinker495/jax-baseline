@@ -352,34 +352,3 @@ def evaluate_series_values(
         values = _map_batches(value_fn, obses, batch_size)
     values = values.reshape(-1, states, *values.shape[1:])
     return values[:, :-1], values[:, 1:]
-
-
-def pack_endpoints(obses: Observation, nxtobses: Observation) -> Observation:
-    """Series of whole states and their successors, to be read with ``LeafView(1, 1)``.
-
-    NumPy arrays stay on the host.
-    """
-    return {
-        key: (np if isinstance(value, np.ndarray) else jnp).stack((value, nxtobses[key]), axis=1)
-        for key, value in obses.items()
-    }
-
-
-def ensure_series_batch(data: dict[str, Any], spec: SeriesSpec) -> dict[str, Any]:
-    """``data`` with its observations as ``obs_series``.
-
-    Accepts batches that have it already, ``(obses, nxtobses)`` transitions, and sequences that
-    hold all their states in ``obses``. The last two consist of whole states, so ``spec`` must read
-    them with a window of one.
-    """
-    if "obs_series" in data:
-        return data
-    transitions = "nxtobses" in data
-    view = LeafView(1, 1 if transitions else None)
-    if any(spec[key] != view for key in data["obses"]):
-        raise ValueError(f"A batch of whole states must be read with {view}, got {spec}")
-    batch = {name: value for name, value in data.items() if name not in ("obses", "nxtobses")}
-    batch["obs_series"] = (
-        pack_endpoints(data["obses"], data["nxtobses"]) if transitions else data["obses"]
-    )
-    return batch

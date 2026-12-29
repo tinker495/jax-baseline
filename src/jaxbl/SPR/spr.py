@@ -172,8 +172,6 @@ class SPR(Q_Network_Family):
         self._series_spec = transition_spec(
             self.replay_buffer, sequence_length=self._sequence_length
         )
-        if self._series_spec is None:
-            raise TypeError(f"{type(self).__name__} requires a replay that implements SeriesReplay")
 
     def setup_model(self):
         model_builder = self.model_builder_maker(

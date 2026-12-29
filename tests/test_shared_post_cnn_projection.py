@@ -361,9 +361,8 @@ def test_ppo_train_step(monkeypatch):
     for i in range(2):
         obs = {"unified_img": images[i]}
         actions, _, policy = agent.sample_actions(obs, device_env=False)
-        agent.buffer.add(
-            obs, actions, [1.0], {"unified_img": images[i + 1]}, flags, old_policy=policy
-        )
+        agent.buffer.add(obs, actions, [1.0], flags, old_policy=policy)
+    agent.buffer.finish({"unified_img": images[-1]})
     initial = _projection(agent.actor_params)["kernel"]
     logger = Mock()
     loss = agent.train_step(steps=2, logger_run=logger, log_interval=1)
