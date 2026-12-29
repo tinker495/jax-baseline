@@ -5,7 +5,6 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.APE_X.base_class import Ape_X_Family
-from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.losses import QuantileHuberLosses
 from jaxbl.math.param_updates import hard_update
@@ -68,29 +67,13 @@ class APE_X_QRDQN(Ape_X_Family):
         opt_state,
         steps,
         key,
-        obses,
-        actions,
-        rewards,
-        nxtobses,
-        terminateds,
-        weights=1,
-        indexes=None,
+        batch,
+        series_spec,
     ):
-        obses = convert_normalized_obs(obses)
-        nxtobses = convert_normalized_obs(nxtobses)
-        actions = jnp.expand_dims(actions.astype(jnp.int32), axis=2)
-        not_terminateds = 1.0 - terminateds
-        batch_idxes = jnp.arange(self.batch_size).reshape(-1, self.mini_batch_size)
-        obses_batch = jax.tree.map(lambda value: value[batch_idxes], obses)
-        actions_batch = actions[batch_idxes]
-        rewards_batch = rewards[batch_idxes]
-        nxtobses_batch = jax.tree.map(lambda value: value[batch_idxes], nxtobses)
-        not_terminateds_batch = not_terminateds[batch_idxes]
-        weights_batch = weights[batch_idxes]
-
-        def f(carry, data):
+        def f(carry, transitions):
             params, opt_state, key = carry
-            obses, actions, rewards, nxtobses, not_terminateds, weights = data
+            obses, actions, rewards, nxtobses, not_terminateds, weights = transitions
+            actions = jnp.expand_dims(actions.astype(jnp.int32), axis=2)
             key, *subkeys = jax.random.split(key, 3)
             targets = self._target(
                 params,
@@ -111,18 +94,11 @@ class APE_X_QRDQN(Ape_X_Family):
             params = optax.apply_updates(params, updates)
             return (params, opt_state, key), (loss, targets, abs_error)
 
-        (params, opt_state, key), (loss, targets, abs_error) = jax.lax.scan(
+        (params, opt_state, key), (loss, targets, abs_error) = self._scan_minibatches(
             f,
             (params, opt_state, key),
-            (
-                obses_batch,
-                actions_batch,
-                rewards_batch,
-                nxtobses_batch,
-                not_terminateds_batch,
-                weights_batch,
-            ),
-            unroll=SCAN_UNROLL,
+            batch,
+            series_spec,
         )
         target_params = hard_update(params, target_params, steps, self.target_network_update_freq)
         new_priorities = jnp.reshape(abs_error, (-1,))

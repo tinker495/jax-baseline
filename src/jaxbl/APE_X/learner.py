@@ -5,7 +5,7 @@ import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -14,25 +14,45 @@ import optax
 from jaxbl.APE_X.exploration import worker_epsilons
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
 from jaxbl.core.env_info import prepare_actor_env
-from jaxbl.core.env_protocols import ActorEnvAdapter
+from jaxbl.core.env_protocols import ActorEnvAdapter, Observation
 from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
     PriorityNeed,
     ReplayBufferFactory,
+    SeriesReplay,
     require_replay_factory,
 )
 from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
 from jaxbl.core.sebulba import Actor, Policy, VectorStep
 from jaxbl.core.seeding import key_gen, set_global_seeds
+from jaxbl.core.timeseries import (
+    LeafView,
+    SeriesSpec,
+    ensure_series_batch,
+    extract_obs_pair,
+)
+from jaxbl.core.update_schedule import SCAN_UNROLL
+from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.optim import OptimizerFactory, require_optimizer_factory
+
+
+class Transitions(NamedTuple):
+    """What one gradient update reads: whole states, ready for the networks."""
+
+    obses: Observation
+    actions: jax.Array
+    rewards: jax.Array
+    nxtobses: Observation
+    not_terminateds: jax.Array
+    weights: jax.Array
 
 
 class ApexLearner(ABC):
     """What the APE-X families share: environment, replay, update calls and the run itself."""
 
     _run_name: str
-    # One update: `(*state, step, key, **batch) -> (*state, loss, target, priorities)`.
+    # One update: `(*state, step, key, batch, series_spec) -> (*state, loss, target, priorities)`.
     _train_step: Callable[..., tuple]
     # Pytrees one update reads and returns, in `_train_step` argument order.
     _train_state: tuple
@@ -146,6 +166,11 @@ class ApexLearner(ABC):
                 seed=self.seed,
             )
         )
+        self._series_spec = SeriesSpec.from_mapping(
+            self.replay_buffer.series_spec()
+            if isinstance(self.replay_buffer, SeriesReplay)
+            else {key: LeafView() for key in self.observation_space}
+        )
 
     @abstractmethod
     def setup_model(self) -> None:
@@ -167,19 +192,54 @@ class ApexLearner(ABC):
     def load_params(self, path) -> None:
         ...
 
-    def _update(self, state, key, count, batch):
+    def _transitions(self, batch, series_spec) -> Transitions:
+        obses, nxtobses = map(
+            convert_normalized_obs, extract_obs_pair(batch["obs_series"], series_spec)
+        )
+        return Transitions(
+            obses,
+            batch["actions"],
+            batch["rewards"],
+            nxtobses,
+            1.0 - batch["terminateds"],
+            batch["weights"],
+        )
+
+    def _scan_minibatches(self, update, carry, batch, series_spec):
+        """Scan ``update(carry, transitions)`` over the ``batch_num`` minibatches of ``batch``.
+
+        The batch is split in its stored dtype and each iteration converts only its own minibatch,
+        so that uint8 images never exist as float32 for the whole batch at once (#173).
+        """
+        minibatches = jax.tree.map(
+            lambda x: x.reshape(self.batch_num, self.mini_batch_size, *x.shape[1:]), batch
+        )
+        return jax.lax.scan(
+            lambda carry, minibatch: update(carry, self._transitions(minibatch, series_spec)),
+            carry,
+            minibatches,
+            unroll=SCAN_UNROLL,
+        )
+
+    def _update(self, state, key, count, batch, series_spec):
         """One `_train_step` with its PRNG key and update count carried on device.
 
         The step is the progress iteration the learner loop is on: its `gradient_steps`
         updates share it.
         """
         key, subkey = jax.random.split(key)
-        outputs = self._train_step(*state, count // self.gradient_steps, subkey, **batch)
+        outputs = self._train_step(*state, count // self.gradient_steps, subkey, batch, series_spec)
         return outputs[:-3], key, count + 1, outputs[-3:]
+
+    def _sample(self) -> dict[str, Any]:
+        args = self.batch_size, self.prioritized_replay_beta0
+        if isinstance(self.replay_buffer, SeriesReplay):
+            return self.replay_buffer.sample_series(*args)
+        return ensure_series_batch(self.replay_buffer.sample(*args), self._series_spec)
 
     def train_step(self, gradient_steps):
         for _ in range(gradient_steps):
-            data = self.replay_buffer.sample(self.batch_size, self.prioritized_replay_beta0)
+            data = self._sample()
             indexes = data.pop("indexes")
             # Replay boundary: one explicit upload of the batch, one download of priorities.
             (
@@ -188,7 +248,11 @@ class ApexLearner(ABC):
                 self._update_count,
                 (loss, target, priorities),
             ) = self._compiled_update(
-                self._train_state, self._train_key, self._update_count, jax.device_put(data)
+                self._train_state,
+                self._train_key,
+                self._update_count,
+                jax.device_put(data),
+                self._series_spec,
             )
             self.replay_buffer.update_priorities(indexes, jax.device_get(priorities))
         return loss, target
