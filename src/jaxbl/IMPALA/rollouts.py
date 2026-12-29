@@ -19,11 +19,10 @@ _POLL_SECONDS = 0.1
 class ImpalaBatch(NamedTuple):
     """Consecutive transitions of one worker, or a stack of such rollouts."""
 
-    obses: Observation
+    obs_series: Observation
     actions: Any
     mu_log_prob: Any
     rewards: Any
-    nxtobses: Observation
     terminateds: Any
     truncateds: Any
 
@@ -57,19 +56,18 @@ class RolloutQueue:
         def column(shape, dtype=np.float32):
             return np.zeros((num_workers, rollout_size, *shape), dtype)
 
-        def observations():
-            return {
-                key: column(shape, np.uint8 if len(shape) >= 3 else np.float32)
-                for key, shape in observation_space.items()
-            }
-
         # The unfinished rollout of every worker, and how many transitions it has.
         self._open = ImpalaBatch(
-            obses=observations(),
+            obs_series={
+                key: np.zeros(
+                    (num_workers, rollout_size + 1, *shape),
+                    np.uint8 if len(shape) >= 3 else np.float32,
+                )
+                for key, shape in observation_space.items()
+            },
             actions=column(action_shape),
             mu_log_prob=column((1,)),
             rewards=column((1,)),
-            nxtobses=observations(),
             terminateds=column((1,)),
             truncateds=column((1,)),
         )
@@ -87,11 +85,10 @@ class RolloutQueue:
             write,
             self._open,
             ImpalaBatch(
-                obses=step.obs,
+                obs_series=step.obs,
                 actions=step.actions,
                 mu_log_prob=step.log_probs,
                 rewards=step.rewards,
-                nxtobses=step.next_obs,
                 terminateds=step.terminateds,
                 truncateds=step.truncateds,
             ),
@@ -99,6 +96,9 @@ class RolloutQueue:
         self._lengths[workers] += 1
 
         for worker in np.flatnonzero(self._lengths == self._rollout_size):
+            # Interior successors come from the next active step. Only the cutoff needs s_T.
+            for key, series in self._open.obs_series.items():
+                series[worker, -1] = np.reshape(step.next_obs[key][worker], series.shape[2:])
             # The copy leaves the open columns free for the worker's next rollout.
             self._put(jax.tree.map(lambda column: column[worker].copy(), self._open), stopping)
             self._lengths[worker] = 0

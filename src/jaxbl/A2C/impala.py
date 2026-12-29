@@ -12,61 +12,6 @@ class IMPALA(IMPALA_Family):
     _run_name = "IMPALA_AC"
     _learn_log_interval = 10
 
-    def setup_model(self):
-        model_builder = self.model_builder_maker(
-            self.observation_space, self.action_size, self.action_type, self.policy_kwargs
-        )
-        self.actor, self.critic, self.actor_params, self.critic_params = model_builder(
-            next(self.key_seq), print_model=True
-        )
-        self.actor_opt_state = self.optimizer.init(self.actor_params)
-        self.critic_opt_state = self.optimizer.init(self.critic_params)
-
-        self._train_step = jax.jit(self._train_step)
-        self.preprocess = jax.jit(self.preprocess)
-        self._actor_loss = (
-            jax.jit(self._actor_loss_discrete)
-            if self.action_type == "discrete"
-            else jax.jit(self._actor_loss_continuous)
-        )
-
-    def preprocess(
-        self,
-        actor_params,
-        critic_params,
-        key,
-        obses,
-        actions,
-        mu_log_prob,
-        rewards,
-        nxtobses,
-        terminateds,
-        truncateds,
-    ):
-        # Every array starts with (rollout, step).
-        obses = convert_normalized_obs(obses)
-        nxtobses = convert_normalized_obs(nxtobses)
-        value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
-            critic_params, actor_params, key, obses
-        )
-        next_value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
-            critic_params, actor_params, key, nxtobses
-        )
-        pi_prob = jax.vmap(self.get_logprob, in_axes=(0, 0, None))(
-            jax.vmap(self.actor, in_axes=(None, None, 0))(actor_params, key, obses),
-            actions,
-            key,
-        )
-        vs, rho, adv = self._compute_vtrace(
-            pi_prob, mu_log_prob, rewards, terminateds, truncateds, value, next_value
-        )
-        obses = {key: jnp.vstack(value) for key, value in obses.items()}
-        actions = jnp.vstack(actions)
-        vs = jnp.vstack(vs)
-        rho = jnp.vstack(rho)
-        adv = jnp.vstack(adv)
-        return obses, actions, vs, rho, adv
-
     def _train_step(
         self,
         actor_params,
@@ -74,27 +19,26 @@ class IMPALA(IMPALA_Family):
         actor_opt_state,
         critic_opt_state,
         train_key,
-        obses,
+        obs_series,
         actions,
         mu_log_prob,
         rewards,
-        nxtobses,
         terminateds,
         truncateds,
     ):
         train_key, key = jax.random.split(train_key)
-        obses, actions, vs, rho, adv = self.preprocess(
+        obses, actions, vs, _, _, rho, adv = self.preprocess(
             actor_params,
             critic_params,
             key,
-            obses,
+            obs_series,
             actions,
             mu_log_prob,
             rewards,
-            nxtobses,
             terminateds,
             truncateds,
         )
+        obses = convert_normalized_obs(obses)
         (_, (actor_loss, entropy_loss)), actor_grad = jax.value_and_grad(
             self._actor_loss, has_aux=True
         )(actor_params, obses, actions, adv, key)

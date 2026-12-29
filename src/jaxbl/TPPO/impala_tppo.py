@@ -1,11 +1,7 @@
 import jax
 import jax.numpy as jnp
-import optax
 
-from jaxbl.core.update_schedule import SCAN_UNROLL
-from jaxbl.IMPALA.base_class import IMPALA_Family
-from jaxbl.math.jax_utils import convert_normalized_obs
-from jaxbl.math.param_updates import add_shared_critic_grad
+from jaxbl.IMPALA.surrogate_base import MinibatchIMPALA
 from jaxbl.math.policy_math import (
     bounded_policy_ratio,
     categorical_entropy,
@@ -14,7 +10,7 @@ from jaxbl.math.policy_math import (
 )
 
 
-class IMPALA_TPPO(IMPALA_Family):
+class IMPALA_TPPO(MinibatchIMPALA):
     _run_name = "IMPALA_TPPO"
     _learn_log_interval = 10
 
@@ -31,216 +27,22 @@ class IMPALA_TPPO(IMPALA_Family):
         **kwargs,
     ):
         self.mu_ratio = mu_ratio
-        self.minibatch_size = 256
-        self.epoch_num = epoch_num
         self.kl_range = kl_range
         self.kl_coef = kl_coef
-        super().__init__(env_builder, model_builder_maker, num_workers, **kwargs)
-
-    def _optimizer_updates_per_train_step(self):
-        return self.epoch_num * (self.batch_size * self.sample_size // self.minibatch_size)
-
-    def setup_model(self):
-        model_builder = self.model_builder_maker(
-            self.observation_space, self.action_size, self.action_type, self.policy_kwargs
-        )
-        self.actor, self.critic, self.actor_params, self.critic_params = model_builder(
-            next(self.key_seq), print_model=True
-        )
-        self.actor_opt_state = self.optimizer.init(self.actor_params)
-        self.critic_opt_state = self.optimizer.init(self.critic_params)
-
-        self._train_step = jax.jit(self._train_step)
-        self.preprocess = jax.jit(self.preprocess)
-        self._actor_loss = (
-            jax.jit(self._actor_loss_discrete)
-            if self.action_type == "discrete"
-            else jax.jit(self._actor_loss_continuous)
+        super().__init__(
+            env_builder, model_builder_maker, num_workers, epoch_num=epoch_num, **kwargs
         )
 
-    def preprocess(
-        self,
-        actor_params,
-        critic_params,
-        key,
-        obses,
-        actions,
-        mu_log_prob,
-        rewards,
-        nxtobses,
-        terminateds,
-        truncateds,
-    ):
-        # Every array starts with (rollout, step).
-        obses = convert_normalized_obs(obses)
-        nxtobses = convert_normalized_obs(nxtobses)
-        value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
-            critic_params, actor_params, key, obses
-        )
-        next_value = jax.vmap(self.critic, in_axes=(None, None, None, 0))(
-            critic_params, actor_params, key, nxtobses
-        )
-        prob, pi_prob = jax.vmap(self.get_logprob, in_axes=(0, 0, None, None))(
-            jax.vmap(self.actor, in_axes=(None, None, 0))(actor_params, key, obses),
-            actions,
-            key,
-            True,
-        )
-        vs, rho, adv = self._compute_vtrace(
-            pi_prob, mu_log_prob, rewards, terminateds, truncateds, value, next_value
-        )
-        obses = {key: jnp.vstack(value) for key, value in obses.items()}
-        actions = jnp.vstack(actions)
-        vs = jnp.vstack(vs)
+    def _policy_reference(self, prob, mu_log_prob, pi_prob):
+        # The KL penalty needs the entire pre-update distribution for each action.
         if self.action_type == "continuous":
             mu, log_std = prob
             prob = (mu, jnp.broadcast_to(log_std, mu.shape))
-        prob = jax.tree.map(jnp.vstack, prob)
-        pi_prob = jnp.vstack(pi_prob)
-        rho = jnp.vstack(rho)
-        adv = jnp.vstack(adv)
         if self.mu_ratio != 0.0:
-            mu_prob = jnp.vstack(mu_log_prob)
-            out_prob = jnp.logaddexp(
-                jnp.log(self.mu_ratio) + mu_prob, jnp.log(1.0 - self.mu_ratio) + pi_prob
+            pi_prob = jnp.logaddexp(
+                jnp.log(self.mu_ratio) + mu_log_prob, jnp.log(1.0 - self.mu_ratio) + pi_prob
             )
-            return obses, actions, vs, prob, out_prob, rho, adv
-        else:
-            return obses, actions, vs, prob, pi_prob, rho, adv
-
-    def _train_step(
-        self,
-        actor_params,
-        critic_params,
-        actor_opt_state,
-        critic_opt_state,
-        key,
-        obses,
-        actions,
-        mu_log_prob,
-        rewards,
-        nxtobses,
-        terminateds,
-        truncateds,
-    ):
-        obses, actions, vs, old_prob, old_act_prob, rho, adv = self.preprocess(
-            actor_params,
-            critic_params,
-            key,
-            obses,
-            actions,
-            mu_log_prob,
-            rewards,
-            nxtobses,
-            terminateds,
-            truncateds,
-        )
-
-        def i_f(idx, vals):
-            (
-                actor_params,
-                critic_params,
-                actor_opt_state,
-                critic_opt_state,
-                key,
-                critic_loss,
-                actor_loss,
-                entropy_loss,
-            ) = vals
-            use_key, key = jax.random.split(key)
-            batch_idxes = jax.random.permutation(use_key, jnp.arange(vs.shape[0])).reshape(
-                -1, self.minibatch_size
-            )
-            obses_batch = {key: value[batch_idxes] for key, value in obses.items()}
-            actions_batch = actions[batch_idxes]
-            vs_batch = vs[batch_idxes]
-            old_prob_batch = jax.tree.map(lambda p: p[batch_idxes], old_prob)
-            old_act_prob_batch = old_act_prob[batch_idxes]
-            adv_batch = adv[batch_idxes]
-
-            def f(updates, input):
-                actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
-                obs, act, vs, old_prob, old_act_prob, adv = input
-                use_key, key = jax.random.split(key)
-                (_, (actor_loss, entropy_loss)), actor_grad = jax.value_and_grad(
-                    self._actor_loss, has_aux=True
-                )(actor_params, obs, act, old_prob, old_act_prob, adv, use_key)
-                critic_loss, (critic_grad, shared_grad) = jax.value_and_grad(
-                    self._critic_loss, argnums=(0, 1)
-                )(critic_params, actor_params, obs, vs, use_key)
-                actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
-                # IMPALA never logs optimizer norms, so updates skip those reductions.
-                actor_updates, actor_opt_state = self.optimizer.update(
-                    actor_grad, actor_opt_state, params=actor_params, diagnostics=False
-                )
-                critic_updates, critic_opt_state = self.optimizer.update(
-                    critic_grad, critic_opt_state, params=critic_params, diagnostics=False
-                )
-                actor_params = optax.apply_updates(actor_params, actor_updates)
-                critic_params = optax.apply_updates(critic_params, critic_updates)
-                return (actor_params, critic_params, actor_opt_state, critic_opt_state, key), (
-                    critic_loss,
-                    actor_loss,
-                    entropy_loss,
-                )
-
-            updates, losses = jax.lax.scan(
-                f,
-                (actor_params, critic_params, actor_opt_state, critic_opt_state, key),
-                (
-                    obses_batch,
-                    actions_batch,
-                    vs_batch,
-                    old_prob_batch,
-                    old_act_prob_batch,
-                    adv_batch,
-                ),
-                unroll=SCAN_UNROLL,
-            )
-            actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
-            cl, al, el = losses
-            critic_loss += jnp.mean(cl)
-            actor_loss += jnp.mean(al)
-            entropy_loss += jnp.mean(el)
-            return (
-                actor_params,
-                critic_params,
-                actor_opt_state,
-                critic_opt_state,
-                key,
-                critic_loss,
-                actor_loss,
-                entropy_loss,
-            )
-
-        val = jax.lax.fori_loop(
-            0,
-            self.epoch_num,
-            i_f,
-            (actor_params, critic_params, actor_opt_state, critic_opt_state, key, 0.0, 0.0, 0.0),
-        )
-        (
-            actor_params,
-            critic_params,
-            actor_opt_state,
-            critic_opt_state,
-            key,
-            critic_loss,
-            actor_loss,
-            entropy_loss,
-        ) = val
-        return (
-            actor_params,
-            critic_params,
-            actor_opt_state,
-            critic_opt_state,
-            key,
-            critic_loss / self.epoch_num,
-            actor_loss / self.epoch_num,
-            entropy_loss / self.epoch_num,
-            jnp.mean(rho),
-            jnp.mean(vs),
-        )
+        return prob, pi_prob
 
     def _actor_loss_discrete(
         self,
