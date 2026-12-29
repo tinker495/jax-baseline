@@ -6,7 +6,8 @@ and read stacked pairs of states, which hold most frames of a transition twice (
 What: each test names the behavior that it specifies. Expected values come from frame stacks joined
 in plain NumPy, from the definition of an APE-X update as ``batch_num`` successive updates in row
 order, and from a second ferrb replay with the same contents and draws, never from the output of
-the path under test.
+the path under test. Priorities of DQN come from the definition of the TD error, evaluated in NumPy on the
+outputs of the networks.
 """
 
 from __future__ import annotations
@@ -84,10 +85,10 @@ def is_discrete(name):
     return ALGORITHMS[name][1].startswith("qnet")
 
 
-def make_agent(name, space, replay_factory=lambda need: None, **options):
+def make_agent(name, space, replay_factory=lambda need: None, compute_dtype="float32", **options):
     module, builder, small = ALGORITHMS[name]
     discrete = is_discrete(name)
-    network = MLPConfig((LayerConfig(8),))
+    network = MLPConfig((LayerConfig(8),), compute_dtype=compute_dtype)
     roles = ("model",) if discrete else ("actor_model", "critic_model")
     options = {
         "batch_num": 3,
@@ -108,9 +109,9 @@ def make_agent(name, space, replay_factory=lambda need: None, **options):
 
 
 @lru_cache(maxsize=None)
-def image_agent(name):
+def image_agent(name, compute_dtype="float32"):
     """Shared by the tests that only call its compiled update, which has no side effects."""
-    return make_agent(name, IMAGES)
+    return make_agent(name, IMAGES, compute_dtype=compute_dtype)
 
 
 def columns(name, rows, seed=0):
@@ -131,6 +132,19 @@ def columns(name, rows, seed=0):
 def vector_series(rows, seed=1):
     values = np.random.default_rng(seed).normal(size=(rows, 2, *VECTORS[VECTOR]))
     return {VECTOR: values.astype(np.float32)}
+
+
+def states_of(series, spec):
+    """``(obses, nxtobses)``: frames joined oldest first, successors ``next_offset`` later."""
+
+    def join(key, start):
+        window = range(start, start + spec[key][0])
+        return np.concatenate([series[key][:, position] for position in window], axis=-1)
+
+    return (
+        {key: join(key, 0) for key in series},
+        {key: join(key, spec[key][1]) for key in series},
+    )
 
 
 def update(agent, batch, spec, state=None, count=1):
@@ -154,33 +168,95 @@ def assert_same(left, right, compare=np.testing.assert_array_equal):
 # --- The compiled update -----------------------------------------------------------------------
 
 
+def compressed_and_whole(name, agent, next_offset):
+    """Outputs of an update on single frames, and on the states that NumPy joins from them."""
+    rows = agent.batch_size
+    batch = columns(name, rows)
+    frames = np.random.default_rng(next_offset).integers(
+        0, 256, (rows, FRAMES + next_offset, SIDE, SIDE, 1), np.uint8
+    )
+    view = (FRAMES, next_offset)
+    obses, nxtobses = states_of({PIXELS: frames}, {PIXELS: view})
+    whole = np.stack((obses[PIXELS], nxtobses[PIXELS]), axis=1)
+    return (
+        update(agent, {**batch, "obs_series": {PIXELS: frames}}, spec_of(**{PIXELS: view})),
+        update(agent, {**batch, "obs_series": {PIXELS: whole}}, spec_of(**{PIXELS: WHOLE})),
+    )
+
+
 @pytest.mark.parametrize("name", ALGORITHMS)
 def test_compressed_frames_train_exactly_as_whole_states(name):
     """n_step=1 shares three of four frames, n_step=3 stores both states: LeafView(4, 1 or 4)."""
     agent = image_agent(name)
-    rows = agent.batch_size
-    batch = columns(name, rows)
     for next_offset in (1, 4):
-        frames = np.random.default_rng(next_offset).integers(
-            0, 256, (rows, FRAMES + next_offset, SIDE, SIDE, 1), np.uint8
-        )
-        states = [
-            np.concatenate([frames[:, start + i] for i in range(FRAMES)], axis=-1)
-            for start in (0, next_offset)
-        ]
-        compressed = update(
-            agent,
-            {**batch, "obs_series": {PIXELS: frames}},
-            spec_of(**{PIXELS: LeafView(FRAMES, next_offset)}),
-        )
-        whole = update(
-            agent,
-            {**batch, "obs_series": {PIXELS: np.stack(states, axis=1)}},
-            spec_of(**{PIXELS: WHOLE}),
-        )
+        compressed, whole = compressed_and_whole(name, agent, next_offset)
         assert_same(compressed, whole)
         assert all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(compressed))
-        assert compressed[-1].shape == (rows,)
+        assert compressed[-1].shape == (agent.batch_size,)
+
+
+@pytest.mark.parametrize("name", ALGORITHMS)
+def test_bfloat16_networks_train_on_compressed_frames(name):
+    """bfloat16 is for the products inside the networks: training state and priorities stay float32."""
+    agent = image_agent(name, "bfloat16")
+    compressed, whole = compressed_and_whole(name, agent, 1)
+    assert_same(compressed, whole)
+    for leaf in jax.tree.leaves(compressed):
+        assert np.isfinite(leaf).all()
+        assert leaf.dtype != jnp.bfloat16
+    # The option has an effect: the same batch gives other priorities in float32.
+    full, _ = compressed_and_whole(name, image_agent(name), 1)
+    assert not np.array_equal(compressed[-1], full[-1])
+    np.testing.assert_allclose(compressed[-1], full[-1], rtol=0.2, atol=0.2)
+
+
+# Weights that mean the same as a vector with one weight per row.
+SAME_WEIGHTS = {
+    "column": (lambda weights: weights[:, None], lambda weights: weights),
+    "omitted": (lambda weights: None, np.ones_like),
+    "scalar": (lambda weights: np.float32(0.5), lambda weights: np.full_like(weights, 0.5)),
+    "one": (
+        lambda weights: np.full(1, 0.5, np.float32),
+        lambda weights: np.full_like(weights, 0.5),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", ALGORITHMS)
+def test_weights_mean_the_same_in_every_shape(name):
+    agent = make_agent(name, VECTORS)
+    rows, spec = agent.batch_size, spec_of(**{VECTOR: WHOLE})
+    batch = {**columns(name, rows), "obs_series": vector_series(rows)}
+    weights = batch.pop("weights")
+    losses = []
+    for given, per_row in SAME_WEIGHTS.values():
+        given = given(weights)
+        actual = update(agent, batch if given is None else {**batch, "weights": given}, spec)
+        expected = update(agent, {**batch, "weights": per_row(weights)}, spec)
+        assert_same(actual, expected, lambda a, b: np.testing.assert_allclose(a, b, 1e-5, 1e-6))
+        losses.append(float(actual[1]))
+    assert len(set(losses[:3])) == 3  # the loss does depend on the weights
+
+
+@pytest.mark.parametrize("shape", [(12,), (12, 1), (1,), ()])
+def test_ddpg_weights_the_squared_error_of_its_own_row(shape):
+    """Without learning, priorities are the errors of the critic and give the loss by hand."""
+    agent = make_agent("DDPG", VECTORS, learning_rate=0.0)
+    batch = {**columns("DDPG", 12), "obs_series": vector_series(12)}
+    weights = batch["weights"] if 12 in shape else np.full(1, 0.3, np.float32)
+    batch["weights"] = weights.reshape(shape)
+    _, loss, _, priorities = update(agent, batch, spec_of(**{VECTOR: WHOLE}))
+    np.testing.assert_allclose(loss, np.mean(weights * np.square(priorities)), rtol=1e-5)
+
+
+@pytest.mark.parametrize("shape", [(0,), (11,), (12, 2), (1, 12), (12, 1, 1)])
+@pytest.mark.parametrize("name", ["DQN", "IQN", "DDPG"])
+def test_weights_that_do_not_belong_to_the_rows_are_rejected(name, shape):
+    agent = image_agent(name)
+    batch = {**columns(name, 12), "weights": np.ones(shape, np.float32)}
+    batch["obs_series"] = {PIXELS: np.zeros((12, 5, SIDE, SIDE, 1), np.uint8)}
+    with pytest.raises(ValueError, match="weights must be"):
+        update(agent, batch, spec_of(**{PIXELS: (FRAMES, 1)}))
 
 
 @pytest.mark.parametrize("name", SCANNING)
@@ -353,20 +429,44 @@ def uploads(monkeypatch):
     return seen
 
 
-def expected_priorities(agent, batch, spec):
-    """Priorities of the first update of ``agent``, which is still untrained."""
-    _, key = jax.random.split(agent._train_key)
-    outputs = agent._train_step(*agent._train_state, jnp.int32(0), key, batch, spec)
-    return outputs[-1]
+def td_errors(agent, batch, spec):
+    """Priorities of DQN by definition: ``|Q(s, a) - (r + gamma^n * (1 - d) * max Q'(s', .))|``.
+
+    The agent only provides the outputs of its networks on states that NumPy builds. The errors
+    hold for all minibatches of an agent that does not learn.
+    """
+    q, next_q = (
+        np.asarray(
+            agent.get_q(
+                agent.params,
+                {
+                    key: np.float32(state) / (255 if state.dtype == np.uint8 else 1)
+                    for key, state in states.items()
+                },
+            )
+        )
+        for states in states_of(batch["obs_series"], spec)
+    )
+    rows = np.arange(len(q))
+    returns = batch["rewards"][:, 0] + agent.gamma**agent.n_step * (
+        1 - batch["terminateds"][:, 0]
+    ) * next_q.max(axis=1)
+    return np.abs(q[rows, batch["actions"][:, 0].astype(int)] - returns)
+
+
+def assert_priorities(priorities, expected):
+    assert isinstance(priorities, np.ndarray)
+    np.testing.assert_allclose(priorities, expected, rtol=1e-4, atol=1e-5)
 
 
 def test_the_learner_reads_compressed_series_with_the_spec_of_its_replay(uploads):
-    agent = make_agent("DQN", IMAGES, CompressedReplay, prioritized_replay_beta0=0.7)
+    agent = make_agent(
+        "DQN", IMAGES, CompressedReplay, prioritized_replay_beta0=0.7, learning_rate=0.0
+    )
     replay = agent.replay_buffer
     assert isinstance(replay, SeriesReplay)
     assert agent._series_spec == spec_of(**{PIXELS: LeafView(FRAMES, 1)})
     batch = {name: value for name, value in replay.batch.items() if name != "indexes"}
-    expected = expected_priorities(agent, batch, agent._series_spec)
     uploads.clear()
 
     agent.train_step(1)
@@ -377,22 +477,40 @@ def test_the_learner_reads_compressed_series_with_the_spec_of_its_replay(uploads
     assert set(uploaded) == set(batch)
     assert uploaded["obs_series"][PIXELS] is replay.batch["obs_series"][PIXELS]
     indexes, priorities = replay.updated
-    assert indexes is replay.batch["indexes"] and isinstance(priorities, np.ndarray)
-    np.testing.assert_allclose(priorities, expected, rtol=1e-4, atol=1e-6)
+    assert indexes is replay.batch["indexes"]
+    assert_priorities(priorities, td_errors(agent, batch, {PIXELS: (FRAMES, 1)}))
 
 
 def test_a_replay_of_whole_states_is_packed_into_a_series(uploads):
-    agent = make_agent("DQN", VECTORS, PairReplay)
+    agent = make_agent("DQN", VECTORS, PairReplay, learning_rate=0.0)
     assert agent._series_spec == spec_of(**{VECTOR: WHOLE})
     batch = {**columns("DQN", 12), "obs_series": vector_series(12)}
-    expected = expected_priorities(agent, batch, agent._series_spec)
     uploads.clear()
     agent.train_step(1)
     (uploaded,) = uploads
-    np.testing.assert_array_equal(
-        uploaded["obs_series"][VECTOR], np.asarray(batch["obs_series"][VECTOR])
-    )
-    np.testing.assert_allclose(agent.replay_buffer.updated[1], expected, rtol=1e-4, atol=1e-6)
+    np.testing.assert_array_equal(uploaded["obs_series"][VECTOR], batch["obs_series"][VECTOR])
+    assert_priorities(agent.replay_buffer.updated[1], td_errors(agent, batch, {VECTOR: (1, 1)}))
+
+
+class RecordingReplay:
+    """Forwards to a ferrb replay, whose attributes may be read-only, and records its use."""
+
+    def __init__(self, replay):
+        self.replay = replay
+        self.updated = []
+
+    def add(self, *args, **kwargs):
+        return self.replay.add(*args, **kwargs)
+
+    def series_spec(self, **kwargs):
+        return self.replay.series_spec(**kwargs)
+
+    def sample_series(self, *args, **kwargs):
+        return self.replay.sample_series(*args, **kwargs)
+
+    def update_priorities(self, indexes, priorities):
+        self.updated.append((indexes, priorities))
+        self.replay.update_priorities(indexes, priorities)
 
 
 def fill(replay, workers, steps=40):
@@ -428,7 +546,8 @@ def test_training_on_ferrb_samples_series_and_returns_priorities(n_step, compres
     agent = make_agent(
         "DQN",
         space,
-        replay_factory.make_apex_replay,
+        lambda need: RecordingReplay(replay_factory.make_apex_replay(need)),
+        learning_rate=0.0,
         num_workers=workers,
         buffer_size=128,
         n_step=n_step,
@@ -455,21 +574,22 @@ def test_training_on_ferrb_samples_series_and_returns_priorities(n_step, compres
     fill(replay, workers)
     fill(twin, workers)
 
-    updated, forward = [], replay.update_priorities
-    replay.update_priorities = lambda *args: (updated.append(args), forward(*args))
+    spec = replay.series_spec()
     uploads.clear()
     loss, target = agent.train_step(2)
 
     assert np.isfinite(loss) and np.isfinite(target)
-    assert len(uploads) == len(updated) == 2
-    for uploaded, (indexes, priorities) in zip(uploads, updated):
+    assert len(uploads) == len(replay.updated) == 2
+    for uploaded, (indexes, priorities) in zip(uploads, replay.updated):
         whole = twin.sample(agent.batch_size, agent.prioritized_replay_beta0)
         np.testing.assert_array_equal(indexes, whole.pop("indexes"))
-        assert priorities.shape == (agent.batch_size,) and np.isfinite(priorities).all()
+        assert_priorities(priorities, td_errors(agent, uploaded, spec))
+        assert uploaded["obs_series"].keys() == space.keys()
+        obses, nxtobses = states_of(uploaded["obs_series"], spec)
         for key, series in uploaded["obs_series"].items():
             assert isinstance(series, np.ndarray) and series.dtype == whole["obses"][key].dtype
-            np.testing.assert_array_equal(series[:, 0], whole["obses"][key])
-            np.testing.assert_array_equal(series[:, 1], whole["nxtobses"][key])
+            np.testing.assert_array_equal(obses[key], whole["obses"][key])
+            np.testing.assert_array_equal(nxtobses[key], whole["nxtobses"][key])
         for name in ("actions", "rewards", "terminateds", "weights"):
             np.testing.assert_array_equal(uploaded[name], whole[name])
         # The second draw only agrees if the priorities reached the replay.

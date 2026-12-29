@@ -192,6 +192,17 @@ class ApexLearner(ABC):
     def load_params(self, path) -> None:
         ...
 
+    def _row_weights(self, weights):
+        """One importance weight per row; a column would broadcast against errors of ``(rows,)``."""
+        weights = jnp.asarray(weights, jnp.float32)
+        if weights.shape == (self.batch_size, 1):
+            weights = weights[:, 0]
+        if weights.shape not in ((), (1,), (self.batch_size,)):
+            raise ValueError(
+                f"weights must be a scalar or one per row of {self.batch_size}, got {weights.shape}"
+            )
+        return jnp.broadcast_to(weights, (self.batch_size,))
+
     def _transitions(self, batch, series_spec) -> Transitions:
         obses, nxtobses = map(
             convert_normalized_obs, extract_obs_pair(batch["obs_series"], series_spec)
@@ -227,6 +238,7 @@ class ApexLearner(ABC):
         The step is the progress iteration the learner loop is on: its `gradient_steps`
         updates share it.
         """
+        batch = {**batch, "weights": self._row_weights(batch.get("weights", 1.0))}
         key, subkey = jax.random.split(key)
         outputs = self._train_step(*state, count // self.gradient_steps, subkey, batch, series_spec)
         return outputs[:-3], key, count + 1, outputs[-3:]
