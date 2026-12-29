@@ -1,8 +1,8 @@
 """Observation and reward normalization state shared by algorithm families.
 
 Statistics always live on the compute device as float32 JAX arrays, whatever the replay
-storage. Rollouts update them with one compiled call per env step; learners fold the pure
-``apply`` functions (with ``stats``) into their own compiled batch preparation.
+storage. On-policy learners update observation statistics once per rollout and fold the
+pure normalization functions into compiled action selection and batch preparation.
 Network-internal normalization belongs to the model construction adapter.
 """
 
@@ -49,7 +49,35 @@ def _apply(xs, stats):
     return {key: (xs[key] - mean) / jnp.sqrt(variances[key] + 1e-8) for key, mean in means.items()}
 
 
-def _apply_empirical(xs, stats):
+def update_moments_masked(xs, valid, means, variances, count):
+    """Merge valid rows into population moments, flattening worker and time axes."""
+    batch_count = jnp.sum(valid).astype(jnp.float32)
+    safe_batch = jnp.maximum(batch_count, 1.0)
+    total_count = count + batch_count
+    safe_total = jnp.maximum(total_count, 1.0)
+    has_valid = batch_count > 0
+    next_means, next_variances = {}, {}
+    for key, mean in means.items():
+        x = xs[key].reshape((valid.size, *mean.shape)).astype(mean.dtype)
+        mask = valid.reshape((-1,) + (1,) * (x.ndim - 1))
+        batch_mean = jnp.sum(jnp.where(mask, x, 0.0), axis=0) / safe_batch
+        batch_var = jnp.sum(jnp.where(mask, jnp.square(x - batch_mean), 0.0), axis=0) / safe_batch
+        delta = batch_mean - mean
+        cand_mean = mean + delta * (batch_count / safe_total)
+        cand_var = (
+            variances[key] * count
+            + batch_var * batch_count
+            + jnp.square(delta) * (count * batch_count / safe_total)
+        ) / safe_total
+        next_means[key] = jnp.where(has_valid, cand_mean, mean)
+        next_variances[key] = jnp.where(has_valid, cand_var, variances[key])
+    return next_means, next_variances, jnp.where(has_valid, total_count, count)
+
+
+def apply_empirical(xs, stats):
+    """Apply a frozen empirical snapshot inside a compiled stage, or pass raw inputs through."""
+    if stats is None:
+        return xs
     means, variances = stats
     return {
         key: (value - means[key]) / (jnp.sqrt(variances[key]) + 0.01) for key, value in xs.items()
@@ -65,16 +93,16 @@ def _observe(xs, means, variances, count, frozen_stats):
 
 @jax.jit
 def _observe_empirical(next_xs, xs, means, variances, count):
-    next_xs = _apply_empirical(next_xs, (means, variances))
+    next_xs = apply_empirical(next_xs, (means, variances))
     means, variances, count = _update_moments(xs, means, variances, count)
-    return means, variances, count, next_xs, _apply_empirical(xs, (means, variances))
+    return means, variances, count, next_xs, apply_empirical(xs, (means, variances))
 
 
 class RunningMeanStd:
     """Per-key running mean, variance and count of observation batches."""
 
     apply = staticmethod(_apply)
-    apply_empirical = staticmethod(_apply_empirical)
+    apply_empirical = staticmethod(apply_empirical)
 
     def __init__(self, epsilon=1e-4, shapes: dict | None = None):
         if shapes is None:
@@ -156,7 +184,7 @@ class RunningMeanStd:
 
 _update = jax.jit(_update_moments)
 _normalize = jax.jit(_apply)
-_normalize_empirical = jax.jit(_apply_empirical)
+_normalize_empirical = jax.jit(apply_empirical)
 
 
 def normalize_empirical_observation(obs, rms: RunningMeanStd | None):
