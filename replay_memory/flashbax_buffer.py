@@ -10,7 +10,6 @@ import numpy as np
 from flashbax.buffers import prioritised_trajectory_buffer, sum_tree, trajectory_buffer
 
 from jaxbl.core.replay_protocol import LocalReplayNeed, SelfPredictionReplayNeed
-from jaxbl.core.timeseries import SeriesSpec, extract_obs_pair, extract_windows
 
 # Host transitions wait in host memory for one insertion, at most this many vector steps and
 # this many bytes. The learner's update chunks have no influence on either.
@@ -206,7 +205,6 @@ class FlashbaxReplayBuffer:
         self._staging_steps = self._insert_sizes[0]
         self._insert_ready = False
         self._add_compiled = jax.jit(self._add, donate_argnums=0)
-        self._sample_compiled = jax.jit(self._sample, static_argnums=(2, 3))
         self._sample_series_compiled = jax.jit(
             self._sample_series,
             static_argnames=("batch_size", "beta", "sequence_length", "uniform"),
@@ -559,13 +557,6 @@ class FlashbaxReplayBuffer:
             buf = buf.replace(running_index=state.steps, sum_tree_state=tree)
         return state._replace(buf=buf, live=live, block_counts=counts)
 
-    def sample(self, batch_size: int, beta=0.4):
-        if batch_size < 1:
-            raise ValueError("batch_size must be positive")
-        self.require_sampleable(beta)
-        self._key, batch = self._sample_compiled(self.state, self._key, batch_size, beta)
-        return batch
-
     def series_spec(
         self, *, sequence_length: int | None = None
     ) -> dict[str, tuple[int, int | None]]:
@@ -609,29 +600,9 @@ class FlashbaxReplayBuffer:
             raise ValueError("Cannot sample from empty replay")
         self._sample_ready = True
 
-    def peek(self, batch_size: int, beta=0.4):
-        """The batch that the next ``sample`` of this size draws, without drawing it."""
-        return self._sample_compiled(self.state, self._key, batch_size, beta)[1]
-
-    def _sample(self, state, key, batch_size, beta):
-        length = self.prediction_depth
-        if self._channels:
-            key, batch = self._sample_series(state, key, batch_size, beta, sequence_length=length)
-            spec = SeriesSpec.from_mapping(self.series_spec(sequence_length=length))
-            observations = batch.pop("obs_series")
-            if length is None:
-                batch["obses"], batch["nxtobses"] = extract_obs_pair(observations, spec)
-            else:
-                batch["obses"] = extract_windows(
-                    observations, spec, range(length + 1), filled=batch["filled"]
-                )
-            return key, batch
-        key, rows, info = self._draw_rows(state, key, batch_size, beta)
-        return key, {**self._read(state, rows, length), **info}
-
     def _sample_series(self, state, key, batch_size, beta, *, sequence_length=None, uniform=False):
         key, rows, info = self._draw_rows(state, key, batch_size, beta, uniform)
-        return key, {**self._read(state, rows, sequence_length, series=True), **info}
+        return key, {**self._read(state, rows, sequence_length), **info}
 
     def _draw_rows(self, state, key, batch_size, beta, uniform=False):
         key, sample_key = jax.random.split(key)
@@ -660,8 +631,8 @@ class FlashbaxReplayBuffer:
         live = jnp.cumsum(state.live.reshape(-1, BLOCK)[blocks], axis=1)
         return blocks * BLOCK + jnp.argmax(live > ranks[:, None], axis=1)
 
-    def _read(self, state, rows, sequence_length, *, series=False):
-        """Read the same returns and episode boundaries for both observation formats."""
+    def _read(self, state, rows, sequence_length):
+        """Read a transition or a padded sequence from each selected start."""
         # Self-prediction may retain a longer window than the transition return needs.
         depth = self.n_step if sequence_length is None else sequence_length
         if sequence_length is None and depth > self.depth:
@@ -705,9 +676,8 @@ class FlashbaxReplayBuffer:
             # The final state is already in the window unless the episode ended. In that
             # case repeat the terminal observation from the end through the padded tail.
             repeated = samples[:, None], jnp.minimum(positions[:-1], last[:, None])
-            observation_key = "obs_series" if series else "obses"
             return {
-                observation_key: observations,
+                "obs_series": observations,
                 **{key: windows[key][repeated] for key in ("actions", "rewards", "terminateds")},
                 "filled": filled[:, :-1],
             }
@@ -728,20 +698,13 @@ class FlashbaxReplayBuffer:
         }
         if self._channels:
             batch["obs_series"] = observations
-        elif series:
+        else:
             # One (batch, 2) gather per key. Only a successor can be a terminal observation.
             pairs = observe(jnp.stack((rows, following), axis=1))
             terminal = jnp.stack((jnp.zeros_like(ended), ended), axis=1)
             batch["obs_series"] = jax.tree.map(
                 lambda obs, ring: select(terminal, ring[slots, None], obs),
                 pairs,
-                state.terminal["obses"],
-            )
-        else:
-            batch["obses"] = observe(rows)
-            batch["nxtobses"] = jax.tree.map(
-                lambda obs, ring: select(ended, ring[slots], obs),
-                observe(following),
                 state.terminal["obses"],
             )
         return batch

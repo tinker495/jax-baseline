@@ -69,7 +69,10 @@ def make_agent(maker, critic_num, **kwargs):
         maker,
         critic_num=critic_num,
         optimizer_factory=make_optimizer_factory("adam"),
-        replay_factory=lambda need: SimpleNamespace(),
+        replay_factory=lambda need: SimpleNamespace(
+            series_spec=lambda: {key: (1, 1) for key in need.observation_space},
+            sample_series=lambda *_: pytest.fail("the test supplies its own batch"),
+        ),
         memory_backend="cpu",
         **options,
     )
@@ -156,6 +159,9 @@ def test_agent_trains_with_critic_num_critics(model_builder_maker, critic_num, m
     before = jax.device_get((agent.policy_params, agent.critic_params))
     # Step 1 updates the actor too; diagnostics add the metrics of every critic.
     plan = agent._update_plan([agent._update_flags(1, diagnostics=True)])
+    batch["obs_series"] = jax.tree.map(
+        lambda obs, nxt: np.stack((obs, nxt), axis=1), batch.pop("obses"), batch.pop("nxtobses")
+    )
     report = agent._train_chunk(jax.tree.map(lambda value: value[None], batch), plan)
     after = jax.device_get((agent.policy_params, agent.critic_params))
 

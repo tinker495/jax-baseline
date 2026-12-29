@@ -46,7 +46,6 @@ from jaxbl.core.timeseries import (
     clear_invalid_rows,
     evaluate_series_values,
     extract_and_normalize,
-    pack_endpoints,
 )
 from jaxbl.core.training_session import TrainingSession
 from jaxbl.math.jax_utils import convert_normalized_obs
@@ -346,9 +345,7 @@ class Actor_Critic_Policy_Gradient_Family:
         """Update from ``batch``, or from the rollout in ``self.buffer`` without one."""
         diagnostics = self._metrics_due(steps, logger_run, log_interval)
         if batch is None:
-            # The rollout loops finish the buffer. Other callers may still fill it with pairs (#218).
-            buffer = self.buffer
-            batch = buffer.get_series() if buffer.finished else buffer.get_buffer()
+            batch = self.buffer.get_series()
         result = self._train_step(
             self.actor_params,
             self.critic_params,
@@ -432,14 +429,6 @@ class Actor_Critic_Policy_Gradient_Family:
         return actions, step_actions, old_policy if self._store_old_policy else None, key
 
     @staticmethod
-    def _as_series(obs_series, obses, nxtobses):
-        """``obs_series``, or the legacy ``(obses, nxtobses)`` pairs as rollouts of one step (#218)."""
-        if obs_series is not None:
-            return obs_series
-        obses, nxtobses = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), (obses, nxtobses))
-        return pack_endpoints(obses, nxtobses)
-
-    @staticmethod
     def _model_inputs(obses, obs_stats, valid=None):
         """Float model inputs from observations in their stored dtype, one row each.
 
@@ -467,23 +456,17 @@ class Actor_Critic_Policy_Gradient_Family:
         dtype, the worker-major values of these observations and of the entries after them, and the
         statistics that include the valid steps, which normalize everything in this update.
         """
-        steps_valid = valid.reshape(next(iter(obs_series.values())).shape[0], -1)
         # The entry after the last step belongs to no step. It only serves as the final bootstrap.
-        stored = jnp.pad(steps_valid, ((0, 0), (0, 1)), constant_values=True)
-        # Explicit legacy pairs and undeclared images already contain whole states.
+        stored = jnp.pad(valid, ((0, 0), (0, 1)), constant_values=True)
         # Minibatch updates without RMS never consume the flat states below, so
         # XLA eliminates them. The critic batches directly from the compact series.
         states = obs_series
-        spec = (
-            self._series_spec
-            if episode_starts is not None
-            else rollout_spec(self.observation_space)
-        )
+        spec = self._series_spec
         if episode_starts is not None:
             states = extract_and_normalize(
                 obs_series,
                 spec,
-                range(steps_valid.shape[1] + 1),
+                range(valid.shape[1] + 1),
                 convert_uint8=False,
                 episode_starts=episode_starts,
             )
@@ -493,7 +476,7 @@ class Actor_Critic_Policy_Gradient_Family:
         obses = {name: value[:, :-1] for name, value in states.items()}
         obs_stats = None
         if obs_rms_state is not None:
-            obs_rms_state = update_moments_masked(obses, steps_valid, *obs_rms_state)
+            obs_rms_state = update_moments_masked(obses, valid, *obs_rms_state)
             obs_stats = obs_rms_state[:2]
 
         def critic(obses):
@@ -504,16 +487,13 @@ class Actor_Critic_Policy_Gradient_Family:
         # As float32, all pixels of a rollout would take more memory than anything else here.
         pixels = any(value.dtype == jnp.uint8 for value in obs_series.values())
         batch_size = (getattr(self, "minibatch_size", None) or 256) if pixels else None
-        values, next_values = (
-            value.reshape(*valid.shape, *value.shape[2:])
-            for value in evaluate_series_values(
-                critic,
-                obs_series,
-                spec,
-                batch_size=batch_size,
-                episode_starts=episode_starts,
-                valid=stored,
-            )
+        values, next_values = evaluate_series_values(
+            critic,
+            obs_series,
+            spec,
+            batch_size=batch_size,
+            episode_starts=episode_starts,
+            valid=stored,
         )
         obses = {key: value.reshape(-1, *value.shape[2:]) for key, value in obses.items()}
         return obses, clear_invalid_rows(valid, values), next_values, obs_rms_state

@@ -12,7 +12,7 @@ import ferrb
 import jax
 import numpy as np
 import pytest
-from test_gpu_ring_replay import primitives
+from test_gpu_ring_replay import peek, primitives
 from test_offpolicy_hotpath import MLP, assert_same
 from test_offpolicy_series import Builder
 
@@ -23,7 +23,12 @@ from jaxbl.core.replay_protocol import (
     PriorityNeed,
     SelfPredictionReplayNeed,
 )
-from jaxbl.core.timeseries import LeafView, SeriesSpec
+from jaxbl.core.timeseries import (
+    LeafView,
+    SeriesSpec,
+    extract_obs_pair,
+    extract_windows,
+)
 from jaxbl.DQN.dqn import DQN
 from jaxbl.SPR.spr import SPR
 from jaxbl.TD3.td3 import TD3
@@ -114,7 +119,7 @@ def expected_series(history, worker, start, horizon, length):
 @pytest.mark.parametrize(
     "horizon,length", [(n, None) for n in (1, 2, 3, 4, 10)] + [(1, 5), (1, 10)]
 )
-def test_series_and_legacy_parity(workers, prioritized, horizon, length):
+def test_compressed_and_whole_series_parity(workers, prioritized, horizon, length):
     request = need(workers, horizon, length, prioritized)
     replay = FlashbaxReplayBuffer(request)
     plain = FlashbaxReplayBuffer(replace(request, compress_observations=False))
@@ -141,18 +146,12 @@ def test_series_and_legacy_parity(workers, prioritized, horizon, length):
         "rgb": (4, None if length else (1 if horizon == 1 else 4)),
         "state": (1, None if length else 1),
     }
-    if hasattr(reference, "sample_series"):
-        assert spec == reference.series_spec(sequence_length=length)
-        reference_batch = reference.sample_series(8192, sequence_length=length)
-    else:
-        # ferrb 0.2 ships only the reconstructed stacks.
-        reference_batch = (
-            reference.sample_sequences(8192, length) if length else reference.sample(8192)
-        )
+    assert spec == reference.series_spec(sequence_length=length)
+    reference_batch = reference.sample_series(8192, sequence_length=length)
     reference_rows = {
         tuple(action.reshape(-1)[:2]): i for i, action in enumerate(reference_batch["actions"])
     }
-    legacy = jax.device_get(replay.peek(512))
+    preview = jax.device_get(peek(replay, 512))
     data = jax.device_get(replay.sample_series(512, sequence_length=length))
     assert "offsets" not in data
     actions = data["actions"].reshape(512, -1)[:, :2].astype(int)
@@ -160,18 +159,22 @@ def test_series_and_legacy_parity(workers, prioritized, horizon, length):
     assert set(workers_drawn) == set(range(workers))
     rows = workers_drawn * plain._times + starts % plain._times
     whole = jax.jit(plain._read, static_argnums=2)(plain.state, jax.device_put(rows, CPU), length)
-    assert_same({key: legacy[key] for key in whole}, whole)
-    assert_same(
-        {key: data[key] for key in data if key != "obs_series"},
-        {key: legacy[key] for key in legacy if key not in ("obses", "nxtobses")},
-    )
+    assert_same(data, preview)
+    views = SeriesSpec.from_mapping(spec)
+    if length is None:
+        states = jax.tree.map(
+            lambda *pair: np.stack(pair, axis=1), *extract_obs_pair(data["obs_series"], views)
+        )
+    else:
+        states = extract_windows(
+            data["obs_series"], views, range(length + 1), filled=data["filled"]
+        )
+    assert_same({**{key: data[key] for key in whole}, "obs_series": states}, whole)
     selected = [reference_rows[tuple(a)] for a in actions]
-    for key in reference_batch:
-        if key in ("obses", "nxtobses", "obs_series"):
-            expected = {k: v[selected] for k, v in reference_batch[key].items()}
-            assert_same((data if key == "obs_series" else legacy)[key], expected)
-        else:
-            np.testing.assert_array_equal(data[key], reference_batch[key][selected])
+    assert_same(
+        {key: data[key] for key in reference_batch},
+        jax.tree.map(lambda x: x[selected], reference_batch),
+    )
     for worker, start in set(map(tuple, actions)):
         row = np.flatnonzero((workers_drawn == worker) & (starts == start))[0]
         expected = expected_series(history, worker, start, horizon, length)
@@ -203,11 +206,12 @@ def test_retire_overwritten_history_and_saturate(prioritized):
         np.testing.assert_array_equal(
             np.flatnonzero(tree.nodes[2**tree.tree_depth - 1 :]), np.flatnonzero(state.live)
         )
-    batch = jax.device_get(replay.sample(512))
+    batch = jax.device_get(replay.sample_series(512))
+    frames = batch["obs_series"]["pixels"][:, :, 0, 0, 0]
     times = batch["actions"][:, 1].astype(int)
     assert set(times) <= set(expected)
-    np.testing.assert_array_equal(batch["obses"]["pixels"][:, 0, 0], stacks[times])
-    np.testing.assert_array_equal(batch["nxtobses"]["pixels"][:, 0, 0], stacks[times + 1])
+    np.testing.assert_array_equal(frames[:, :-1], stacks[times])
+    np.testing.assert_array_equal(frames[:, 1:], stacks[times + 1])
 
 
 # Author: ksjung (tinker495). Both image rings must consume exactly one byte per
@@ -247,7 +251,6 @@ def test_compiled_replay(workers, prioritized):
     calls = [
         (replay._add_compiled, (replay.state, (), *inputs)),
         (replay._sample_series_compiled, (replay.state, replay._key, 16, 0.4)),
-        (replay._sample_compiled, (replay.state, replay._key, 16, 0.4)),
     ]
     for program, args in calls:
         lowered = program.lower(*args)
@@ -263,7 +266,6 @@ def test_compiled_replay(workers, prioritized):
         jax.make_jaxpr(lambda s, k: replay._sample_series(s, k, 16, 0.4))(
             replay.state, replay._key
         ),
-        jax.make_jaxpr(lambda s, k: replay._sample(s, k, 16, 0.4))(replay.state, replay._key),
     ):
         assert not {"while", "scan", "cond"} & primitives(program.jaxpr)
     with jax.transfer_guard("disallow"):
@@ -271,7 +273,6 @@ def test_compiled_replay(workers, prioritized):
             replay.add(*inputs)
             if t > 3:
                 replay.sample_series(16)
-                replay.sample(16)
     for program, _ in calls:
         assert program._cache_size() == 1
 
@@ -289,10 +290,11 @@ def test_masked_rows_and_flushes():
                 ring.add(*history[0], store_mask=np.zeros(4, bool))
         single.flush()
     assert_same(staged.state, single.state)
-    batch = jax.device_get(staged.sample(256))
+    batch = jax.device_get(staged.sample_series(256))
+    states = extract_windows(batch["obs_series"], SeriesSpec.from_mapping(staged.series_spec()), 0)
     for row, (worker, start) in enumerate(batch["actions"].astype(int)):
         assert start > 0
-        for key, value in batch["obses"].items():
+        for key, value in states.items():
             np.testing.assert_array_equal(value[row], history[start][0][key][worker])
 
 
@@ -418,7 +420,7 @@ def test_reject_broken_frame_stream(prior, obs, nxt):
     replay.add(*good)
     message = "frame stack neither continues the previous step nor repeats its reset frame"
     with pytest.raises(ValueError, match=message):
-        replay.sample(1)
+        replay.sample_series(1, sequence_length=1)
     with pytest.raises(ValueError, match=message):
         replay.sample_series(1)
 
@@ -431,18 +433,18 @@ def test_frame_validation_stays_on_device_between_size_checks():
     bad = jax.device_put(pixel_step([1, 1, 1, 1], [9, 9, 9, 9]), CPU)
     replay.add(*good)
     replay.add(*bad, store_mask=jax.device_put(np.array([False]), CPU))
-    replay.sample(1)
+    replay.sample_series(1, sequence_length=1)
     replay.sample_series(1)
     with jax.transfer_guard("disallow"), patch("jax.device_get", side_effect=AssertionError):
         replay.add(*good)
-        replay.sample(1)
+        replay.sample_series(1, sequence_length=1)
         replay.sample_series(1)
         replay.add(*bad)
         replay.add(*good)
     with pytest.raises(ValueError, match="frame stack"):
         len(replay)
     with pytest.raises(ValueError, match="frame stack"):
-        replay.sample(1)
+        replay.sample_series(1, sequence_length=1)
     replay.clear()
     assert len(replay) == 0
 
@@ -502,7 +504,10 @@ def test_self_prediction_compressed_replay(learner, length):
     series = np.asarray(data["obs_series"]["unified_obs"])
     assert series.shape == (2, length + 4, 36, 36, 1)
     np.testing.assert_array_equal(series[0, :, 0, 0, 0], np.maximum(0, np.arange(-3, length + 1)))
-    whole = np.asarray(replay.sample(2)["obses"]["unified_obs"])
+    states = extract_windows(
+        data["obs_series"], agent._series_spec, range(length + 1), filled=data["filled"]
+    )
+    whole = np.asarray(states["unified_obs"])
     np.testing.assert_array_equal(
         whole[0], np.concatenate([obs(t)["unified_obs"] for t in range(length + 1)])
     )

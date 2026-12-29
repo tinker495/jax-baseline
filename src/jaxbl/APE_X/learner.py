@@ -15,23 +15,18 @@ from jaxbl.APE_X.exploration import worker_epsilons
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
 from jaxbl.core.env_info import prepare_actor_env
 from jaxbl.core.env_protocols import ActorEnvAdapter, Observation
+from jaxbl.core.replay_batching import transition_spec
 from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
     PriorityNeed,
     ReplayBufferFactory,
-    SeriesReplay,
     require_replay_factory,
 )
 from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
 from jaxbl.core.sebulba import Actor, Policy, VectorStep
 from jaxbl.core.seeding import key_gen, set_global_seeds
-from jaxbl.core.timeseries import (
-    LeafView,
-    SeriesSpec,
-    ensure_series_batch,
-    extract_obs_pair,
-)
+from jaxbl.core.timeseries import extract_obs_pair
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.optim import OptimizerFactory, require_optimizer_factory
@@ -166,11 +161,7 @@ class ApexLearner(ABC):
                 seed=self.seed,
             )
         )
-        self._series_spec = SeriesSpec.from_mapping(
-            self.replay_buffer.series_spec()
-            if isinstance(self.replay_buffer, SeriesReplay)
-            else {key: LeafView() for key in self.observation_space}
-        )
+        self._series_spec = transition_spec(self.replay_buffer)
 
     @abstractmethod
     def setup_model(self) -> None:
@@ -243,15 +234,9 @@ class ApexLearner(ABC):
         outputs = self._train_step(*state, count // self.gradient_steps, subkey, batch, series_spec)
         return outputs[:-3], key, count + 1, outputs[-3:]
 
-    def _sample(self) -> dict[str, Any]:
-        args = self.batch_size, self.prioritized_replay_beta0
-        if isinstance(self.replay_buffer, SeriesReplay):
-            return self.replay_buffer.sample_series(*args)
-        return ensure_series_batch(self.replay_buffer.sample(*args), self._series_spec)
-
     def train_step(self, gradient_steps):
         for _ in range(gradient_steps):
-            data = self._sample()
+            data = self.replay_buffer.sample_series(self.batch_size, self.prioritized_replay_beta0)
             indexes = data.pop("indexes")
             # Replay boundary: one explicit upload of the batch, one download of priorities.
             (

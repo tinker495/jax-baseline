@@ -55,21 +55,6 @@ class ReplayWriter(Protocol):
 
 
 @runtime_checkable
-class ReplayBuffer(ReplayWriter, Protocol):
-    def __len__(self) -> int:
-        ...
-
-    def sample(self, batch_size: int, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        ...
-
-
-@runtime_checkable
-class PrioritizedReplayBuffer(ReplayBuffer, Protocol):
-    def update_priorities(self, indexes: Any, priorities: Any) -> None:
-        ...
-
-
-@runtime_checkable
 class SeriesReplay(Protocol):
     """Replay that returns observations as the series of :mod:`jaxbl.core.timeseries`.
 
@@ -99,6 +84,18 @@ class SeriesReplay(Protocol):
 
 
 @runtime_checkable
+class ReplayBuffer(ReplayWriter, SeriesReplay, Protocol):
+    def __len__(self) -> int:
+        ...
+
+
+@runtime_checkable
+class PrioritizedReplayBuffer(ReplayBuffer, Protocol):
+    def update_priorities(self, indexes: Any, priorities: Any) -> None:
+        ...
+
+
+@runtime_checkable
 class DeviceReplayBuffer(ReplayBuffer, Protocol):
     """Device-resident replay supporting fused compiled add/sample/priority steps.
 
@@ -116,9 +113,6 @@ class DeviceReplayBuffer(ReplayBuffer, Protocol):
     def require_sampleable(self, beta: float) -> None:
         ...
 
-    def peek(self, batch_size: int, beta: float = 0.4) -> dict[str, Any]:
-        ...
-
     def prepare_add(
         self, obs: Any, action: Any, rewards: Any, next_obs: Any, terminated: Any, truncated: Any
     ) -> Any:
@@ -127,15 +121,12 @@ class DeviceReplayBuffer(ReplayBuffer, Protocol):
     def _add(self, state: Any, pending: Any, batch: Any, truncated: Any, active: Any) -> Any:
         ...
 
-    def _sample(self, state: Any, key: Any, batch_size: int, beta: float) -> Any:
-        ...
-
     def _update_priorities(self, state: Any, indexes: Any, priorities: Any) -> Any:
         ...
 
 
 @runtime_checkable
-class DeviceSeriesReplay(DeviceReplayBuffer, SeriesReplay, Protocol):
+class DeviceSeriesReplay(DeviceReplayBuffer, Protocol):
     """A device replay that can draw series inside a compiled learner update."""
 
     def _sample_series(
@@ -172,7 +163,7 @@ class SelfPredictionReplayNeed(LocalReplayNeed):
 
 
 class ReplayBufferFactory(Protocol):
-    def __call__(self, need: LocalReplayNeed) -> Any:
+    def __call__(self, need: LocalReplayNeed) -> ReplayBuffer:
         ...
 
 

@@ -202,9 +202,8 @@ def make_batch(agent, valid=VALID, seed=0):
         return rng.normal(size=(WORKERS, STEPS, *shape)).astype(np.float32)
 
     batch = {
-        "obses": {"unified_x": normal(OBS)},
+        "obs_series": {"unified_x": rng.normal(size=(WORKERS, STEPS + 1, OBS)).astype(np.float32)},
         "rewards": normal(),
-        "nxtobses": {"unified_x": normal(OBS)},
         "flags": encode_transition_flags(TERMINATED, TRUNCATED, valid),
     }
     if agent.action_type == "discrete":
@@ -221,12 +220,20 @@ def make_batch(agent, valid=VALID, seed=0):
     return batch
 
 
+def valid_entries(value):
+    # The cutoff is shared with no action and must survive perturbations.
+    return (
+        VALID if value.shape[1] == STEPS else np.pad(VALID, ((0, 0), (0, 1)), constant_values=True)
+    )
+
+
 def perturb_ignored_rows(batch):
     """Change everything the learner stores for the ignored rows, except the flag itself."""
 
     def perturb(value):
         value = value.copy()
-        value[~VALID] = 1 - value[~VALID] if value.dtype.kind == "i" else 3 - 7 * value[~VALID]
+        ignored = ~valid_entries(value)
+        value[ignored] = 1 - value[ignored] if value.dtype.kind == "i" else 3 - 7 * value[ignored]
         return value
 
     return {
@@ -341,9 +348,9 @@ def test_flags_are_one_byte_and_round_trip():
     buffer = EpochBuffer(1, {"unified_x": [OBS]}, len(flags), [1])
     obs = {"unified_x": np.zeros((len(flags), OBS), dtype=np.float32)}
     zeros = np.zeros(len(flags), dtype=np.float32)
-    buffer.add(obs, zeros[:, None], zeros, obs, flags)
-    batch = buffer.get_buffer()
-    assert set(batch) == {"obses", "actions", "rewards", "nxtobses", "flags"}
+    buffer.add(obs, zeros[:, None], zeros, flags)
+    batch = buffer.get_series(obs)
+    assert set(batch) == {"obs_series", "actions", "rewards", "flags"}
     assert batch["flags"].dtype == np.uint8
     assert_identical(batch["flags"][:, 0], flags)
 
@@ -376,7 +383,7 @@ def collect(agent, loop, iterations):
     batches = []
 
     def train_step(*_, **__):
-        batches.append(agent.buffer.get_buffer())
+        batches.append(agent.buffer.get_series())
         return 0.0
 
     agent.train_step = train_step
@@ -409,7 +416,7 @@ def test_reset_row_is_flagged_across_the_rollout_boundary(algo):
     assert_identical(timeout, truncateds)
     assert progress.env_steps == expected.sum()
     # The successor of a timeout is its own last observation, not the first one of the next episode.
-    assert_identical(batches[0]["nxtobses"]["unified_x"][1, -1], env.obs[STEPS, 1])
+    assert_identical(batches[0]["obs_series"]["unified_x"][1, -1], env.obs[STEPS, 1])
 
 
 # The compiled step of the device rollout produces the same flags; it has to read the mask of the
@@ -475,14 +482,14 @@ def with_known_critic(agent):
 def test_advantages_bootstrap_timeouts_and_stop_at_resets(algo):
     agent = with_known_critic(make_agent(algo))
     batch = make_batch(agent)
-    values = batch["obses"]["unified_x"][..., 0]
+    values = batch["obs_series"]["unified_x"][:, :-1, 0]
     adv = reference_gae(
         batch["rewards"],
         TERMINATED,
         TRUNCATED,
         VALID,
         values,
-        batch["nxtobses"]["unified_x"][..., 0],
+        batch["obs_series"]["unified_x"][:, 1:, 0],
     )
     out = preprocess(agent, batch)
     np.testing.assert_allclose(out["adv"][:, 0], adv.ravel(), rtol=1e-5, atol=1e-6)
@@ -602,8 +609,8 @@ def test_ignored_rows_do_not_change_the_update(algo, action_type, variant):
     batch = make_batch(agent)
     perturbed = perturb_ignored_rows(batch)
     assert_identical(
-        jax.tree.map(lambda value: value[VALID], perturbed),
-        jax.tree.map(lambda value: value[VALID], batch),
+        jax.tree.map(lambda value: value[valid_entries(value)], perturbed),
+        jax.tree.map(lambda value: value[valid_entries(value)], batch),
     )
     state, key, metrics = update(agent, batch)
     assert differs(state[:2], learner_state(agent)[:2])
@@ -624,7 +631,7 @@ def poison_ignored_rows(batch):
 
     def poison(value):
         value = value.copy()
-        value[~VALID] = 99 if value.dtype.kind == "i" else np.nan
+        value[~valid_entries(value)] = 99 if value.dtype.kind == "i" else np.nan
         return value
 
     return {
@@ -645,7 +652,7 @@ def test_invalid_numbers_in_ignored_rows_do_not_reach_the_update(algo, action_ty
     agent = make_agent(algo, action_type, **kwargs)
     batch = make_batch(agent)
     poisoned = poison_ignored_rows(batch)
-    assert np.isnan(poisoned["obses"]["unified_x"][~VALID]).all()
+    assert np.isnan(poisoned["obs_series"]["unified_x"][:, :-1][~VALID]).all()
     result = update(agent, poisoned)
     assert all(np.isfinite(value).all() for value in jax.tree.leaves(result))
     # The test below ties the losses and gradients of this batch to those without the rows.
@@ -661,7 +668,10 @@ def test_masked_losses_equal_those_of_the_remaining_rows(algo, action_type):
     valid = VALID.reshape(-1, 1)
     rng = np.random.default_rng(1)
     adv, old_value, target = rng.normal(size=(3, valid.size, 1)).astype(np.float32)
-    flat = jax.tree.map(lambda value: value.reshape(-1, *value.shape[2:]), batch)
+    current = jax.tree.map(lambda x: x[:, :-1], batch["obs_series"])
+    flat = jax.tree.map(
+        lambda value: value.reshape(-1, *value.shape[2:]), {**batch, "obs_series": current}
+    )
     old_policy = ()
     if algo == "TPPO":
         old_policy = (flat["old_policy"][1], flat["old_policy"][0])
@@ -670,8 +680,8 @@ def test_masked_losses_equal_those_of_the_remaining_rows(algo, action_type):
         if action_type == "continuous":
             distribution = (distribution[0], np.exp(distribution[1]))
         old_policy = ((old_log_prob, distribution),)
-    actor_args = (flat["obses"], flat["actions"], *old_policy, adv)
-    critic_args = (flat["obses"], *((old_value,) if algo in SURROGATES else ()), target)
+    actor_args = (flat["obs_series"], flat["actions"], *old_policy, adv)
+    critic_args = (flat["obs_series"], *((old_value,) if algo in SURROGATES else ()), target)
 
     def losses(actor_args, critic_args, valid):
         actor = jax.value_and_grad(agent._actor_loss, has_aux=True)(
@@ -783,6 +793,22 @@ def test_an_empty_batch_changes_nothing_but_the_key(algo, action_type, schedule)
         assert differs(empty_key, jax.random.key_data(agent._train_key))
 
 
+def isolated_steps(batch):
+    """Independent one-step rollouts for masks with no consecutive valid actions.
+
+    Each real action needs a cutoff for its bootstrap even when the next row is ignored.
+    Keep the worker-major order used by the permutation and the NumPy reference.
+    """
+    steps = dict(batch)
+    series = steps.pop("obs_series")
+    steps = jax.tree.map(lambda x: x.reshape(-1, 1, *x.shape[2:]), steps)
+    steps["obs_series"] = {
+        key: np.stack((x[:, :-1], x[:, 1:]), axis=2).reshape(-1, 2, *x.shape[2:])
+        for key, x in series.items()
+    }
+    return steps
+
+
 # With one valid row, one minibatch per epoch makes an update. The logged losses are those of that
 # minibatch, not diluted by the empty ones.
 @every_surrogate
@@ -793,13 +819,13 @@ def test_empty_minibatches_make_no_update_and_do_not_dilute_the_losses(algo):
     valid[2, 4] = True
     batch = make_batch(agent, valid=valid)
     before = agent.critic_opt_state.count
-    state, _, metrics = update(agent, batch)
+    state, _, metrics = update(agent, isolated_steps(batch))
     assert state[2].count == state[3].count == before + agent.epoch_num
     # The value equals the old value, so its clipped and unclipped errors are both the advantage.
     delta = (
         batch["rewards"][2, 4]
-        + GAMMA * batch["nxtobses"]["unified_x"][2, 4, 0]
-        - batch["obses"]["unified_x"][2, 4, 0]
+        + GAMMA * batch["obs_series"]["unified_x"][2, 5, 0]
+        - batch["obs_series"]["unified_x"][2, 4, 0]
     )
     np.testing.assert_allclose(metrics["loss/critic_loss"], delta**2, rtol=1e-4)
     np.testing.assert_allclose(metrics["loss/advantage_mean"], delta, rtol=1e-4)
@@ -846,15 +872,15 @@ def test_logged_losses_average_the_applied_updates_over_all_epochs(algo):
         TERMINATED,
         TRUNCATED,
         valid,
-        batch["obses"]["unified_x"][..., 0],
-        batch["nxtobses"]["unified_x"][..., 0],
+        batch["obs_series"]["unified_x"][:, :-1, 0],
+        batch["obs_series"]["unified_x"][:, 1:, 0],
     )
     row_losses = np.square(adv.ravel()[minibatches]) * weights
     losses = row_losses.sum(-1) / np.maximum(weights.sum(-1), 1)
     expected = losses[applied].mean()
     epoch_means = losses.sum(-1) / applied.sum(-1)
     assert abs(epoch_means.mean() - expected) > 1e-3 * expected
-    state, _, metrics = update(agent, batch)
+    state, _, metrics = update(agent, isolated_steps(batch))
     assert state[2].count == state[3].count == 30
     np.testing.assert_allclose(metrics["loss/critic_loss"], expected, rtol=1e-5)
 

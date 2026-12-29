@@ -28,13 +28,11 @@ from jaxbl.core.replay_protocol import (
 from jaxbl.core.timeseries import (
     LeafView,
     SeriesSpec,
-    ensure_series_batch,
     evaluate_series_values,
     extract_and_augment,
     extract_and_normalize,
     extract_obs_pair,
     extract_windows,
-    pack_endpoints,
 )
 from replay_memory import replay_factory
 
@@ -478,35 +476,6 @@ def test_critic_pass_rejects_keys_with_different_numbers_of_states():
         evaluate_series_values(lambda obses: obses["a"], series, spec_of(a=(1, 1), b=(1, 1)))
 
 
-# --- Legacy batches ----------------------------------------------------------------------------
-
-
-def test_legacy_pairs_become_a_series_with_the_same_states():
-    obses = {"obs": random_series(4, seed=1)[:, 0]}
-    nxtobses = {"obs": random_series(4, seed=2)[:, 0]}
-    batch = {"obses": obses, "nxtobses": nxtobses, "rewards": np.ones((ROWS, 1))}
-    spec = spec_of(obs=(1, 1))
-    packed = ensure_series_batch(batch, spec)
-    assert set(packed) == {"obs_series", "rewards"} and "obses" in batch
-    assert isinstance(packed["obs_series"]["obs"], np.ndarray)  # no transfer on the host
-    read, read_next = extract_obs_pair(packed["obs_series"], spec)
-    np.testing.assert_array_equal(read["obs"], obses["obs"])
-    np.testing.assert_array_equal(read_next["obs"], nxtobses["obs"])
-    assert ensure_series_batch(packed, spec) is packed
-
-    on_device = pack_endpoints(
-        jax.tree.map(jnp.asarray, obses), jax.tree.map(jnp.asarray, nxtobses)
-    )
-    assert isinstance(on_device["obs"], jax.Array)
-    np.testing.assert_array_equal(on_device["obs"], packed["obs_series"]["obs"])
-
-
-def test_legacy_batches_reject_views_that_would_stack_them_again():
-    batch = {"obses": {"obs": random_series(4)}, "nxtobses": {"obs": random_series(4)}}
-    with pytest.raises(ValueError, match="whole states"):
-        ensure_series_batch(batch, spec_of(obs=(4, 4)))
-
-
 # --- Series from ferrb -------------------------------------------------------------------------
 
 
@@ -594,7 +563,7 @@ def test_ferrb_series_hold_the_transitions_of_sample(compress, prioritized, n_st
 def test_ferrb_series_hold_the_sequences_of_sample(compress, prioritized):
     depth = 5
     whole_replay, series_replay = twins(make_need(compress, prioritized, depth=depth))
-    whole = whole_replay.sample(32, 0.5)
+    whole = whole_replay.sample_sequences(32, depth, 0.5)
     series = series_replay.sample_series(32, 0.5, sequence_length=depth)
     assert not whole["filled"].all()  # some sequences are padded
     assert_same_columns(series, whole)
@@ -633,8 +602,8 @@ def test_host_replays_keep_their_interface_and_add_series(make):
     obs = {"pixels": np.zeros((4, 4, 4), np.uint8), "proprio": np.zeros(3, np.float32)}
     replay.add_worker(0, obs, np.zeros(1, np.float32), 0.0, obs, True)
     assert len(replay) == 21
-    with replay.prefetch(4) as batches:
-        assert set(next(batches)["obses"]) == {"pixels", "proprio"}
+    with replay.prefetch_series(4) as batches:
+        assert set(next(batches)["obs_series"]) == {"pixels", "proprio"}
 
 
 def test_a_replay_that_samples_series_itself_is_not_wrapped(monkeypatch):

@@ -159,8 +159,7 @@ def test_the_pinned_ferrb_samples_series():
 def test_host_replays_are_not_wrapped(make, options, compress):
     replay = make(make_need(8, compress, **options))
     assert_native(replay)
-    if "depth" not in options:
-        assert type(replay) is ferrb.ReplayBuffer
+    assert type(replay) is ferrb.ReplayBuffer
 
 
 # --- Contents and size of a batch --------------------------------------------------------------
@@ -244,7 +243,7 @@ def test_compressed_batches_have_the_promised_size(name, options, view, stored, 
         series = replay.sample_series(rows, sequence_length=depth)["obs_series"][KEY]
         assert series.dtype == np.uint8
         sizes[compress] = series.nbytes
-        legacy = replay.sample(rows)
+        legacy = replay.sample_sequences(rows, depth) if depth else replay.sample(rows)
         legacy_bytes = sum(legacy[k][KEY].nbytes for k in ("obses", "nxtobses") if k in legacy)
         assert legacy_bytes == rows * stacked * frame_bytes
     assert sizes == {True: rows * stored * frame_bytes, False: rows * stacked * frame_bytes}

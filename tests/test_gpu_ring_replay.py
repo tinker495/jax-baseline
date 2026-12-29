@@ -24,7 +24,7 @@ from flashbax.buffers.prioritised_trajectory_buffer import (
 from flashbax.buffers.trajectory_buffer import TrajectoryBufferState
 
 from jaxbl.core.replay_protocol import (
-    DeviceReplayBuffer,
+    DeviceSeriesReplay,
     LocalReplayNeed,
     PriorityNeed,
     SelfPredictionReplayNeed,
@@ -133,13 +133,22 @@ class Model:
         return found
 
 
+def peek(replay, rows):
+    """Draw from the current key without advancing it."""
+    return replay._sample_series_compiled(
+        replay.state, replay._key, rows, 0.4, sequence_length=replay.prediction_depth
+    )[1]
+
+
 def assert_transitions(batch, windows):
     """Every sampled row is the n-step transition of its first state."""
-    starts = batch["obses"]["policy"][:, 0].astype(int)
+    starts = batch["obs_series"]["policy"][:, 0, 0].astype(int)
     expected = [windows[start] for start in starts]
     returns = [sum(GAMMA**i * step[1] for i, step in enumerate(window)) for window in expected]
-    assert_observes(batch["obses"], starts)
-    assert_observes(batch["nxtobses"], [window[-1][2] for window in expected])
+    assert_observes(jax.tree.map(lambda x: x[:, 0], batch["obs_series"]), starts)
+    assert_observes(
+        jax.tree.map(lambda x: x[:, 1], batch["obs_series"]), [window[-1][2] for window in expected]
+    )
     np.testing.assert_array_equal(batch["actions"][:, 0], starts % 1000)
     np.testing.assert_array_equal(batch["rewards"][:, 0], returns)
     # Binary, also when the episode ended before the horizon.
@@ -149,7 +158,7 @@ def assert_transitions(batch, windows):
 
 def assert_sequences(batch, windows, depth):
     """Every sampled row holds the steps after its first state, the last one repeated."""
-    starts = batch["obses"]["policy"][:, 0, 0].astype(int)
+    starts = batch["obs_series"]["policy"][:, 0, 0].astype(int)
     for row, start in enumerate(starts):
         window = windows[start]
         steps = [window[min(i, len(window) - 1)] for i in range(depth)]
@@ -157,7 +166,7 @@ def assert_sequences(batch, windows, depth):
         np.testing.assert_array_equal(batch["actions"][row, :, 0], [s[0] % 1000 for s in steps])
         np.testing.assert_array_equal(batch["rewards"][row], [step[1] for step in steps])
         np.testing.assert_array_equal(batch["terminateds"][row], [step[3] for step in steps])
-        obses = jax.tree.map(lambda value, row=row: value[row], batch["obses"])
+        obses = jax.tree.map(lambda value, row=row: value[row], batch["obs_series"])
         assert_observes(obses, [start, *(step[2] for step in steps)])
     return set(starts)
 
@@ -193,7 +202,7 @@ def mask_step(replay):
 def single_draws(replay, draws=4096):
     """Actions of independent samples of one row."""
     keys = jax.random.split(jax.random.PRNGKey(131207), draws)
-    batches = jax.vmap(lambda key: replay._sample(replay.state, key, 1, 0.4)[1])(keys)
+    batches = jax.vmap(lambda key: replay._sample_series(replay.state, key, 1, 0.4)[1])(keys)
     return np.asarray(batches["actions"]).reshape(-1)
 
 
@@ -211,7 +220,7 @@ def fill(replay, steps, first=0):
 )
 def test_storage_is_a_flashbax_trajectory_buffer(prioritized, state_type):
     replay = make_replay(24, workers=3, horizon=3, prioritized=prioritized)
-    assert isinstance(replay, DeviceReplayBuffer)
+    assert isinstance(replay, DeviceSeriesReplay)
     assert type(replay.state.buf) is state_type
     assert "nxtobses" not in replay.state.buf.experience
     # Eight steps per worker and the three newest ones, whose returns are incomplete.
@@ -229,7 +238,7 @@ def test_transitions_match_the_recorded_steps(horizon, capacity, prioritized):
     workers = 3
     replay = make_replay(capacity * workers, workers, horizon, prioritized)
     model = Model(horizon * 10 + capacity, workers, breaks=0.1)
-    fused = jax.jit(replay._sample, static_argnums=(2, 3))
+    fused = jax.jit(replay._sample_series, static_argnums=(2, 3))
     checks = {horizon + 1, horizon + 2, 9, 14, 21, 40, 41, 77, 150}
     for tick in range(1, 151):
         inputs = model.step()
@@ -244,16 +253,16 @@ def test_transitions_match_the_recorded_steps(horizon, capacity, prioritized):
             np.testing.assert_array_equal(prioritized_rows(replay), rows)
         if not windows:
             continue
-        peek = jax.device_get(replay.peek(256))
+        preview = jax.device_get(peek(replay, 256))
         _, inside = jax.device_get(fused(replay.state, replay._key, 256, 0.4))
-        batch = jax.device_get(replay.sample(256))
-        jax.tree.map(np.testing.assert_array_equal, batch, peek)
+        batch = jax.device_get(replay.sample_series(256))
+        jax.tree.map(np.testing.assert_array_equal, batch, preview)
         jax.tree.map(np.testing.assert_array_equal, batch, inside)
         assert assert_transitions(batch, windows) == set(windows)
         if prioritized:
             # The masses must stay with their rows through the insertions that follow.
             replay.update_priorities(batch["indexes"], model.rng.integers(1, 9, 256))
-            again = jax.device_get(replay.sample(256))
+            again = jax.device_get(replay.sample_series(256))
             assert assert_transitions(again, windows) <= set(windows)
             assert np.isfinite(again["weights"]).all() and again["weights"].max() == 1
 
@@ -270,7 +279,7 @@ def test_prediction_sequences_stop_at_episode_ends(prioritized, masked):
         if tick in (6, 13, 14, 37, 60):
             windows = model.windows(5, 8)
             assert len(replay) == len(windows)
-            batch = jax.device_get(replay.sample(128))
+            batch = jax.device_get(replay.sample_series(128, sequence_length=5))
             assert assert_sequences(batch, windows, 5) == set(windows)
             assert ("weights" in batch) == prioritized
 
@@ -286,10 +295,15 @@ def test_sampling_starts_with_a_complete_window(prioritized, options, window):
         fill(replay, window - 2, first=10)
         assert len(replay) == 0
         with pytest.raises(ValueError, match="empty replay"):
-            replay.sample(1)
+            replay.sample_series(1, sequence_length=options.get("depth"))
         fill(replay, 1, first=9 + window)
         assert len(replay) == 1
-        assert replay.sample(1)["obses"]["policy"].reshape(-1)[0] == 1
+        assert (
+            replay.sample_series(1, sequence_length=options.get("depth"))["obs_series"][
+                "policy"
+            ].reshape(-1)[0]
+            == 1
+        )
         replay.clear()
 
 
@@ -299,7 +313,7 @@ def test_sampling_starts_with_a_complete_window(prioritized, options, window):
 @pytest.mark.parametrize("prioritized", [False, True])
 def test_reset_only_steps_are_never_sampled(prioritized):
     replay = make_replay(12, prioritized=prioritized)
-    sample = jax.jit(replay._sample, static_argnums=(2, 3))
+    sample = jax.jit(replay._sample_series, static_argnums=(2, 3))
     fill(replay, 4)
     sample(replay.state, replay._key, 64, 0.4)
     for i in range(10, 40, 2):
@@ -312,7 +326,7 @@ def test_reset_only_steps_are_never_sampled(prioritized):
         starts = np.asarray(batch["actions"][:, 0])
         # Thirteen steps are stored; the newest is incomplete and every other one is a reset.
         assert set(starts) <= set(range(28, 40, 2))
-        assert_observes(batch["nxtobses"], starts + 1)
+        assert_observes(jax.tree.map(lambda x: x[:, 1], batch["obs_series"]), starts + 1)
     assert sample._cache_size() == 1
 
 
@@ -326,7 +340,7 @@ def test_single_row_samples_avoid_masked_steps(prioritized):
         mask_step(alternating)
     assert set(single_draws(alternating)) == set(range(28, 40, 2))
     alternating._key = jax.device_put(jax.random.PRNGKey(131207), CPU)
-    assert alternating.sample(1)["actions"][0, 0] in range(28, 40, 2)
+    assert alternating.sample_series(1)["actions"][0, 0] in range(28, 40, 2)
 
     lonely = make_replay(64, workers=32, prioritized=prioritized)
     active = np.arange(32) == 7
@@ -351,7 +365,12 @@ def test_the_smallest_replay_never_empties_again(options, prioritized):
             ready |= len(replay) > 0
             if ready:
                 assert len(live_rows(replay)) >= 1
-                assert replay.sample(1)["actions"].reshape(-1)[0] >= 0
+                assert (
+                    replay.sample_series(1, sequence_length=options.get("depth"))[
+                        "actions"
+                    ].reshape(-1)[0]
+                    >= 0
+                )
     assert ready
 
 
@@ -419,12 +438,12 @@ def test_training_sessions_do_not_continue_each_other(options, staged):
         engine.learn_single_env(range(steps))
         if not staged:
             replay.flush()
-    batch = jax.device_get(replay.sample(256))
+    batch = jax.device_get(replay.sample_series(256))
     seen = {
         (int(start), int(successor)): reward
         for start, successor, reward in zip(
-            batch["obses"]["policy"][:, 0],
-            batch["nxtobses"]["policy"][:, 0],
+            batch["obs_series"]["policy"][:, 0, 0],
+            batch["obs_series"]["policy"][:, 1, 0],
             batch["rewards"][:, 0],
         )
     }
@@ -443,7 +462,7 @@ def test_a_replay_of_masked_steps_is_empty(prioritized):
         replay.add(observe([1]), [1], [1], observe([2]), [False], [False], [False])
     assert len(replay) == 0
     with pytest.raises(ValueError, match="empty replay"):
-        replay.sample(1)
+        replay.sample_series(1)
 
 
 # Author: ksjung (tinker495). Specifies uniform sampling: every start has the same probability, beside
@@ -454,8 +473,8 @@ def test_uniform_samples_are_uniform():
     for _ in range(400):
         replay.add(*model.step())
     windows, draws = model.windows(3, 150), 200_000
-    batch = jax.device_get(replay.sample(draws))
-    counts = Counter(batch["obses"]["policy"][:, 0].astype(int))
+    batch = jax.device_get(replay.sample_series(draws))
+    counts = Counter(batch["obs_series"]["policy"][:, 0, 0].astype(int))
     assert set(counts) == set(windows)
     mean = draws / len(windows)
     assert all(abs(count - mean) < 5 * np.sqrt(mean) for count in counts.values())
@@ -466,17 +485,17 @@ def test_uniform_samples_are_uniform():
 def test_priorities_and_importance_weights():
     replay = make_replay(4, prioritized=True)
     fill(replay, 5)
-    batch = jax.device_get(replay.sample(4))
-    starts = batch["obses"]["policy"][:, 0]
+    batch = jax.device_get(replay.sample_series(4))
+    starts = batch["obs_series"]["policy"][:, 0, 0]
     np.testing.assert_array_equal(np.sort(starts), np.arange(4))
     replay.update_priorities(batch["indexes"], -(starts**2))
-    batch = jax.device_get(replay.sample(600, beta=0.5))
-    starts = batch["obses"]["policy"][:, 0]
+    batch = jax.device_get(replay.sample_series(600, beta=0.5))
+    starts = batch["obs_series"]["policy"][:, 0, 0]
     # Stratified draws from masses 0, 1, 2 and 3 meet their expected counts exactly.
     assert Counter(starts) == {1: 100, 2: 200, 3: 300}
     np.testing.assert_allclose(batch["weights"], starts**-0.5, rtol=1e-6)
     fill(replay, 1, first=5)
-    starts = jax.device_get(replay.sample(900))["obses"]["policy"][:, 0]
+    starts = jax.device_get(replay.sample_series(900))["obs_series"]["policy"][:, 0, 0]
     assert Counter(starts) == {1: 100, 2: 200, 3: 300, 4: 300}
 
 
@@ -493,7 +512,7 @@ def test_late_priorities_revive_nothing():
     assert len(before) == 3
     replay.update_priorities(np.arange(7), np.full(7, 1e6))
     np.testing.assert_array_equal(prioritized_rows(replay), before)
-    batch = jax.device_get(replay.sample(256))
+    batch = jax.device_get(replay.sample_series(256))
     assert set(batch["actions"][:, 0]) == {18, 19, 20}
     assert len(replay) == 3
 
@@ -503,13 +522,13 @@ def test_late_priorities_revive_nothing():
 def test_all_zero_priorities_fall_back_to_uniform():
     replay = make_replay(6, prioritized=True)
     fill(replay, 7)
-    replay.update_priorities(replay.sample(6)["indexes"], np.zeros(6))
-    batch = jax.device_get(replay.sample(256))
+    replay.update_priorities(replay.sample_series(6)["indexes"], np.zeros(6))
+    batch = jax.device_get(replay.sample_series(256))
     assert set(batch["actions"][:, 0]) == set(range(6))
     np.testing.assert_array_equal(batch["weights"], np.ones(256))
     row = int(np.flatnonzero(batch["actions"][:, 0] == 4)[0])
     replay.update_priorities(batch["indexes"][[row]], np.ones(1))
-    assert set(jax.device_get(replay.sample(64))["actions"][:, 0]) == {4}
+    assert set(jax.device_get(replay.sample_series(64))["actions"][:, 0]) == {4}
 
 
 # Author: ksjung (tinker495). Specifies the bound of the terminal ring, max(256, size // 64) and enough
@@ -533,7 +552,9 @@ def test_lost_terminal_observations_take_their_transitions_along(workers, horizo
         assert len(rows) == len(windows)
         if prioritized:
             np.testing.assert_array_equal(prioritized_rows(replay), rows)
-        assert assert_transitions(jax.device_get(replay.sample(1024)), windows) <= set(windows)
+        assert assert_transitions(jax.device_get(replay.sample_series(1024)), windows) <= set(
+            windows
+        )
     assert len(windows) < len(model.windows(horizon, capacity, slots=10**6))
 
 
@@ -541,7 +562,7 @@ def assert_same_replay(actual, expected):
     """The whole device state is equal, and so is the next sample."""
     jax.tree.map(np.testing.assert_array_equal, actual.state, expected.state)
     if len(expected):
-        jax.tree.map(np.testing.assert_array_equal, actual.peek(64), expected.peek(64))
+        jax.tree.map(np.testing.assert_array_equal, peek(actual, 64), peek(expected, 64))
 
 
 # Author: ksjung (tinker495). Regression: of a flagged and a silent end of the same step, the one that
@@ -607,7 +628,7 @@ def test_lost_starts_leave_no_priority_mass():
     replay.update_priorities(rows, priorities)
     # With alpha = 0.5 the masses are 1 and 3.
     assert replay.state.buf.sum_tree_state.nodes[0] == 4
-    batch = jax.device_get(replay.sample(2600))
+    batch = jax.device_get(replay.sample_series(2600))
     assert Counter(batch["indexes"].tolist()) == {266: 650, 456: 1950}
     assert Counter(batch["actions"][:, 0].tolist()) == {532: 650, 912: 1950}
 
@@ -624,7 +645,7 @@ def test_the_hot_path_neither_synchronizes_nor_compiles(prioritized):
     state, key = replay.state, replay._key
     programs = [
         jax.make_jaxpr(replay._add)(state, (), *replay.prepare_add(*device_step[:6])),
-        jax.make_jaxpr(lambda state, key: replay._sample(state, key, 8, 0.4))(state, key),
+        jax.make_jaxpr(lambda state, key: replay._sample_series(state, key, 8, 0.4))(state, key),
     ]
     if prioritized:
         update = jax.make_jaxpr(replay._update_priorities)
@@ -639,7 +660,7 @@ def test_the_hot_path_neither_synchronizes_nor_compiles(prioritized):
             compiles.append(event)
 
     replay.add(*device_step[:6])
-    batch = replay.sample(8)
+    batch = replay.sample_series(8)
     if prioritized:
         replay.update_priorities(batch["indexes"], np.ones(8, np.float32))
     jax.monitoring.register_event_duration_secs_listener(listen)
@@ -648,7 +669,7 @@ def test_the_hot_path_neither_synchronizes_nor_compiles(prioritized):
             for staged in range(1, 70, 4):
                 for _ in range(staged):
                     replay.add(*model.step())
-                batch = replay.sample(8)
+                batch = replay.sample_series(8)
                 if prioritized:
                     replay.update_priorities(batch["indexes"], np.ones(8, np.float32))
     finally:
@@ -671,10 +692,10 @@ def test_n_step_samples_read_two_observations(prioritized):
         device=CPU,
     )
     replay, batch = FlashbaxReplayBuffer(need), 512
-    lowered = replay._sample_compiled.lower(replay.state, replay._key, batch, 0.4)
+    lowered = replay._sample_series_compiled.lower(replay.state, replay._key, batch, 0.4)
     ring = r"stablehlo.gather.*\(tensor<16x259x{0}xf32>, .*\) -> tensor<(.+)x{0}xf32>"
     for size in (99, 111):
-        assert re.findall(ring.format(size), lowered.as_text()) == [str(batch)] * 2
+        assert re.findall(ring.format(size), lowered.as_text()) == [f"{batch}x2"]
 
 
 # Author: ksjung (tinker495). Regression: XLA made ``last_nxtobs`` a plain copy of the input, which a

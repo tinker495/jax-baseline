@@ -85,7 +85,7 @@ def is_discrete(name):
     return ALGORITHMS[name][1].startswith("qnet")
 
 
-def make_agent(name, space, replay_factory=lambda need: None, compute_dtype="float32", **options):
+def make_agent(name, space, replay_factory=None, compute_dtype="float32", **options):
     module, builder, small = ALGORITHMS[name]
     discrete = is_discrete(name)
     network = MLPConfig((LayerConfig(8),), compute_dtype=compute_dtype)
@@ -101,7 +101,7 @@ def make_agent(name, space, replay_factory=lambda need: None, compute_dtype="flo
     return getattr(import_module(f"jaxbl.{module}"), f"APE_X_{name}")(
         IdleEnv(space, discrete, options.get("num_workers", 1)),
         import_module(f"model_builder.flax.{builder}_builder").model_builder_maker,
-        replay_factory=replay_factory,
+        replay_factory=replay_factory or WholeReplay,
         policy_kwargs={role: network for role in roles},
         seed=5,
         **options,
@@ -398,18 +398,20 @@ class CompressedReplay:
         self.updated = indexes, priorities
 
 
-class PairReplay:
-    """A replay without series: it only samples ``(obses, nxtobses)``."""
+class WholeReplay:
+    """Two consecutive whole observations per transition."""
 
     def __init__(self, need):
-        self.series = vector_series(12)[VECTOR]
+        self.space = need.observation_space
 
-    def sample(self, batch_size, beta):
+    def series_spec(self):
+        return {name: (1, 1) for name in self.space}
+
+    def sample_series(self, batch_size, beta):
         return {
             **columns("DQN", batch_size),
             "indexes": np.arange(batch_size),
-            "obses": {VECTOR: self.series[:, 0]},
-            "nxtobses": {VECTOR: self.series[:, 1]},
+            "obs_series": vector_series(batch_size),
         }
 
     def update_priorities(self, indexes, priorities):
@@ -481,8 +483,8 @@ def test_the_learner_reads_compressed_series_with_the_spec_of_its_replay(uploads
     assert_priorities(priorities, td_errors(agent, batch, {PIXELS: (FRAMES, 1)}))
 
 
-def test_a_replay_of_whole_states_is_packed_into_a_series(uploads):
-    agent = make_agent("DQN", VECTORS, PairReplay, learning_rate=0.0)
+def test_a_replay_of_whole_states_supplies_a_series(uploads):
+    agent = make_agent("DQN", VECTORS, WholeReplay, learning_rate=0.0)
     assert agent._series_spec == spec_of(**{VECTOR: WHOLE})
     batch = {**columns("DQN", 12), "obs_series": vector_series(12)}
     uploads.clear()

@@ -28,14 +28,14 @@ def _of_sequences(method, sequence_length):
     return partial(method, sequence_length=sequence_length)
 
 
-def transition_spec(replay, *, sequence_length: int | None = None) -> SeriesSpec | None:
+def transition_spec(replay: SeriesReplay, *, sequence_length: int | None = None) -> SeriesSpec:
     """Resolve the layout once, when the learner creates its replay.
 
     Learners that train on sequences instead of transitions pass their ``sequence_length`` and keep
     it as ``_sequence_length``.
     """
     if not isinstance(replay, SeriesReplay):
-        return None
+        raise TypeError("Replay must implement SeriesReplay")
     # Protocol checks alone can miss an instance that shadows a method with None.
     if isinstance(replay, DeviceReplayBuffer) and (
         not isinstance(replay, DeviceSeriesReplay) or not callable(replay._sample_series)
@@ -46,8 +46,7 @@ def transition_spec(replay, *, sequence_length: int | None = None) -> SeriesSpec
 
 def sample_batch(agent, batch_size):
     replay = agent.replay_buffer
-    sample = replay.sample_series if agent._series_spec is not None else replay.sample
-    sample = _of_sequences(sample, getattr(agent, "_sequence_length", None))
+    sample = _of_sequences(replay.sample_series, getattr(agent, "_sequence_length", None))
     if agent.prioritized_replay:
         return sample(batch_size, agent.prioritized_replay_beta0)
     return sample(batch_size)
@@ -79,14 +78,10 @@ def _prepare_batch(
     batch_size,
     flat,
     reward_apply,
-    series_spec: SeriesSpec | None = None,
+    series_spec: SeriesSpec,
 ):
-    if "obs_series" in batch:
-        if series_spec is None:
-            raise ValueError("obs_series requires a SeriesSpec")
-        # Registered static: the spec follows the batch through reshape and scan with no
-        # array leaves. The observations stay in their stored dtype until a single update.
-        batch["series_spec"] = series_spec
+    # The static spec follows the batch through reshape and scan without array leaves.
+    batch["series_spec"] = series_spec
     if "weights" in batch:
         # The scale that a replay gives its weights depends on the backend and on the sample size.
         # Every update divides them by the largest weight of its own minibatch instead.
@@ -107,13 +102,12 @@ def unpack_minibatch(batch, *, obs_apply=None, obs_stats=None):
 
     Sequences stay packed: only their learner knows which of the steps it reads.
     """
+    if all(view.next_offset is None for view in batch["series_spec"].values()):
+        return batch
     batch = dict(batch)
-    if "obs_series" in batch and any(
-        view.next_offset is not None for view in batch["series_spec"].values()
-    ):
-        batch["obses"], batch["nxtobses"] = extract_obs_pair(
-            batch.pop("obs_series"), batch.pop("series_spec")
-        )
+    batch["obses"], batch["nxtobses"] = extract_obs_pair(
+        batch.pop("obs_series"), batch.pop("series_spec")
+    )
     if obs_stats is not None:
         batch["obses"] = obs_apply(batch["obses"], obs_stats)
         batch["nxtobses"] = obs_apply(batch["nxtobses"], obs_stats)
@@ -142,8 +136,7 @@ def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
     """
     learner, replay_state, replay_key = carry
     replay = agent.replay_buffer
-    sample = replay._sample_series if agent._series_spec is not None else replay._sample
-    sample = _of_sequences(sample, getattr(agent, "_sequence_length", None))
+    sample = _of_sequences(replay._sample_series, getattr(agent, "_sequence_length", None))
     replay_key, data = sample(
         replay_state, replay_key, agent.batch_size, agent.prioritized_replay_beta0
     )
@@ -170,7 +163,7 @@ def zeros_like_outputs(outputs, sharding):
 
 
 def prepare_replay_batch(
-    data, *, chunk_size, batch_size, flat=False, rewards=None, series_spec: SeriesSpec | None = None
+    data, *, chunk_size, batch_size, series_spec: SeriesSpec, flat=False, rewards=None
 ):
     """Host replay sample -> learner batch with one explicit transfer and one compiled call.
 
