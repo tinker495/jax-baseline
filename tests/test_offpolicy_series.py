@@ -5,6 +5,7 @@ The series layout, gather count and scan dtypes come from the contract in #207.
 """
 
 import re
+from contextlib import contextmanager
 from dataclasses import replace
 from importlib import import_module
 from unittest.mock import patch
@@ -239,6 +240,51 @@ def q_agent(replay):
     )
 
 
+class SeriesOnly:
+    """Forwards to a host replay and fails on ``sample``. Methods of ferrb itself are read-only."""
+
+    def __init__(self, replay):
+        self.replay = replay
+        self.series_drawn = 0
+
+    def __getattr__(self, name):
+        return getattr(self.replay, name)
+
+    # Protocol checks do not see what ``__getattr__`` forwards.
+    def __len__(self):
+        return len(self.replay)
+
+    def add(self, *args, **kwargs):
+        return self.replay.add(*args, **kwargs)
+
+    def update_priorities(self, *args, **kwargs):
+        return self.replay.update_priorities(*args, **kwargs)
+
+    def series_spec(self, **kwargs):
+        return self.replay.series_spec(**kwargs)
+
+    def sample_series(self, *args, **kwargs):
+        self.series_drawn += 1
+        return self.replay.sample_series(*args, **kwargs)
+
+    def sample(self, *_, **__):
+        raise AssertionError("legacy sample")
+
+
+@contextmanager
+def no_legacy_sample(agent):
+    """Training inside may draw series only, and must draw some."""
+    replay = agent.replay_buffer
+    if isinstance(replay, DeviceSeriesReplay):
+        with patch.object(replay, "_sample", side_effect=AssertionError("legacy sample")):
+            yield
+        return
+    spy = SeriesOnly(replay)
+    with patch.object(agent, "replay_buffer", spy):
+        yield
+    assert spy.series_drawn > 0
+
+
 # Author: ksjung (tinker495). Two actual DQN updates must equal sequential applications of
 # the unchanged update rule on the legacy sample, including the device replay's second draw.
 @pytest.mark.parametrize("factory", [make_replay_buffer, device_replay])
@@ -262,8 +308,7 @@ def test_dqn_trains_on_series(factory):
     update = jax.jit(agent._train_step, static_argnames="diagnostics")
     for step, batch in enumerate(batches, 1):
         state = update(*state, np.int32(step), None, **batch, diagnostics=False)[:3]
-    legacy_method = "_sample" if factory is device_replay else "sample"
-    with patch.object(replay, legacy_method, side_effect=AssertionError("legacy sample")):
+    with no_legacy_sample(agent):
         assert np.isfinite(agent.train_step(1, 2))
     assert_close(agent._train_state, state)
     if factory is device_replay:
@@ -290,7 +335,7 @@ def test_dpg_trains_on_series(name):
         batch = jax.tree.map(lambda x, step=step: x[(step - 1) * BATCH : step * BATCH], rows)
         key, subkey = jax.random.split(key)
         state, _ = update(state, subkey, np.int32(step), agent._update_flags(step, False), **batch)
-    with patch.object(agent.replay_buffer, "sample", side_effect=AssertionError("legacy sample")):
+    with no_legacy_sample(agent):
         assert np.isfinite(agent.train_step(1, 2))
     assert_same(agent._train_key, key)
     assert_close(agent._train_state, state)
