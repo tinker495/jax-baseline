@@ -224,6 +224,11 @@ IMPALA TPPO는 replay를 켜고(`--buffer_size`가 0보다 큼) 연속 행동을
 
 `Simba`와 `Simba-v2`는 [모델 JSON](models.md)에서 선택하며 Flax backend가 필요합니다.
 
+## 참고 문서
+
+- [시계열 관측 메모리 규약](timeseries_memory.md)
+- [Loss 지표 정의](../loss_metrics.md)
+
 ## 성능 비교
 
 - [DQN 5M](../dqn_5m.md)

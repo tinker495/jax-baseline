@@ -70,6 +70,35 @@ class PrioritizedReplayBuffer(ReplayBuffer, Protocol):
 
 
 @runtime_checkable
+class SeriesReplay(Protocol):
+    """Replay that returns observations as the series of :mod:`jaxbl.core.timeseries`.
+
+    Without ``sequence_length`` both methods describe transitions, with it sequences of that many
+    steps.
+    """
+
+    def series_spec(
+        self, *, sequence_length: int | None = None
+    ) -> dict[str, tuple[int, int | None]]:
+        """``(window, next_offset)`` per observation key; see ``SeriesSpec.from_mapping``."""
+        ...
+
+    def sample_series(
+        self,
+        batch_size: int,
+        beta: float = 0.4,
+        *,
+        sequence_length: int | None = None,
+        uniform: bool = False,
+    ) -> dict[str, Any]:
+        """A batch with ``obs_series`` in place of ``obses`` and ``nxtobses``.
+
+        Sequences add ``filled``, the steps before their end.
+        """
+        ...
+
+
+@runtime_checkable
 class DeviceReplayBuffer(ReplayBuffer, Protocol):
     """Device-resident replay supporting fused compiled add/sample/priority steps.
 
