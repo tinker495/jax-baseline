@@ -139,7 +139,13 @@ class DeviceSeriesReplay(DeviceReplayBuffer, SeriesReplay, Protocol):
     """A device replay that can draw series inside a compiled learner update."""
 
     def _sample_series(
-        self, state: Any, key: jax.Array, batch_size: int, beta: float
+        self,
+        state: Any,
+        key: jax.Array,
+        batch_size: int,
+        beta: float,
+        *,
+        sequence_length: int | None = None,
     ) -> tuple[jax.Array, dict[str, Any]]:
         ...
 

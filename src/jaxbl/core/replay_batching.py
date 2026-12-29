@@ -5,6 +5,8 @@ their priorities one download. A device replay moves nothing: every update of th
 its own minibatch inside the compiled call.
 """
 
+from functools import partial
+
 import jax
 import numpy as np
 
@@ -16,8 +18,22 @@ from jaxbl.core.replay_protocol import (
 from jaxbl.core.timeseries import SeriesSpec, extract_obs_pair
 
 
-def transition_spec(replay) -> SeriesSpec | None:
-    """Resolve the transition layout once, when the learner creates its replay."""
+def _of_sequences(method, sequence_length):
+    """A series method of a replay, bound to a sequence length if there is one.
+
+    Transition replays need not know the argument, so they are never passed it.
+    """
+    if sequence_length is None:
+        return method
+    return partial(method, sequence_length=sequence_length)
+
+
+def transition_spec(replay, *, sequence_length: int | None = None) -> SeriesSpec | None:
+    """Resolve the layout once, when the learner creates its replay.
+
+    Learners that train on sequences instead of transitions pass their ``sequence_length`` and keep
+    it as ``_sequence_length``.
+    """
     if not isinstance(replay, SeriesReplay):
         return None
     # Protocol checks alone can miss an instance that shadows a method with None.
@@ -25,12 +41,13 @@ def transition_spec(replay) -> SeriesSpec | None:
         not isinstance(replay, DeviceSeriesReplay) or not callable(replay._sample_series)
     ):
         raise TypeError("Device series replay requires a callable _sample_series")
-    return SeriesSpec.from_mapping(replay.series_spec())
+    return SeriesSpec.from_mapping(_of_sequences(replay.series_spec, sequence_length)())
 
 
 def sample_batch(agent, batch_size):
     replay = agent.replay_buffer
     sample = replay.sample_series if agent._series_spec is not None else replay.sample
+    sample = _of_sequences(sample, getattr(agent, "_sequence_length", None))
     if agent.prioritized_replay:
         return sample(batch_size, agent.prioritized_replay_beta0)
     return sample(batch_size)
@@ -86,9 +103,14 @@ def _prepare_batch(
 
 
 def unpack_minibatch(batch, *, obs_apply=None, obs_stats=None):
-    """Read and normalize just one update's observations inside the learner scan."""
+    """Read and normalize just one update's observations inside the learner scan.
+
+    Sequences stay packed: only their learner knows which of the steps it reads.
+    """
     batch = dict(batch)
-    if "obs_series" in batch:
+    if "obs_series" in batch and any(
+        view.next_offset is not None for view in batch["series_spec"].values()
+    ):
         batch["obses"], batch["nxtobses"] = extract_obs_pair(
             batch.pop("obs_series"), batch.pop("series_spec")
         )
@@ -121,6 +143,7 @@ def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
     learner, replay_state, replay_key = carry
     replay = agent.replay_buffer
     sample = replay._sample_series if agent._series_spec is not None else replay._sample
+    sample = _of_sequences(sample, getattr(agent, "_sequence_length", None))
     replay_key, data = sample(
         replay_state, replay_key, agent.batch_size, agent.prioritized_replay_beta0
     )
