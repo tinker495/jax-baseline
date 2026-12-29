@@ -169,6 +169,7 @@ def get_env_builder(
     jax_arrays=False,
     reuse_for_eval=False,
     share_actor_obs=False,
+    capture_terminal_obs: bool = True,
 ):
     if env_backend not in ENV_BACKENDS:
         raise ValueError(f"env_backend must be one of {ENV_BACKENDS}, got {env_backend!r}")
@@ -219,7 +220,9 @@ def get_env_builder(
             metric_suffixes=metric_suffixes,
         )
 
-    def env_builder(worker=1, render_mode=None, seed=None):
+    def env_builder(
+        worker=1, render_mode=None, seed=None, *, capture_terminal_obs=capture_terminal_obs
+    ):
         if env_backend == "mjlab":
             from env_builder.mjlab_env import make_mjlab_env
 
@@ -234,13 +237,18 @@ def get_env_builder(
                 jax_arrays=jax_arrays,
                 reuse_for_eval=reuse_for_eval and render_mode is None,
                 share_actor_obs=share_actor_obs,
+                capture_terminal_obs=capture_terminal_obs,
             )
         if env_backend == "isaaclab":
             from env_builder.isaaclab_env import make_isaaclab_env
 
             if render_mode is not None:
                 raise ValueError("The Isaac Lab adapter is headless and cannot render")
-            return make_isaaclab_env(**isaaclab_options(worker, seed), jax_arrays=jax_arrays)
+            return make_isaaclab_env(
+                **isaaclab_options(worker, seed),
+                jax_arrays=jax_arrays,
+                capture_terminal_obs=capture_terminal_obs,
+            )
         # EnvPool only has vector environments, so one worker is a batch of one.
         if worker > 1 or env_backend == "envpool":
             return make_vector_env(
@@ -282,7 +290,7 @@ def get_env_builder(
             wrapped.frame_stack = {"unified_obs": depth}
         return wrapped
 
-    def make_eval_env(num_workers, seed, training_info):
+    def make_eval_env(num_workers, seed, training_info, capture_terminal_obs):
         if env_backend == "isaaclab":
             from env_builder.isaaclab_env import IsaacLabEvaluationEnv
 
@@ -292,20 +300,26 @@ def get_env_builder(
                 jax_arrays=jax_arrays,
                 env_info={**training_info, "runtime": runtime},
                 **isaaclab_options(num_workers, seed),
+                capture_terminal_obs=capture_terminal_obs,
             )
         return env_builder(
             num_workers,
             seed=seed,
             render_mode="rgb_array" if env_backend == "envpool" else None,
+            capture_terminal_obs=capture_terminal_obs,
         )
 
-    def prepare_envs(num_workers=1, seed=None):
+    def prepare_envs(num_workers=1, seed=None, *, capture_terminal_obs=capture_terminal_obs):
         eval_seed = None if seed is None else seed + 1
         env = eval_env = None
         try:
-            env = env_builder(num_workers, seed=seed)
+            env = env_builder(num_workers, seed=seed, capture_terminal_obs=capture_terminal_obs)
             info = get_env_info(env, env_name)
-            eval_env = env if reuse_for_eval else make_eval_env(num_workers, eval_seed, info)
+            eval_env = (
+                env
+                if reuse_for_eval
+                else make_eval_env(num_workers, eval_seed, info, capture_terminal_obs)
+            )
             return PreparedEnvSpec(
                 env=env,
                 eval_env=eval_env,

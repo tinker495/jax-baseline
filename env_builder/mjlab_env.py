@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import jax
@@ -32,6 +33,7 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
         *,
         reuse_for_eval=False,
         share_actor_obs=False,
+        capture_terminal_obs: bool = True,
     ):
         super().__init__(
             env,
@@ -39,7 +41,9 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
             observation_key=observation_key,
             jax_arrays=jax_arrays,
             share_actor_obs=share_actor_obs,
+            capture_terminal_obs=capture_terminal_obs,
         )
+        self.env.cfg.auto_reset = not capture_terminal_obs
         self._reuse_for_eval = reuse_for_eval
         self._frame = None
         self.reset(seed=seed)
@@ -51,14 +55,18 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
 
             validate_state_preservation(env)
 
-    def _snapshot(self, value):
-        if isinstance(value, Mapping):
-            return {key: self._snapshot(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return type(value)(self._snapshot(item) for item in value)
-        if isinstance(value, (self._torch.Tensor, np.ndarray, jax.Array)):
-            return self._array(value)
-        return value
+    def _info(self, info):
+        # Non-tensor metadata is outside the simulator packet.
+        def snapshot(value):
+            if isinstance(value, (np.ndarray, jax.Array)):
+                return (
+                    jax.numpy.array(value, copy=True)
+                    if self.jax_arrays
+                    else np.array(value, copy=True)
+                )
+            return value
+
+        return jax.tree.map(snapshot, {key: value for key, value in info.items() if key != "log"})
 
     def reset(self, *, seed: int | None = None) -> tuple[Observation, dict[str, Any]]:
         if self._pending is not None:
@@ -66,9 +74,7 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
         self._frame = None
         self._metrics = EnvMetrics(array_converter=_to_numpy)
         observation, info = self.env.reset(seed=seed)
-        self._obs = self._selected(observation)
-        info = self._snapshot({key: value for key, value in info.items() if key != "log"})
-        return self._obs, info
+        return self._initial_observation(observation, self._info(info))
 
     @property
     def metadata(self):
@@ -109,11 +115,12 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
     def _native_reset(self) -> Iterator[None]:
         """Evaluation never stores terminal successors, so mjlab resets finished rows inside
         step() and skips the adapter's separate reset call."""
+        previous = self.env.cfg.auto_reset
         self.env.cfg.auto_reset = True
         try:
             yield
         finally:
-            self.env.cfg.auto_reset = False
+            self.env.cfg.auto_reset = previous
 
     @contextmanager
     def evaluation_context(self) -> Iterator[None]:
@@ -156,31 +163,33 @@ class MjlabVectorizedEnv(TorchVectorizedEnv):
                 # Restore before evaluation_context restores manager-owned state.
                 self.env.curriculum_manager = curriculum
 
+    def _reset_rows(self, env_ids):
+        current, info = self.env.reset(env_ids=env_ids)
+        self._record_metrics(info["log"])
+        return self._selected(current)
+
     def step(self, action: Any) -> None:
         actions = self._native_actions(action)
         observation, reward, terminated, truncated, info = self.env.step(actions)
         self._record_metrics(info["log"])
         if self.env.render_mode == "rgb_array":
             self._frame = np.array(self.env.render(), copy=True)
-        # Snapshot terminal data before partial reset mutates simulator buffers.
-        successor = self._selected(observation)
-        done = terminated | truncated
-        reward = self._array(reward)
-        terminated, truncated = self._array(terminated.bool()), self._array(truncated.bool())
-        info = self._snapshot({key: value for key, value in info.items() if key != "log"})
-        self._obs = successor
-        # Native auto-reset (evaluation) already returned reset observations for done rows.
-        if self.env.cfg.auto_reset:
-            self._pending = successor, reward, terminated, truncated, info
-            return
-        done_ids = self._torch.nonzero(done, as_tuple=False).flatten()
-        if done_ids.numel():
-            current, reset_info = self.env.reset(env_ids=done_ids)
-            self._record_metrics(reset_info["log"])
-            current = self._selected(current)
-            # A partial reset may recompute noisy observations, so only the reset rows change.
-            self._obs = self._with_done_rows(successor, current, terminated, truncated)
-        self._pending = successor, reward, terminated, truncated, info
+        reset = None
+        if not self.env.cfg.auto_reset:
+            done_ids = self._torch.nonzero(terminated | truncated, as_tuple=False).flatten()
+            if done_ids.numel():
+                reset = partial(self._reset_rows, done_ids)
+
+        self._pending, current = self._transfer(
+            self._selected(observation),
+            reward,
+            terminated,
+            truncated,
+            info=self._info(info),
+            reset=reset,
+        )
+        # A partial reset may recompute noisy observations, so only the reset rows change.
+        self._obs = self._pending[0] if current is None else current
 
 
 class MjlabSingleEnv(SingleEnv):
@@ -280,6 +289,7 @@ def make_mjlab_env(
     jax_arrays=False,
     reuse_for_eval=False,
     share_actor_obs=False,
+    capture_terminal_obs: bool = True,
 ) -> MjlabSingleEnv | MjlabVectorizedEnv:
     if render_mode not in (None, "rgb_array"):
         raise ValueError("mjlab supports only render_mode=None or 'rgb_array'")
@@ -308,7 +318,7 @@ def make_mjlab_env(
         cfg.observations = {group: cfg.observations[group]}
     cfg.scene.num_envs = worker_num
     cfg.seed = seed
-    cfg.auto_reset = False
+    cfg.auto_reset = not capture_terminal_obs
     if episode_length is not None:
         cfg.episode_length_s = episode_length * (cfg.sim.mujoco.timestep * cfg.decimation)
     env = ManagerBasedRlEnv(cfg, device=device, render_mode=render_mode)
@@ -322,6 +332,7 @@ def make_mjlab_env(
             jax_arrays,
             reuse_for_eval=reuse_for_eval,
             share_actor_obs=share_actor_obs,
+            capture_terminal_obs=capture_terminal_obs,
         )
         return MjlabSingleEnv(vector) if worker_num == 1 else vector
     except Exception:

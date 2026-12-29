@@ -317,6 +317,7 @@ class Actor_Critic_Policy_Gradient_Family:
             self.num_workers,
             seed=self.seed,
             include_action_type=True,
+            capture_terminal_obs=False,  # Timeouts bootstrap from V(s_t).
         )
 
         self._series_spec = rollout_spec(

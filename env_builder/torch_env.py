@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import Any, ClassVar, TypeAlias
 
 import jax
@@ -32,9 +34,7 @@ def _merge_reset_rows(successor, current, terminated, truncated, xp=jnp):
     }
 
 
-_merge_reset_rows_compiled = jax.jit(_merge_reset_rows)
-
-# With jax 0.10.0 the import in TorchVectorizedEnv._array() let the reward normalizer read copies
+# With jax 0.10.0 the DLPack import let the reward normalizer read copies
 # that were not finished (reward_scale became inf or NaN). 0.12.2 is the oldest version tested clean.
 _MIN_JAX = (0, 12, 2)
 
@@ -46,6 +46,79 @@ def check_jax_version() -> None:
             f"jax_arrays needs JAX {'.'.join(map(str, _MIN_JAX))} or later, found {jax.__version__}: "
             "an older version can read simulator results before torch has written them"
         )
+
+
+class StepLayout:
+    """Static byte ranges shared by torch writes, NumPy views and the compiled JAX reader."""
+
+    def __init__(self, structure, specs):
+        self.structure = structure
+        self.fields = []
+        self.nbytes = 0
+        for shape, torch_dtype in specs:
+            dtype = np.dtype(str(torch_dtype).removeprefix("torch."))
+            start = (self.nbytes + 63) // 64 * 64
+            self.nbytes = start + math.prod(shape) * dtype.itemsize
+            self.fields.append((slice(start, self.nbytes), shape, dtype))
+        self.needs_x64 = any(dtype.itemsize == 8 for _, _, dtype in self.fields)
+        self.unpack_jax = jax.jit(self.unpack)
+
+    @staticmethod
+    @lru_cache(maxsize=64)
+    def for_specs(structure, specs):
+        # Cache only metadata. A packet may still be in flight at the next step.
+        return StepLayout(structure, specs)
+
+    @classmethod
+    def pack(cls, torch, transition, *, done_rows=None, reset=None):
+        """Copy the transition before any deferred reset can overwrite simulator buffers."""
+        if reset is not None:
+            done_rows = transition[0]  # Reserve matching fields for the reset observations.
+        tensors, structure = jax.tree.flatten((transition, done_rows))
+        specs = tuple((value.shape, value.dtype) for value in tensors)
+        layout = cls.for_specs(structure, specs)
+        # new_empty preserves the simulator device and tensor subclass. Never recycle an
+        # externally owned packet: the preceding JAX dispatch may still be reading it.
+        packet = tensors[0].new_empty(layout.nbytes, dtype=torch.uint8)
+
+        def write(fields, values):
+            for (region, shape, _), value in zip(fields, values, strict=True):
+                # A typed destination handles strided sources without a contiguous temporary.
+                packet[region].view(value.dtype).view(shape).copy_(value.detach())
+
+        if reset is None:
+            write(layout.fields, tensors)
+        else:
+            split = len(tensors) - len(done_rows)
+            write(layout.fields[:split], tensors[:split])
+            rows = structure.children()[1].flatten_up_to(reset())
+            if tuple((value.shape, value.dtype) for value in rows) != specs[split:]:
+                raise ValueError("Reset observations changed shape or dtype")
+            write(layout.fields[split:], rows)
+        return layout, packet
+
+    def unpack(self, packet):
+        transition, done_rows = self.structure.unflatten(
+            packet[region].view(dtype).reshape(shape) for region, shape, dtype in self.fields
+        )
+        if done_rows is not None:
+            obs, _, terminated, truncated, _ = transition
+            xp = np if isinstance(packet, np.ndarray) else jnp
+            done_rows = _merge_reset_rows(obs, done_rows, terminated, truncated, xp)
+        return transition, done_rows
+
+    def read(self, torch, packet, jax_arrays):
+        if not jax_arrays:
+            return self.unpack(packet.cpu().numpy())
+        # DLPack makes JAX's stream wait for the writes on torch's stream. Neither force
+        # copy=True (segfaults on JAX 0.12.2 / torch 2.11) nor donate this external buffer.
+        with torch.cuda.device_of(packet):
+            data = jax.dlpack.from_dlpack(packet)
+        if self.needs_x64:
+            # Preserve int64 even when the learner uses JAX's default 32-bit mode.
+            with jax.enable_x64():
+                return self.unpack_jax(data)
+        return self.unpack_jax(data)
 
 
 class TorchVectorizedEnv(VectorizedEnv):
@@ -60,13 +133,21 @@ class TorchVectorizedEnv(VectorizedEnv):
     critic_group: ClassVar[str]
 
     def __init__(
-        self, env, torch, *, observation_key=None, jax_arrays=False, share_actor_obs=False
+        self,
+        env,
+        torch,
+        *,
+        observation_key=None,
+        jax_arrays=False,
+        share_actor_obs=False,
+        capture_terminal_obs: bool = True,
     ):
         if jax_arrays:
             check_jax_version()
         self.env = env
         self._torch = torch
         self.jax_arrays = jax_arrays
+        self.capture_terminal_obs = capture_terminal_obs
         self.worker_num = env.num_envs
         self._no_autoreset = jnp.zeros(self.worker_num, dtype=bool) if jax_arrays else None
         self._observation_key = observation_key
@@ -104,28 +185,43 @@ class TorchVectorizedEnv(VectorizedEnv):
             "autoreset_steps": False,
         }
 
-    def _array(self, value) -> Array:
-        if not self.jax_arrays:
-            return _to_numpy(value).copy()
-        if isinstance(value, self._torch.Tensor):
-            # Copy on torch's stream, because the simulator reuses its buffers. The import does not
-            # copy and does not block the host: from_dlpack() passes a stream of JAX's to
-            # torch.Tensor.__dlpack__(stream=...), which makes that stream wait, on the device, for
-            # an event on torch's current stream. device_of() makes that the stream of the clone's
-            # GPU. Do not let JAX copy instead: from_dlpack(copy=True) crashes the process (SIGSEGV
-            # with jax 0.12.2 and torch 2.11.0+cu128).
-            clone = value.detach().clone(memory_format=self._torch.contiguous_format)
-            with self._torch.cuda.device_of(clone):
-                return jax.dlpack.from_dlpack(clone)
-        return jnp.array(value, copy=True)
+    def _transfer(
+        self,
+        obs,
+        reward=None,
+        terminated=None,
+        truncated=None,
+        *,
+        info=None,
+        done_rows=None,
+        reset=None,
+    ):
+        """Cross once, merging optional finished rows in the same compiled call.
 
-    def _with_done_rows(self, observation, done_rows, terminated, truncated) -> Observation:
-        """``observation`` with the rows of finished episodes taken from ``done_rows``."""
-        if self.jax_arrays:
-            return _merge_reset_rows_compiled(observation, done_rows, terminated, truncated)
-        return _merge_reset_rows(observation, done_rows, terminated, truncated, xp=np)
+        Isaac supplies terminal rows saved before its native reset. MJLab supplies a reset
+        callback instead, so its pre-reset tensors can go straight into the packet.
+        """
+        metadata, info_tree = jax.tree.flatten(info)
+        extras = tuple(x for x in metadata if isinstance(x, self._torch.Tensor))
+        if reward is not None:
+            terminated, truncated = terminated.bool(), truncated.bool()
+        transition = (obs, reward, terminated, truncated, extras)
+        layout, packet = StepLayout.pack(self._torch, transition, done_rows=done_rows, reset=reset)
+        (obs, reward, terminated, truncated, extras), merged = layout.read(
+            self._torch, packet, self.jax_arrays
+        )
+        arrays = iter(extras)
+        info = info_tree.unflatten(
+            next(arrays) if isinstance(x, self._torch.Tensor) else x for x in metadata
+        )
+        return (obs, reward, terminated, truncated, info), merged
 
-    def _selected(self, observation) -> Observation:
+    def _initial_observation(self, observation, info=None):
+        (self._obs, _, _, _, info), _ = self._transfer(self._selected(observation), info=info)
+        return self._obs, info
+
+    def _selected(self, observation):
+        """Select native tensors before taking a snapshot of the whole step."""
         roles = {self.actor_group: "actor", self.critic_group: "critic"}
         if (
             self._observation_key is None
@@ -133,22 +229,20 @@ class TorchVectorizedEnv(VectorizedEnv):
             and roles.keys() <= observation.keys()
         ):
             shared = {key: value for key, value in observation.items() if key not in roles}
-            selected = normalize_observation(shared, array_converter=self._array) if shared else {}
+            selected = normalize_observation(shared, array_converter=None) if shared else {}
             for group, role in roles.items():
                 # share_actor_obs marks the actor group unified_, so the critic sees actor ⊕ critic
                 # like FlashSAC's IsaacLab wrapper; otherwise the critic sees its own group only.
                 prefix = "unified" if role == "actor" and self._share_actor_obs else role
                 for key, value in normalize_observation(
-                    observation[group], array_converter=self._array
+                    observation[group], array_converter=None
                 ).items():
                     name = f"{prefix}_{key.removeprefix('unified_')}"
                     if name in selected:
                         raise ValueError(f"Observation key {name!r} is produced twice")
                     selected[name] = value
             return dict(sorted(selected.items()))
-        return normalize_observation(
-            observation, self._observation_key, array_converter=self._array
-        )
+        return normalize_observation(observation, self._observation_key, array_converter=None)
 
     def _native_actions(self, action: Any):
         """Import a batch of actions as a float tensor on the simulator's device."""

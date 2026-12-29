@@ -75,8 +75,11 @@ def normalize_observation(observation, observation_key=None, *, array_converter=
     normalized = _flatten(observation, prefix=observation_key or "")
     if not normalized:
         raise ValueError("Observation must contain at least one array leaf")
+    # A batched simulator may defer conversion until the whole step is available.
     return {
-        f"unified_{key}": _numeric_array(value, array_converter)
+        f"unified_{key}": value
+        if array_converter is None
+        else _numeric_array(value, array_converter)
         for key, value in sorted(normalized.items())
     }
 

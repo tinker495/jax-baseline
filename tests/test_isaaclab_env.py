@@ -326,7 +326,7 @@ def test_a_step_hands_copies_to_jax_without_blocking_the_host(monkeypatch):
     successor, reward, terminated, truncated, _ = env.get_result()
 
     # The terminal and the next observation, the reward and the two flags.
-    assert len(imports) == 5
+    assert len(imports) == 1
     assert all(isinstance(tensor, CudaLikeTensor) for tensor, _, _ in imports)
     assert all((args, options) == ((), {}) for _, args, options in imports)
     simulator = {fake.position.data_ptr(), fake.reward.data_ptr()}

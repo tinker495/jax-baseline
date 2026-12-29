@@ -1,4 +1,6 @@
 from collections.abc import Sequence
+from functools import partial
+from inspect import signature
 
 import jax.numpy as jnp
 
@@ -69,11 +71,24 @@ def _validate_core_env_type(env_info: EnvInfo) -> str:
     return env_type
 
 
-def _prepare_envs(env_builder, num_workers=1, seed=None):
+def _prepare_envs(env_builder, num_workers, seed, capture_terminal_obs):
     prepare = getattr(env_builder, "prepare_envs", None)
+    if prepare is None and isinstance(env_builder, partial):
+        # A partial does not inherit the wrapped builder's adapter methods.
+        prepare = getattr(env_builder.func, "prepare_envs", None)
     if not callable(prepare):
         raise ValueError("Environment adapter must expose prepare_envs(num_workers=..., seed=...)")
-    prepared = prepare(num_workers=num_workers, seed=seed)
+    options = {"num_workers": num_workers, "seed": seed}
+    if not capture_terminal_obs:
+        # Legacy adapters have only num_workers and seed. Never retry a simulator start
+        # on TypeError: that error might come from inside the adapter.
+        try:
+            signature(prepare).bind(**options, capture_terminal_obs=False)
+        except (TypeError, ValueError):
+            pass
+        else:
+            options["capture_terminal_obs"] = False
+    prepared = prepare(**options)
     if not isinstance(prepared, PreparedEnvSpec):
         raise ValueError("prepare_envs must return PreparedEnvSpec")
     if prepared.eval_env is None:
@@ -83,12 +98,22 @@ def _prepare_envs(env_builder, num_workers=1, seed=None):
     return prepared
 
 
-def get_local_env_info(env_builder, num_workers=1, seed=None, include_action_type=False):
+def get_local_env_info(
+    env_builder,
+    num_workers=1,
+    seed=None,
+    include_action_type=False,
+    *,
+    capture_terminal_obs: bool = True,
+):
     """Extract standardized info from adapter-prepared train/eval envs.
+
+    Consumers that never use a terminal successor may opt out of its capture.
+    Adapters without this option continue to provide the full transition.
 
     Returns: (env, eval_env, observation_space, action_size, worker_size, env_type)
     """
-    prepared = _prepare_envs(env_builder, num_workers=num_workers, seed=seed)
+    prepared = _prepare_envs(env_builder, num_workers, seed, capture_terminal_obs)
     env_info = _require_env_info(prepared.env_info)
 
     observation_space = env_info["observation_space"]
