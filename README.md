@@ -222,6 +222,11 @@ IMPALA TPPO can intermittently produce `NaN` when replay is on (`--buffer_size` 
 
 `Simba` and `Simba-v2` are selected through the [model JSON](experiments/configs/models/README.md) and need the Flax backend.
 
+## Reference
+
+- [Timeseries Observation Memory Contract](docs/timeseries_memory.md)
+- [Loss Metrics Reference](docs/loss_metrics.md)
+
 ## Performance Comparison
 
 - [DQN 5M](docs/dqn_5m.md)
