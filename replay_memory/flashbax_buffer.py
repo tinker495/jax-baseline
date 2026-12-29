@@ -31,6 +31,7 @@ class _State(NamedTuple):
     steps: jax.Array  # added per worker
     last_nxtobs: Any  # of the newest step, to notice when the next one does not continue it
     last_open: jax.Array  # whether the newest step was stored and ended no episode
+    frame_contract_broken: jax.Array  # sticky until clear, read with the replay size
 
 
 def _set_priorities(tree, indexes, priorities):
@@ -94,9 +95,10 @@ class FlashbaxReplayBuffer:
     - A step continues the worker's episode if its ``obs`` is the last step's ``nxtobs``. Any other
       step, a new training session's or one that ``store_mask`` excludes, cuts the episode as a
       truncation would. At most every other step of a worker is excluded: the reset-only one.
-    - Flashbax stores whole steps of all workers, so ``buffer_size`` is rounded up to
-      ``max(2, ceil(buffer_size / worker_size))`` complete starts per worker. The floor of two, at
-      least ``2 * worker_size`` starts in all, keeps reset-only steps from emptying a ready replay.
+    - Flashbax rounds up to ``ceil(buffer_size / worker_size)`` complete positions per worker,
+      with a minimum of ``2 + 2 * (F - 1)`` for stacks of F frames (F = 1 without compression).
+      The extra history allows a reset-only row between real steps. Overwriting that history
+      can retire up to F - 1 of the oldest starts per worker. The incomplete tail is additional.
     - As in every Flashbax trajectory buffer, only complete windows are sampled: the first after
       ``(prediction_depth or n_step) + 1`` steps per worker.
     - The terminal ring has ``max(256, buffer_size // 64)`` slots, or more for many workers. When
@@ -107,6 +109,8 @@ class FlashbaxReplayBuffer:
     A life loss can end a return without resetting the frame stream.
     The main and terminal rings keep only the newest frame. A worker's full tip is retained
     to distinguish a continued stack from a reset, even across insertion blocks.
+    Invalid stacks are reported at the next host size query, including the first sampling
+    readiness check. Later draws do not synchronize to recheck the flag.
 
     ``add`` only copies host transitions into a staging block. Reading ``state`` first inserts the
     staged steps in their order, so a reader always sees every transition added before it. Device
@@ -250,6 +254,7 @@ class FlashbaxReplayBuffer:
             steps=index,
             last_nxtobs=last_nxtobs,
             last_open=flags,
+            frame_contract_broken=jnp.zeros((), bool),
         )
 
     def clear(self):
@@ -267,7 +272,16 @@ class FlashbaxReplayBuffer:
 
     def __len__(self):
         """Transitions that can be sampled. A host query: add/sample never wait for the device."""
-        return int(jax.device_get(self.state.block_counts).sum())
+        state = self.state
+        if not self._channels:
+            return int(jax.device_get(state.block_counts).sum())
+        counts, broken = jax.device_get((state.block_counts, state.frame_contract_broken))
+        if broken:
+            self._sample_ready = False
+            raise ValueError(
+                "frame stack neither continues the previous step nor repeats its reset frame"
+            )
+        return int(counts.sum())
 
     def add(self, obs_t, action, reward, nxtobs_t, terminated, truncated=False, store_mask=None):
         inputs = self._inputs(obs_t, action, reward, nxtobs_t, terminated, truncated, store_mask)
@@ -391,8 +405,13 @@ class FlashbaxReplayBuffer:
         ends = term_slot < slots
 
         rows = {**batch, "ends": ends[1:], "term_slot": term_slot[1:], "valid": active}
+        broken = state.frame_contract_broken
         if self._channels:
-            rows.update(self._frame_metadata(state, active, batch["obses"], same, latest))
+            metadata, violation = self._frame_metadata(
+                state, active, batch["obses"], nxtobs, same, latest
+            )
+            broken = broken | violation
+            rows.update(metadata)
             rows["obses"] = self._newest(rows["obses"])
         buf = trajectory_buffer.add(
             state.buf, jax.tree.map(lambda value: value.swapaxes(0, 1), rows)
@@ -431,10 +450,11 @@ class FlashbaxReplayBuffer:
                 for key, value in nxtobs.items()
             },
             last_open=still_open[-1],
+            frame_contract_broken=broken,
         )
         return self._update_live(state, count, lost), pending
 
-    def _frame_metadata(self, state, active, observations, same, latest):
+    def _frame_metadata(self, state, active, observations, nxtobs, same, latest):
         """Count frames independently of return boundaries, including through masked resets.
 
         A step contributes its newest frame. A life reset that took an unseen no-op
@@ -443,25 +463,33 @@ class FlashbaxReplayBuffer:
         """
         previous = (state.steps - 1) % self._times
         depth = state.buf.experience["stack_depth"][:, previous].astype(jnp.int32)
-        continued = jnp.all(jnp.stack([same[key] for key in self._channels]), axis=0)
-        repeats = []
-        for key, channels in self._channels.items():
-            obs = observations[key]
-            repeats.append(
-                jnp.all(obs[..., channels:] == obs[..., :-channels], axis=tuple(range(2, obs.ndim)))
-            )
+
+        def follows(before, after):
+            """All stacked keys must agree on the same one-frame shift."""
+            matches = []
+            for key, channels in self._channels.items():
+                overlap = before[key][..., channels:] == after[key][..., :-channels]
+                matches.append(jnp.all(overlap, axis=tuple(range(2, overlap.ndim))))
+            return jnp.all(jnp.stack(matches), axis=0)
+
         first = (depth == 0) & (latest[:-1] == 0)
-        restart = active & (first | (~continued & jnp.all(jnp.stack(repeats), axis=0)))
-        skipped = active & ~continued & ~restart
+        continued = ~first & jnp.all(jnp.stack([same[key] for key in self._channels]), axis=0)
+        restart = active & ~continued & follows(observations, observations)
+        tips = {key: nxtobs[key][:-1] for key in self._channels}
+        successors = {key: nxtobs[key][1:] for key in self._channels}
+        skipped = active & ~first & ~continued & ~restart & follows(tips, observations)
+        valid = (continued | restart | skipped) & follows(observations, successors)
+        violation = jnp.any(active & ~valid)
         count = active.astype(jnp.int32) + skipped
         # Subtract the cumulative count just before the latest reset. Widen before
         # addition so a stream longer than 255 frames never wraps to depth zero.
         end = jnp.cumsum(count, axis=0)
         start = jax.lax.cummax(jnp.where(restart, end - 1, -depth))
-        return {
+        metadata = {
             "stack_depth": jnp.minimum(end - start, self.n_frames).astype(jnp.uint8),
             "frame_count": count.astype(jnp.uint8),
         }
+        return metadata, violation
 
     def _lost_history(self, state, lost):
         """Retire stacks reaching back to an overwritten main or terminal frame."""

@@ -6,6 +6,7 @@ bytes, including channel order, reset padding and the successor at an episode bo
 
 import re
 from dataclasses import replace
+from unittest.mock import patch
 
 import ferrb
 import jax
@@ -16,6 +17,7 @@ from test_offpolicy_hotpath import MLP, assert_same
 from test_offpolicy_series import Builder
 
 from experiments.optimizers import make_optimizer_factory
+from jaxbl.BBF.bbf import BBF
 from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
     PriorityNeed,
@@ -23,10 +25,12 @@ from jaxbl.core.replay_protocol import (
 )
 from jaxbl.core.timeseries import LeafView, SeriesSpec
 from jaxbl.DQN.dqn import DQN
+from jaxbl.SPR.spr import SPR
 from jaxbl.TD3.td3 import TD3
 from model_builder.flax.dpg import td3_builder
 from model_builder.flax.qnet import dqn_builder
 from replay_memory.flashbax_buffer import FlashbaxReplayBuffer
+from replay_memory.replay_factory import make_replay_buffer
 
 CPU = jax.devices("cpu")[0]
 SPACE = {"gray": (2, 3, 4), "rgb": (3, 2, 12), "state": (2,)}
@@ -376,3 +380,129 @@ def test_terminal_eviction_across_life_losses():
         np.testing.assert_array_equal(
             batch["obs_series"]["pixels"].reshape(512, 8), expected_frames
         )
+
+
+def pixel_step(current, successor, done=False):
+    def obs(values):
+        return {"pixels": np.array(values, np.uint8).reshape(1, 1, 1, 4)}
+
+    return (
+        obs(current),
+        np.zeros((1, 2), np.float32),
+        np.ones(1, np.float32),
+        obs(successor),
+        np.array([done]),
+    )
+
+
+# Author: ksjung (tinker495). ferrb requires RepeatFirst at a fresh start and
+# three shared frames at each shift, even for a terminal successor. Arbitrary
+# four-channel data must never silently pass as a stack.
+@pytest.mark.parametrize(
+    "prior,obs,nxt",
+    [
+        (False, [1, 1, 1, 1], [7, 8, 9, 10]),
+        (False, [1, 2, 3, 4], [2, 3, 4, 5]),
+        (True, [6, 7, 8, 9], [7, 8, 9, 10]),
+        (False, [0, 0, 0, 1], [0, 0, 1, 2]),
+        (False, [1, 2, 3, 4], [5, 6, 7, 8]),
+    ],
+    ids=["terminal", "first", "jump", "zero-pad", "rgba"],
+)
+def test_reject_broken_frame_stream(prior, obs, nxt):
+    replay = FlashbaxReplayBuffer(need(space={"pixels": (1, 1, 4)}))
+    good = pixel_step([1, 1, 1, 1], [1, 1, 1, 2])
+    if prior:
+        replay.add(*good)
+    replay.add(*pixel_step(obs, nxt, done=True))
+    replay.add(*good)
+    message = "frame stack neither continues the previous step nor repeats its reset frame"
+    with pytest.raises(ValueError, match=message):
+        replay.sample(1)
+    with pytest.raises(ValueError, match=message):
+        replay.sample_series(1)
+
+
+# Author: ksjung (tinker495). A late violation must survive later valid additions
+# until a host size check. Masked rows are ignored and clear starts a new stream.
+def test_frame_validation_stays_on_device_between_size_checks():
+    replay = FlashbaxReplayBuffer(need(space={"pixels": (1, 1, 4)}))
+    good = jax.device_put(pixel_step([1, 1, 1, 1], [1, 1, 1, 2], done=True), CPU)
+    bad = jax.device_put(pixel_step([1, 1, 1, 1], [9, 9, 9, 9]), CPU)
+    replay.add(*good)
+    replay.add(*bad, store_mask=jax.device_put(np.array([False]), CPU))
+    replay.sample(1)
+    replay.sample_series(1)
+    with jax.transfer_guard("disallow"), patch("jax.device_get", side_effect=AssertionError):
+        replay.add(*good)
+        replay.sample(1)
+        replay.sample_series(1)
+        replay.add(*bad)
+        replay.add(*good)
+    with pytest.raises(ValueError, match="frame stack"):
+        len(replay)
+    with pytest.raises(ValueError, match="frame stack"):
+        replay.sample(1)
+    replay.clear()
+    assert len(replay) == 0
+
+
+# Author: ksjung (tinker495). Each of 32 workers can write a terminal per
+# step. Retain the full window, two reserve steps and six possible history
+# rows (three previous frames, each separated by a reset-only step).
+def test_terminal_capacity_reserves_stack_history():
+    request = need(32, 3, capacity=64, space={"pixels": (1, 1, 4)})
+    replay = FlashbaxReplayBuffer(request)
+    assert replay.state.terminal["obses"]["pixels"].shape == (32 * (4 + 2 + 6), 1, 1, 1)
+
+
+# Author: ksjung (tinker495). Device replay supports multi-worker compressed
+# requests for transitions and self-prediction. Substitute CPU only at allocation.
+@pytest.mark.parametrize("length", [None, 5])
+def test_factory_routes_compressed_device_replay(length):
+    request = replace(need(4, length=length, space={"pixels": (2, 2, 9)}), n_frames=3, device=None)
+    with patch(
+        "replay_memory.flashbax_buffer.FlashbaxReplayBuffer",
+        side_effect=lambda config: FlashbaxReplayBuffer(replace(config, device=CPU)),
+    ):
+        replay = make_replay_buffer(request)
+    assert replay.series_spec(sequence_length=length) == {"pixels": (3, None if length else 1)}
+    assert replay.state.buf.experience["obses"]["pixels"].shape == (4, 23 + (length or 1), 2, 2, 3)
+
+
+# Author: ksjung (tinker495). Use each learner's own replay request. SPR's
+# five-step prediction and BBF's ten-step return must both include the full
+# first stack and one new frame per subsequent observation.
+@pytest.mark.parametrize("learner,length", [(SPR, 5), (BBF, 10)])
+def test_self_prediction_compressed_replay(learner, length):
+    agent = learner(
+        Builder((36, 36, 4)),
+        None,
+        _init_setup_model=False,
+        compress_memory=True,
+        batch_size=2,
+        buffer_size=32,
+        memory_backend="cpu",
+        use_checkpointing=False,
+        optimizer_factory=make_optimizer_factory("adam"),
+        replay_factory=lambda request: FlashbaxReplayBuffer(
+            replace(request, memory_backend="gpu", device=CPU)
+        ),
+    )
+    replay = agent.replay_buffer
+
+    def obs(t):
+        channels = np.maximum(0, t + np.arange(-3, 1)).astype(np.uint8)
+        return {"unified_obs": np.broadcast_to(channels, (1, 36, 36, 4))}
+
+    for t in range(length + 1):
+        replay.add(obs(t), np.zeros((1, 1)), np.ones(1), obs(t + 1), np.zeros(1, bool))
+    # Only the first start is complete.
+    data = replay.sample_series(2, sequence_length=length)
+    series = np.asarray(data["obs_series"]["unified_obs"])
+    assert series.shape == (2, length + 4, 36, 36, 1)
+    np.testing.assert_array_equal(series[0, :, 0, 0, 0], np.maximum(0, np.arange(-3, length + 1)))
+    whole = np.asarray(replay.sample(2)["obses"]["unified_obs"])
+    np.testing.assert_array_equal(
+        whole[0], np.concatenate([obs(t)["unified_obs"] for t in range(length + 1)])
+    )
