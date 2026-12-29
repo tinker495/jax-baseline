@@ -6,11 +6,17 @@ runtime:
 base:
   # 20 evaluations over the whole run (was hardcoded ~100)
   eval_num: 20
+  log_interval: 1000
   experiment_name: DQN_Asterix100k
   env: AsterixNoFrameskip-v4
   learning_rate: 0.00005
   model: ../models/mlp_512x1_relu.json
   optimizer: adamw
+  # Replay stores one frame per step instead of whole stacks: 7,056 instead of 28,224 bytes per
+  # row, about 0.7 instead of 2.8 GB for 1e5 rows. SPR and BBF also upload single frames, 9
+  # instead of 24 per sequence (SPR) and 14 instead of 44 (BBF). DQN and C51 use n_step 3, whose
+  # endpoints share no whole stack, and still upload 8 frames per transition.
+  compress_memory: true
 variants:
   # Group 1: train_freq=4, gradient_steps=1
   # Kept on single updates as the 1/4 replay-ratio baseline for Groups 2-3: grouped updates

@@ -78,4 +78,4 @@ conflicts = [
 ]
 
 [tool.uv.sources]
-ferrb = { git = "https://github.com/tinker495/ferrb", tag = "v0.2.0" }
+ferrb = { git = "https://github.com/tinker495/ferrb", tag = "v0.3.0" }
