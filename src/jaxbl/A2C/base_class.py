@@ -20,14 +20,22 @@ from jaxbl.core.env_protocols import (
     log_environment_metrics,
     vector_autoreset_mask,
 )
-from jaxbl.core.epoch_buffer import EpochBuffer, clear_invalid_rows, encode_transition_flags
+from jaxbl.core.epoch_buffer import (
+    EpochBuffer,
+    clear_invalid_rows,
+    encode_transition_flags,
+)
 from jaxbl.core.eval import (
     _normalize_action_for_step,
     eval_due,
     evaluate_policy,
     record_and_test,
 )
-from jaxbl.core.normalization import RunningMeanStd, apply_empirical, update_moments_masked
+from jaxbl.core.normalization import (
+    RunningMeanStd,
+    apply_empirical,
+    update_moments_masked,
+)
 from jaxbl.core.replay_protocol import select_replay_device
 from jaxbl.core.rollout_stats import (
     DeviceEpisodeReports,
@@ -630,7 +638,9 @@ class Actor_Critic_Policy_Gradient_Family:
             if terminated or truncated:
                 next_obs = {key: value.copy() for key, value in next_obs.items()}
                 action_observation, _ = self.env.reset()
-                action_observation = self._rollout_observation(batch_observation(action_observation))
+                action_observation = self._rollout_observation(
+                    batch_observation(action_observation)
+                )
             else:
                 next_obs = self._rollout_observation(next_obs)
                 action_observation = next_obs
