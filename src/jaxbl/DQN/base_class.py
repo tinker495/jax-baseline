@@ -30,7 +30,7 @@ from jaxbl.core.rollout_stats import EpisodeTracker
 from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.core.training_session import TrainingSession, off_policy_loop
 from jaxbl.core.update_schedule import SCAN_UNROLL
-from jaxbl.DQN.training import QNetTrainingLifecycle, QNetTrainReport, QNetTrainResult
+from jaxbl.DQN.training import QNetTrainingLifecycle, QNetTrainReport
 from jaxbl.math.metrics import MetricTotals
 from jaxbl.optim import OptimizerFactory, require_optimizer_factory
 
@@ -312,20 +312,14 @@ class Q_Network_Family:
     def _train_state(self, state):
         self.params, self.target_params, self.opt_state = state
 
-    def _train_chunk(self, data, contexts):
-        return QNetTrainResult.from_values(
-            *self._run_update(self._compiled_chunk, data, diagnostics=contexts[0].diagnostics),
-            update_count=len(contexts),
-        )
+    def _train_chunk(self, inputs, contexts, run):
+        """Train a chunk on an uploaded host sample; ``run(inputs, contexts)`` is the lifecycle's
+        compiled call."""
+        return run(inputs, contexts)
 
-    def _run_update(self, update, data, **static):
-        # The lifecycle already placed the batch on device; PER indexes stay where the
-        # replay produced them for the priority write-back.
-        batch = {key: value for key, value in data.items() if key != "indexes"}
-        self._train_state, self._train_key, self._update_count, outputs = update(
-            self._train_state, self._train_key, self._update_count, batch, **static
-        )
-        return outputs
+    def _chunk_flags(self, contexts):
+        """Static flags of ``_chunk_scan``, hashable."""
+        return (("diagnostics", contexts[0].diagnostics),)
 
     def _train_from_replay(self, contexts, run):
         """Train a chunk on a device replay; ``run(contexts)`` is the lifecycle's compiled call."""
@@ -417,7 +411,6 @@ class Q_Network_Family:
         self._get_actions = jax.jit(self._get_actions)
         self._compiled_behavior = jax.jit(self._behavior_step)
         self._compiled_greedy = jax.jit(self._greedy_step)
-        self._compiled_chunk = jax.jit(self._chunk_scan, static_argnames="diagnostics")
         # Acting, evaluation and updates each carry their own device PRNG key, so the
         # training stream does not depend on how often evaluation runs.
         self._action_key, self._eval_key, self._train_key = (next(self.key_seq) for _ in range(3))
