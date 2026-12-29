@@ -17,7 +17,6 @@ from jaxbl.core.replay_protocol import (
 from jaxbl.core.timeseries import extract_and_augment, extract_windows
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.DQN.base_class import Q_Network_Family, device_update_count
-from jaxbl.DQN.training import QNetTrainResult
 from jaxbl.math.distributional import (
     MunchausenSpec,
     distributional_td_target,
@@ -240,11 +239,6 @@ class SPR(Q_Network_Family):
 
     def _compile_common_functions(self):
         super()._compile_common_functions()
-        # One call scans a whole chunk; its reset positions and return horizon are part of
-        # the executable.
-        self._compiled_update = jax.jit(
-            self._update, static_argnames=("diagnostics", "resets", "horizon")
-        )
         self._compiled_action_churn = jax.jit(self._action_churn)
         self._compiled_peek = jax.jit(self._peek_series)
 
@@ -252,24 +246,25 @@ class SPR(Q_Network_Family):
         # `_train_step` scans every batch_size slice of `data` as its own update.
         return data["actions"].shape[0] // self.batch_size
 
-    def _train_chunk(self, data, contexts):
-        # One call runs the whole chunk: schedule from its first update, probe on its last.
-        first, last = contexts[0], contexts[-1]
-        online_before, target_before = self.params, self.target_params
-        result = QNetTrainResult.from_values(
-            *self._run_update(
-                self._compiled_update,
-                data,
-                diagnostics=first.diagnostics,
-                resets=tuple(index for index, context in enumerate(contexts) if context.reset),
-                horizon=self._return_horizon(first.train_steps_count),
-            ),
-            update_count=len(contexts),
+    def _chunk_scan(self, state, key, count, data, **static):
+        # `_train_step` itself scans the updates of a flat chunk.
+        return self._update(state, key, count, data, **static)
+
+    def _chunk_flags(self, contexts):
+        # The reset positions and the return horizon of a chunk are part of its executable.
+        return (
+            ("diagnostics", contexts[0].diagnostics),
+            ("resets", tuple(index for index, context in enumerate(contexts) if context.reset)),
+            ("horizon", self._return_horizon(contexts[0].train_steps_count)),
         )
-        if last.collect_diagnostics:
+
+    def _train_chunk(self, inputs, contexts, run):
+        online_before, target_before = self.params, self.target_params
+        result = run(inputs, contexts)
+        if contexts[-1].collect_diagnostics:
             result.report.metrics.update(
                 self._action_churn_metrics(
-                    online_before, target_before, data["obs_series"], len(contexts)
+                    online_before, target_before, inputs["obs_series"], len(contexts)
                 )
             )
         return result

@@ -70,13 +70,11 @@ def host_priority_values(values):
     return np.asarray(jax.device_get(values)).reshape(-1)
 
 
-@jax.jit(static_argnames=("chunk_size", "batch_size", "flat", "reward_apply"))
+@jax.jit(static_argnames=("chunk_size", "reward_apply"))
 def _prepare_batch(
     batch,
     reward_stats,
     chunk_size,
-    batch_size,
-    flat,
     reward_apply,
     series_spec: SeriesSpec,
 ):
@@ -88,10 +86,6 @@ def _prepare_batch(
         weights = batch["weights"].reshape((chunk_size, -1))
         weights = weights / weights.max(axis=1, keepdims=True)
         batch["weights"] = weights.reshape(batch["weights"].shape)
-    if not flat:
-        batch = jax.tree.map(
-            lambda value: value.reshape((chunk_size, batch_size, *value.shape[1:])), batch
-        )
     if reward_apply is not None:
         batch["rewards"] = reward_apply(batch["rewards"], reward_stats)
     return batch
@@ -115,13 +109,16 @@ def unpack_minibatch(batch, *, obs_apply=None, obs_stats=None):
 
 
 def learner_batches(data, *, agent, chunk_size, reward_stats):
-    """Prepare weights and rewards without expanding observation windows."""
+    """Prepare weights and rewards without expanding observation windows.
+
+    PER weights are divided by the largest weight of their own update's minibatch, whether ``data``
+    is flat or already split into ``(chunk, batch, ...)``. Rewards are normalized if there are
+    ``reward_stats``. ``indexes`` stays with the sample.
+    """
     return _prepare_batch(
         {name: value for name, value in data.items() if name != "indexes"},
         reward_stats,
         chunk_size=chunk_size,
-        batch_size=agent.batch_size,
-        flat=True,
         series_spec=agent._series_spec,
         reward_apply=None if reward_stats is None else agent.reward_normalizer.apply,
     )
@@ -160,28 +157,3 @@ def zeros_like_outputs(outputs, sharding):
     return jax.device_put(
         jax.tree.map(lambda leaf: np.zeros(leaf.shape, leaf.dtype), outputs), sharding
     )
-
-
-def prepare_replay_batch(
-    data, *, chunk_size, batch_size, series_spec: SeriesSpec, flat=False, rewards=None
-):
-    """Host replay sample -> learner batch with one explicit transfer and one compiled call.
-
-    PER weights are divided by the largest weight of their update's minibatch. A sample
-    (``chunk_size`` updates of ``batch_size``) becomes ``(chunk, batch, ...)``, or stays flat for
-    learners that slice the chunk themselves (``flat``). Rewards are normalized with the
-    current device statistics. ``indexes`` stays on the host for the priority write-back.
-    """
-    batch = jax.device_put({name: value for name, value in data.items() if name != "indexes"})
-    batch = _prepare_batch(
-        batch,
-        None if rewards is None else rewards.stats,
-        chunk_size=chunk_size,
-        batch_size=batch_size,
-        flat=flat,
-        series_spec=series_spec,
-        reward_apply=None if rewards is None else rewards.apply,
-    )
-    if "indexes" in data:
-        batch["indexes"] = data["indexes"]
-    return batch
