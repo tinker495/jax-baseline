@@ -85,6 +85,8 @@ All figures below compare the exact observation payload (bytes transferred / hel
 
 For Atari, `episode_starts` marks where the stack repeats the first frame. Both `EpochBuffer` and `_compiled_rollout` keep reset-only rows, including the frames EnvPool continues to use after a lost life.
 
+Without observation normalization, on-policy rollouts also carry the critic's `values` `(W, T)` of the acting states. They come from the policy's own CNN pass, so the update evaluates only the final bootstrap state. With `obs_rms_norm`, an update first moves the statistics and therefore evaluates all `T + 1` states. So does the update of a custom model whose actor has no `encode`, because its critic may need a PRNG key.
+
 ______________________________________________________________________
 
 ## Core API Quick Reference

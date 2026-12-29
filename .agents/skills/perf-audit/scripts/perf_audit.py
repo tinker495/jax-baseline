@@ -345,8 +345,8 @@ class Audit:
                 self._rollout_size = agent.batch_size * agent.worker_size
                 learn_compiled(ctx)
 
-            def audited_rollout(actor_params, critic_params, carry):
-                result = rollout(actor_params, critic_params, carry)
+            def audited_rollout(*args):
+                result = rollout(*args)
                 *_, self._pending_env_steps = result[0]
                 return result
 

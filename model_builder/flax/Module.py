@@ -22,7 +22,7 @@ from model_builder.model_config import (
     MLPConfig,
     ModelConfig,
 )
-from model_builder.utils import observation_role_keys
+from model_builder.utils import embed_unless_encoded, observation_role_keys
 
 
 class ResBlock(nn.Module):
@@ -197,7 +197,9 @@ class PreProcess(nn.Module):
 
     @nn.compact
     def __call__(self, obses: dict[str, jnp.ndarray], shared_features=None) -> jnp.ndarray:
-        features = {key: embed(obses[key]) for key, embed in self.embedding.items()}
+        features = {
+            key: embed_unless_encoded(embed, obses[key]) for key, embed in self.embedding.items()
+        }
         if self.role == "critic":
             if shared_features is None:
                 raise ValueError("Critic preprocessing requires Actor-owned unified features")
@@ -208,7 +210,7 @@ class PreProcess(nn.Module):
 
     def shared_features(self, obses: dict[str, jnp.ndarray]):
         return {
-            key: embed(obses[key])
+            key: embed_unless_encoded(embed, obses[key])
             for key, embed in self.embedding.items()
             if key.startswith("unified_")
         }

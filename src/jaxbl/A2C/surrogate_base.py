@@ -9,7 +9,7 @@ from jaxbl.core.epoch_buffer import decode_transition_flags
 from jaxbl.core.timeseries import clear_invalid_rows, rollout_minibatches
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.math.metrics import rollout_metrics
-from jaxbl.math.param_updates import add_shared_critic_grad, select_update
+from jaxbl.math.param_updates import actor_critic_grads, select_update
 from jaxbl.math.returns import (
     get_gaes,
     masked_mean,
@@ -20,12 +20,13 @@ from jaxbl.optim import optimizer_metrics
 
 
 class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
-    """Shared minibatch-epoch surrogate policy-gradient machinery for PPO and SPO.
+    """Shared minibatch-epoch surrogate policy-gradient machinery for PPO, SPO and TPPO.
 
-    PPO and SPO share identical rollout preprocessing (GAE) and the
-    minibatch/epoch optimization loop; they differ only in the per-sample actor
-    loss supplied through ``_actor_loss_discrete``/``_actor_loss_continuous``
-    (wired to ``self._actor_loss`` by ``Actor_Critic_Policy_Gradient_Family``).
+    They share identical rollout preprocessing (GAE) and the minibatch/epoch
+    optimization loop; they differ only in the per-sample actor loss supplied
+    through ``_actor_loss_discrete``/``_actor_loss_continuous`` (wired to
+    ``self._actor_loss`` by ``Actor_Critic_Policy_Gradient_Family``) and in the
+    ``_policy_reference`` that this loss compares the policy with.
     """
 
     _store_old_policy = True
@@ -114,6 +115,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         old_policy,
         *,
         episode_starts=None,
+        values=None,
         obs_rms_state=None,
     ):
         terminateds, truncateds, valid = decode_transition_flags(flags)
@@ -127,33 +129,29 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             valid,
             obs_rms_state,
             episode_starts,
+            values,
         )
-        pi_prob, old_distribution = old_policy
-        if self.action_type == "continuous":
-            old_mu, old_log_std = old_distribution
-            old_distribution = (old_mu, jnp.exp(old_log_std))
         adv = jax.vmap(get_gaes, in_axes=(0, 0, 0, 0, 0, None, None, 0))(
             rewards, terminateds, truncateds, value, next_value, self.gamma, self.lamda, valid
         )
         actions = jnp.vstack(actions)
         value = jnp.vstack(value)
-        old_policy = (jnp.vstack(pi_prob), jax.tree.map(jnp.vstack, old_distribution))
+        reference = self._policy_reference(*jax.tree.map(jnp.vstack, old_policy))
         adv = jnp.vstack(adv)
         valid = valid.reshape(-1, 1)
         targets = value + adv
         metrics = rollout_metrics(value, targets, adv, valid)
         if self.gae_normalize and self.gae_normalize_scope == "batch":
             adv = normalize_advantage(adv, valid)
-        data = obses, actions, value, targets, old_policy, adv, valid, metrics
+        data = obses, actions, value, targets, *reference, adv, valid, metrics
         return data if obs_rms_state is None else (data, obs_rms_state)
 
-    def _joint_loss(self, params, obs, act, oldv, target, old_policy, adv, key, valid):
-        # Actor parameters own the shared encoder. Both losses differentiate it through
-        # the same tree, and the value weight also reaches the private critic head.
-        actor, critic = params
-        objective, metrics = self._actor_loss(actor, obs, act, old_policy, adv, key, valid)
-        value_loss = self._critic_loss(critic, actor, obs, oldv, target, key, valid)
-        return objective + self.val_coef * value_loss, (objective, value_loss, metrics)
+    def _policy_reference(self, log_prob, distribution):
+        """The fixed inputs of the variant's actor loss from the policy that acted."""
+        if self.action_type == "continuous":
+            mu, log_std = distribution
+            distribution = (mu, jnp.exp(log_std))
+        return ((log_prob, distribution),)
 
     def _adapt_learning_rate(self, kl, *states, allow_kl_adapt=None):
         learning_rate = states[0].hyperparams["learning_rate"]
@@ -188,6 +186,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
         old_policy,
         *,
         episode_starts=None,
+        values=None,
         diagnostics,
         obs_rms_state=None,
     ):
@@ -201,6 +200,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             flags,
             old_policy,
             episode_starts=episode_starts,
+            values=values,
             obs_rms_state=obs_rms_state,
         )
         obs_stats = None
@@ -211,7 +211,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                 allow_kl_adapt = obs_rms_state[2] > 0
             data, obs_rms_state = data
             obs_stats = obs_rms_state[:2]
-        obses, actions, old_values, targets, old_policy, adv, valid, metrics = data
+        obses, actions, old_values, targets, *reference, adv, valid, metrics = data
 
         shuffle_obs, read_obs = rollout_minibatches(
             obses, obs_series, self._series_spec, episode_starts
@@ -227,23 +227,33 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
             actions_batch = actions[batch_idxes]
             old_values_batch = old_values[batch_idxes]
             targets_batch = targets[batch_idxes]
-            old_policy_batch = jax.tree.map(lambda value: value[batch_idxes], old_policy)
+            reference_batch = jax.tree.map(lambda value: value[batch_idxes], reference)
             adv_batch = adv[batch_idxes]
             valid_batch = valid[batch_idxes]
 
             def f(updates, input):
                 actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
-                obs, act, oldv, target, old_policy, adv, valid = input
+                obs, act, oldv, target, reference, adv, valid = input
                 obs = self._model_inputs(read_obs(obs, valid), obs_stats, valid)
                 if self.gae_normalize and self.gae_normalize_scope == "minibatch":
                     adv = normalize_advantage(adv, valid)
                 use_key, key = jax.random.split(key)
+                params = (actor_params, critic_params)
+                (actor_objective, c_loss, batch_metrics), grads = actor_critic_grads(
+                    self.actor,
+                    lambda actor, x: self._actor_loss(
+                        actor, x, act, *reference, adv, use_key, valid
+                    ),
+                    lambda critic, actor, x: self._critic_loss(
+                        critic, actor, x, oldv, target, use_key, valid
+                    ),
+                    params,
+                    obs,
+                    use_key,
+                    self.val_coef,
+                    joint=self.joint_optimization,
+                )
                 if self.joint_optimization:
-                    params = (actor_params, critic_params)
-                    (total_loss, aux), grads = jax.value_and_grad(self._joint_loss, has_aux=True)(
-                        params, obs, act, oldv, target, old_policy, adv, use_key, valid
-                    )
-                    actor_objective, c_loss, batch_metrics = aux
                     joint_opt_state = actor_opt_state
                     if self.desired_kl is not None:
                         (joint_opt_state,) = self._adapt_learning_rate(
@@ -256,13 +266,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                     )
                     actor_params, critic_params = optax.apply_updates(params, delta)
                 else:
-                    (actor_objective, batch_metrics), actor_grad = jax.value_and_grad(
-                        self._actor_loss, has_aux=True
-                    )(actor_params, obs, act, old_policy, adv, use_key, valid)
-                    c_loss, (critic_grad, shared_grad) = jax.value_and_grad(
-                        self._critic_loss, argnums=(0, 1)
-                    )(critic_params, actor_params, obs, oldv, target, use_key, valid)
-                    actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
+                    actor_grad, critic_grad = grads
                     if self.desired_kl is not None:
                         actor_opt_state, critic_opt_state = self._adapt_learning_rate(
                             batch_metrics["loss/kl_divergence"],
@@ -290,7 +294,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                 batch_metrics["loss/critic_loss"] = c_loss
                 batch_metrics["loss/actor_objective"] = actor_objective
                 if self.joint_optimization:
-                    batch_metrics["loss/total_loss"] = total_loss
+                    batch_metrics["loss/total_loss"] = actor_objective + self.val_coef * c_loss
                     batch_metrics.update(optimizer_metrics(actor_opt_state, "joint"))
                 else:
                     batch_metrics.update(optimizer_metrics(actor_opt_state, "actor"))
@@ -305,7 +309,7 @@ class SurrogatePolicyGradient(Actor_Critic_Policy_Gradient_Family):
                     actions_batch,
                     old_values_batch,
                     targets_batch,
-                    old_policy_batch,
+                    reference_batch,
                     adv_batch,
                     valid_batch,
                 ),

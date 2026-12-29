@@ -12,6 +12,7 @@ from model_builder.utils import (
     get_critic_apply_fn,
     print_flax_model_summary,
     split_actor_critic_kwargs,
+    with_shared_encoder,
 )
 
 
@@ -93,8 +94,8 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
 
         actor = ActorModel()
         critic = CriticModel()
-        actor_fn = get_apply_fn_flax_module(actor)
         shared_fn = get_apply_fn_flax_module(actor, method=actor.shared_features)
+        actor_fn = with_shared_encoder(get_apply_fn_flax_module(actor), shared_fn)
         critic_fn = get_critic_apply_fn(
             get_apply_fn_flax_module(critic), shared_fn, train_shared=True
         )

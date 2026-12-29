@@ -27,6 +27,7 @@ class SeriesEpochBatch(TypedDict):
     ``obs_series`` has ``T + window`` entries per key in their stored dtype.
     The last window is the observation after the rollout. A timeout bootstraps
     from its own observation, regardless of when the environment resets.
+    ``values`` are the critic's values ``(W, T)`` of the acting observations, if acting has them.
     """
 
     obs_series: dict[str, _Array]
@@ -35,6 +36,7 @@ class SeriesEpochBatch(TypedDict):
     rewards: _Array
     flags: _Array
     old_policy: NotRequired[OldPolicy]
+    values: NotRequired[_Array]
 
 
 _TERMINATED, _TRUNCATED, _VALID = np.uint8(1), np.uint8(2), np.uint8(4)
@@ -173,6 +175,7 @@ class EpochBuffer:
         flags,
         *,
         old_policy: OldPolicy | None = None,
+        values=None,
         episode_start=None,
     ):
         """Store one step. Call ``finish`` with the observation after the last step."""
@@ -205,6 +208,8 @@ class EpochBuffer:
         }
         if old_policy is not None:
             transition["old_policy"] = old_policy
+        if values is not None:
+            transition["values"] = _per_worker(values, None, self.worker_size)
         # One explicit transfer to the memory device (device leaves download to a CPU buffer,
         # host leaves upload to a GPU buffer); leaves already there stay in place.
         if self._compressed:

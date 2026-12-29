@@ -2,7 +2,7 @@ import haiku as hk
 import jax
 import jax.numpy as jnp
 
-from model_builder.utils import observation_role_keys
+from model_builder.utils import embed_unless_encoded, observation_role_keys
 
 HAIKU_MODEL_OPTIONS = {
     "allowed_embeddings": ("normal",),
@@ -71,7 +71,9 @@ class PreProcess(hk.Module):
         }
 
     def __call__(self, obses: dict[str, jnp.ndarray], shared_features=None) -> jnp.ndarray:
-        features = {key: embed(obses[key]) for key, embed in self.embedding.items()}
+        features = {
+            key: embed_unless_encoded(embed, obses[key]) for key, embed in self.embedding.items()
+        }
         if self.role == "critic":
             if shared_features is None:
                 raise ValueError("Critic preprocessing requires Actor-owned unified features")
@@ -80,7 +82,7 @@ class PreProcess(hk.Module):
 
     def shared_features(self, obses: dict[str, jnp.ndarray]):
         return {
-            key: embed(obses[key])
+            key: embed_unless_encoded(embed, obses[key])
             for key, embed in self.embedding.items()
             if key.startswith("unified_")
         }
