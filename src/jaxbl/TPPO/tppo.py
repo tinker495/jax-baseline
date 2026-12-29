@@ -15,7 +15,20 @@ from jaxbl.math.returns import masked_mean
 class TPPO(SurrogatePolicyGradient):
     _run_name = "TPPO"
 
-    def __init__(self, env_builder, model_builder_maker, *, kl_range=0.008, kl_coef=5, **kwargs):
+    def __init__(
+        self,
+        env_builder,
+        model_builder_maker,
+        lamda=0.95,
+        gae_normalize=False,
+        gae_normalize_scope="batch",
+        minibatch_size=32,
+        epoch_num=4,
+        kl_range=0.008,
+        kl_coef=5,
+        value_clip=2.0,
+        **kwargs,
+    ):
         # The trust region replaces the clip and the adaptive learning rate, and the two networks
         # keep their own optimizers.
         unused = {"ppo_eps", "desired_kl", "joint_optimization"} & kwargs.keys()
@@ -23,7 +36,17 @@ class TPPO(SurrogatePolicyGradient):
             raise TypeError(f"TPPO does not use {sorted(unused)}")
         self.kl_range = kl_range
         self.kl_coef = kl_coef
-        super().__init__(env_builder, model_builder_maker, **kwargs)
+        super().__init__(
+            env_builder,
+            model_builder_maker,
+            lamda=lamda,
+            gae_normalize=gae_normalize,
+            gae_normalize_scope=gae_normalize_scope,
+            minibatch_size=minibatch_size,
+            epoch_num=epoch_num,
+            value_clip=value_clip,
+            **kwargs,
+        )
 
     def _policy_reference(self, log_prob, distribution):
         return distribution, log_prob

@@ -244,9 +244,12 @@ class Actor_Critic_Policy_Gradient_Family:
         """The critic that evaluates the acting observations for the next update.
 
         None with observation normalization: the update moves the statistics before it evaluates
-        the rollout, so its values are not those of acting.
+        the rollout, so its values are not those of acting. None as well for a model without
+        ``encode``: only that capability promises a critic that needs no PRNG key, and without it
+        the critic would not share the CNN pass of the policy anyway.
         """
-        return self.critic_params if self.obs_rms is None else None
+        reusable = self.obs_rms is None and hasattr(self.actor, "encode")
+        return self.critic_params if reusable else None
 
     @property
     def _optimizer_states(self):

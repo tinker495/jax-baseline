@@ -599,6 +599,56 @@ def test_observation_normalization_evaluates_the_rollout_again(monkeypatch, cls)
     assert_identical(*results)
 
 
+def keyed_critic_builder(observation_space, action_size, action_type, policy_kwargs):
+    """A custom builder with nothing but the four results, whose critic draws from its key."""
+
+    def pixels(obs):
+        return obs["unified_image"].mean(axis=(1, 2))
+
+    def actor(params, key, obs):
+        return pixels(obs) @ params
+
+    def critic(params, actor_params, key, obs):
+        values = pixels(obs) @ params
+        return values + 0.01 * jax.random.normal(key, values.shape)
+
+    def build(key=None, print_model=False):
+        if key is None:
+            return actor, critic
+        return actor, critic, jnp.zeros((4, action_size[0])), jnp.zeros((4, 1))
+
+    return build
+
+
+# Acting has no key for the critic. Only a model with ``encode`` promises that its critic needs none,
+# so a plain builder must get the evaluation of the learner, which passes one (review of #206).
+@pytest.mark.parametrize("loop", ["compiled", "host", "device"])
+def test_a_custom_critic_that_needs_a_key_is_evaluated_by_the_learner(monkeypatch, loop):
+    monkeypatch.setitem(globals(), "builder", lambda lib: keyed_critic_builder)
+    agent = make_agent(monkeypatch, loop=loop, obs_rms_norm=False)
+    initial = jax.device_get(agent.critic_params)
+    batches = run(agent, 2)
+    assert len(batches) == 2 and not any("values" in batch for batch in batches)
+    assert np.isfinite(agent.critic_params).all()
+    assert np.abs(agent.critic_params - initial).max() > 1e-4
+
+
+# The shipped builders keep the fast path when the learner itself decides: 4-frame Breakout-like stacks
+# are encoded once while acting, and 2 workers * 8 steps make 4 minibatches, so 3 + 4 * 8 = 35.
+@on_both_backends
+def test_shipped_models_reuse_acting_values_in_training(monkeypatch, lib):
+    agent = make_agent(monkeypatch, lib=lib, loop="compiled", batch_size=8)
+    env_state, obs = agent.env.begin_compiled_steps(None)
+    carry = env_state, obs, agent._action_key, *agent._device_episode_state()
+    args = agent, agent.actor_params, None, carry, agent._acting_critic_params
+    rollout = type(agent)._compiled_rollout.lower(*args).compile()
+    assert convolutions(rollout) == FORWARD
+    batch = type(agent)._compiled_rollout(*args)[1]
+    assert batch["values"].shape == (WORKERS, 8)
+    update = agent._train_step.lower(*train_args(agent), diagnostics=False, **batch).compile()
+    assert convolutions(update) == FORWARD + 4 * (FORWARD + BACKWARD) == 35
+
+
 # --- TPPO ---------------------------------------------------------------------------------------
 
 
@@ -611,3 +661,20 @@ def test_tppo_rejects_the_options_of_other_surrogates(monkeypatch, option):
     assert issubclass(TPPO, SurrogatePolicyGradient)
     with pytest.raises(TypeError, match=next(iter(option))):
         make_agent(monkeypatch, TPPO, **option)
+
+
+# TPPO had this positional order before it shared the surrogate learner, whose order differs after
+# ``epoch_num``. Callers that rely on it must keep getting the same options (review of #206).
+def test_tppo_keeps_its_positional_parameters():
+    names = "lamda gae_normalize gae_normalize_scope minibatch_size epoch_num kl_range kl_coef value_clip"
+    values = 0.9, True, "minibatch", 4, 2, 0.02, 3, 1.5
+    network = MLPConfig(())
+    options = {
+        "num_workers": WORKERS,
+        "batch_size": STEPS,
+        "policy_kwargs": {"actor_model": network, "critic_model": network},
+        "optimizer_factory": make_optimizer_factory("adam"),
+    }
+    agent = TPPO(Script(), builder("flax"), *values, **options)
+    assert tuple(getattr(agent, name) for name in names.split()) == values
+    assert TPPO(Script(), builder("flax"), 0.95, **options).lamda == 0.95

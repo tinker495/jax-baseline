@@ -68,7 +68,9 @@ def with_shared_encoder(actor_apply, shared_preproc_apply):
     """Actor whose ``encode`` replaces the images it shares with the critic by their features.
 
     The actor and the critic of ``get_critic_apply_fn`` accept the result in place of the
-    observations, so a caller that needs both of them runs the shared CNN once.
+    observations, so a caller that needs both of them runs the shared CNN once. ``encode`` also
+    promises that the encoder and both heads are deterministic: a learner may call them without a
+    PRNG key and reuse the results. Do not wrap an actor whose critic draws random numbers.
     """
 
     def apply_fn(actor_params, key, observations):
