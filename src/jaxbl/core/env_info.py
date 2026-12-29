@@ -1,5 +1,4 @@
 from collections.abc import Sequence
-from functools import partial
 from inspect import signature
 
 import jax.numpy as jnp
@@ -73,9 +72,6 @@ def _validate_core_env_type(env_info: EnvInfo) -> str:
 
 def _prepare_envs(env_builder, num_workers, seed, capture_terminal_obs):
     prepare = getattr(env_builder, "prepare_envs", None)
-    if prepare is None and isinstance(env_builder, partial):
-        # A partial does not inherit the wrapped builder's adapter methods.
-        prepare = getattr(env_builder.func, "prepare_envs", None)
     if not callable(prepare):
         raise ValueError("Environment adapter must expose prepare_envs(num_workers=..., seed=...)")
     options = {"num_workers": num_workers, "seed": seed}

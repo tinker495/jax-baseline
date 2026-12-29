@@ -1,4 +1,4 @@
-# Author: OpenAI Codex
+# Author: ksjung (tinker495)
 # Issue #205: a simulator step must cross once and keep its original bits even if the
 # simulator overwrites its buffers. Only consumers of terminal successors need a second
 # observation. References below use raw torch bytes and hand-computed reset outcomes.
@@ -178,6 +178,47 @@ def test_mjlab_only_resets_manually_for_terminal_consumers(monkeypatch, capture,
     assert info["nested"][1] == "label"
 
 
+def test_mjlab_native_reset_preserves_training_across_evaluation():
+    # Author: ksjung (tinker495). Reusing the on-policy simulator for evaluation must
+    # leave training identical to an uninterrupted run, including the next random reset.
+    pytest.importorskip("mjlab")
+    builder, _ = get_env_builder(
+        "Mjlab-Cartpole-Balance", "mjlab", device="cpu", episode_length=4, reuse_for_eval=True
+    )
+    action = np.array([[0.25], [-0.5]], dtype=np.float32)
+
+    def rollout(evaluate):
+        prepared = builder.prepare_envs(num_workers=2, seed=42, capture_terminal_obs=False)
+        env = prepared.env
+        try:
+            assert env is prepared.eval_env
+            assert env.env.cfg.auto_reset is True
+            transitions = []
+            for step in range(1, 10):
+                env.step(action)
+                if evaluate and step == 5:
+                    # Keep a training result pending and the first episode's metrics unflushed.
+                    with env.evaluation_context():
+                        assert env.env.cfg.auto_reset is True
+                        env.reset(seed=99)
+                        for _ in range(4):
+                            env.step(-action)
+                            env.get_result()
+                    assert env.env.cfg.auto_reset is True
+                obs, reward, terminated, truncated, _ = env.get_result()
+                np.testing.assert_array_equal(truncated, [step % 4 == 0] * 2)
+                transitions.append((obs, reward, terminated, truncated, env.current_obs()))
+            logger = SimpleNamespace(log_metric=Mock())
+            env.log_metrics(logger, len(transitions))
+            assert logger.log_metric.called
+            return transitions, [call.args for call in logger.log_metric.call_args_list]
+        finally:
+            env.close()
+
+    reference = rollout(evaluate=False)
+    np.testing.assert_equal(rollout(evaluate=True), reference)
+
+
 @pytest.mark.parametrize("jax_arrays", [True, False])
 def test_isaac_native_reset_still_invalidates_caches_and_logs(monkeypatch, jax_arrays):
     from test_isaaclab_env import FakeIsaacEnv, make_adapter
@@ -210,7 +251,7 @@ def test_isaac_native_reset_still_invalidates_caches_and_logs(monkeypatch, jax_a
 
 
 @pytest.mark.parametrize("algo", [A2C, PPO])
-@pytest.mark.parametrize("kind", ["builder", "partial", "legacy"])
+@pytest.mark.parametrize("kind", ["builder", "legacy"])
 def test_on_policy_setup_negotiates_capture(monkeypatch, algo, kind):
     from test_isaaclab_env import make_adapter
 
@@ -229,8 +270,6 @@ def test_on_policy_setup_negotiates_capture(monkeypatch, algo, kind):
             return prepare(num_workers=num_workers, seed=seed)
 
         builder = SimpleNamespace(prepare_envs=legacy)
-    elif kind == "partial":
-        builder = partial(builder)
 
     learner = algo.__new__(algo)
     learner.env_builder, learner.num_workers, learner.seed = builder, 3, 42

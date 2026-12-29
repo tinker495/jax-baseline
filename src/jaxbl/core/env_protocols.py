@@ -116,6 +116,13 @@ class EnvAdapter(Protocol):
     """Adapter contract consumed by core algorithms to build train/eval envs."""
 
     def prepare_envs(self, *, num_workers: int = 1, seed: int | None = None) -> PreparedEnvSpec:
+        """Build training and evaluation environments.
+
+        Adapters may also accept the keyword ``capture_terminal_obs: bool = True``.
+        By default, steps return the observation before reset for finished workers.
+        Consumers that ignore terminal successors can pass False to allow the reset
+        observation instead. Adapters without this keyword keep the default behavior.
+        """
         ...
 
 

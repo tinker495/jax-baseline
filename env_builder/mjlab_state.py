@@ -68,8 +68,6 @@ def validate_state_preservation(env: ManagerBasedRlEnv) -> None:
             raise ValueError(f"Training-env evaluation requires {package}=={audited}")
     if type(env) is not ManagerBasedRlEnv:
         raise TypeError("State preservation requires ManagerBasedRlEnv")
-    if env.cfg.auto_reset:
-        raise ValueError("State preservation requires adapter-managed reset")
     if env.render_mode is not None or type(env.recorder_manager) is not NullRecorderManager:
         raise ValueError("State preservation requires headless execution without recorders")
     for manager, types in (
