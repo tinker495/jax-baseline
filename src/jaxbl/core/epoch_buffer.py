@@ -102,9 +102,11 @@ class DeviceEpochState(NamedTuple):
     batch: SeriesEpochBatch
 
     @classmethod
-    def start(cls, steps, spec, obs, episode_start, policy):
+    def start(cls, buffer: EpochBuffer, obs, episode_start, policy):
         """Reserve all rows and seed the first stack from the simulator's history."""
-        frames, history = split_observation(obs, spec, first=True)
+        buffer.check_observation(obs)
+        steps = buffer.epoch_size
+        frames, history = split_observation(obs, buffer.series_spec, first=True)
         initial = prepend_history(jnp, jax.tree.map(lambda x: x[:, None], frames), history)
 
         def reserve(rows, extra):
@@ -119,8 +121,10 @@ class DeviceEpochState(NamedTuple):
             batch["episode_starts"] = reserve(episode_start[:, None], steps)
         return cls(jnp.zeros((), jnp.int32), batch)
 
-    def advance(self, spec, policy, rewards, flags, next_obs, next_start):
+    def advance(self, buffer: EpochBuffer, policy, rewards, flags, next_obs, next_start):
         """Record step t and the observation at t+1, including the cutoff."""
+        buffer.check_observation(next_obs)
+        spec = buffer.series_spec
         t, batch = self
         batch = batch.copy()
 
@@ -193,18 +197,16 @@ class EpochBuffer:
         self._final_start = None
         self._final_obs = None
 
-    def _check_keys(self, obs):
+    def check_observation(self, obs):
+        """Validate static metadata before storing a rollout observation."""
         if not isinstance(obs, dict) or obs.keys() != self.observation_space.keys():
             raise ValueError("Observation keys must match observation_space")
-
-    def _check_shapes(self, obs):
         for key, shape in self.observation_space.items():
             expected = (self.worker_size, *shape)
             if obs[key].shape != expected:
                 raise ValueError(f"Expected observation {key!r} with shape {expected}")
 
     def _split(self, obs, first):
-        self._check_shapes(obs)
         if not self._compressed:
             return obs, {}
         split = (
@@ -233,7 +235,7 @@ class EpochBuffer:
         """Store one step. Call ``finish`` with the observation after the last step."""
         if len(self._transitions) >= self.epoch_size or self._final_obs is not None:
             raise ValueError("EpochBuffer is full; consume the rollout before adding transitions")
-        self._check_keys(obs_t)
+        self.check_observation(obs_t)
         if old_policy is not None:
             log_prob, distribution = old_policy
             if log_prob.shape != (self.worker_size, 1):
@@ -301,13 +303,12 @@ class EpochBuffer:
             raise ValueError("Cannot finish an empty EpochBuffer")
         if self.finished:
             raise ValueError("The rollout already has its final observation")
-        self._check_keys(final_obs)
+        self.check_observation(final_obs)
         if self._history:
             if episode_start is None:
                 raise ValueError("Frame rollouts require the cutoff episode_start")
             final_obs, _ = self._split(final_obs, False)
         else:
-            self._check_shapes(final_obs)
             episode_start = None
         self._final_obs, self._final_start = self._store((final_obs, episode_start))
 

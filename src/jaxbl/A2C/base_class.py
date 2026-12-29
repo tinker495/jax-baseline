@@ -119,7 +119,7 @@ def _device_rollout_advance(epoch, agent, row, episodes, transitions, result, po
         result.stack_start,
     )
     epoch = epoch.advance(
-        agent._series_spec,
+        agent.buffer,
         row,
         rewards,
         flags,
@@ -507,7 +507,7 @@ class Actor_Critic_Policy_Gradient_Family:
     @jax.jit(static_argnums=0)
     def _begin_epoch(self, obs, episode_start, policy):
         row, sample = self._epoch_policy(obs, policy)
-        epoch = DeviceEpochState.start(self.batch_size, self._series_spec, obs, episode_start, row)
+        epoch = DeviceEpochState.start(self.buffer, obs, episode_start, row)
         return epoch, row, sample
 
     @staticmethod

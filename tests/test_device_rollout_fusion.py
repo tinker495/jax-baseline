@@ -20,7 +20,7 @@ from experiments.optimizers import make_optimizer_factory
 from jaxbl.A2C import base_class
 from jaxbl.A2C.a2c import A2C
 from jaxbl.core.env_protocols import CompiledStep, PreparedEnvSpec, make_env_info
-from jaxbl.core.epoch_buffer import EpochBuffer
+from jaxbl.core.epoch_buffer import DeviceEpochState, EpochBuffer
 from jaxbl.core.rollout_stats import (
     DeviceEpisodeReports,
     EpisodeTracker,
@@ -115,6 +115,8 @@ def model(space, size, action_type, options):
         out = features(obs) * params
         return (out, jnp.zeros_like(out)) if action_type == "continuous" else out
 
+    actor.encode = lambda params, key, obs: obs
+
     def critic(params, actor_params, key, obs):
         return features(obs) * params
 
@@ -196,6 +198,7 @@ def test_only_private_epoch_aliases_without_full_copies(boundary):
     args = epoch, agent, row, episodes, count, step, None if boundary else policy
     advance = base_class._device_rollout_advance
     plain = jax.jit(advance.__wrapped__, static_argnums=1)
+    assert "values" in epoch.batch
     leaves = jax.tree.leaves(epoch)
     shapes = {",".join(map(str, leaf.shape)) for leaf in jax.tree.leaves(epoch.batch)}
 
@@ -281,6 +284,38 @@ def snapshot(agent, batches):
 def assert_same(actual, expected):
     assert jax.tree.structure(actual) == jax.tree.structure(expected)
     jax.tree.map(np.testing.assert_array_equal, actual, expected)
+
+
+# Author: Codex. A plain actor makes no guarantee that acting can evaluate its critic.
+def test_plain_actor_leaves_values_to_learner():
+    agent = make_agent(True)
+    del agent.actor.encode
+    batches = capture_batches(agent)
+    assert run(agent, 4) == (7, 1)  # Worker zero resets on step four.
+    assert "values" not in batches[0]
+
+
+# Author: Codex. Reject extra keys and partial writes even when XLA accepts a smaller slice.
+@pytest.mark.parametrize("extra", [True, False])
+def test_device_epoch_validates_observations_at_trace_time(extra):
+    buffer = EpochBuffer(4, {"x": [3]}, worker_size=W)
+    obs = {"x": np.zeros((W, 3), np.float32)}
+    invalid = {**obs, "other": obs["x"]} if extra else {"x": obs["x"][:, :2]}
+    message = "Observation keys" if extra else "Expected observation 'x' with shape"
+    policy = {"actions": np.zeros(W, np.int32)}
+
+    def start(x):
+        return DeviceEpochState.start(buffer, x, None, policy)
+
+    with pytest.raises(ValueError, match=message):
+        jax.eval_shape(start, invalid)
+    epoch = jax.eval_shape(start, obs)
+    rewards = np.zeros(W, np.float32)
+    flags = np.zeros(W, np.uint8)
+    with pytest.raises(ValueError, match=message):
+        jax.eval_shape(
+            lambda e, x: e.advance(buffer, policy, rewards, flags, x, None), epoch, invalid
+        )
 
 
 # Each update changes the parameters (and optionally the observation statistics).
