@@ -4,17 +4,35 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from jaxbl.math.jax_utils import encode_shared
+
 PyTree = Any
 Params = TypeVar("Params")
 
 
-def add_shared_critic_grad(actor_grad: PyTree, critic_loss_grad: PyTree, val_coef: float) -> PyTree:
-    """Actor gradient plus ``val_coef`` times the critic-loss gradient of the actor parameters.
+def actor_critic_grads(actor, actor_loss, critic_loss, params, obs, key, val_coef, *, joint=False):
+    """``(objective, value_loss, metrics), (actor_grad, critic_grad)`` from one pass of the encoder.
 
-    The critic reads image features from the actor's CNN, so its loss trains that CNN as well.
-    Every other actor parameter, and the whole actor on vector observations, gets a zero.
+    ``actor_loss(actor_params, features)`` returns ``(objective, metrics)`` and
+    ``critic_loss(critic_params, actor_params, features)`` the value loss. The critic reads image
+    features from the actor's CNN, so its loss trains that CNN as well, always weighted by
+    ``val_coef``. The private critic parameters see that weight only if ``joint``, where both
+    networks descend on the single loss ``objective + val_coef * value_loss``.
     """
-    return jax.tree.map(lambda g, shared: g + val_coef * shared, actor_grad, critic_loss_grad)
+
+    def total_loss(params):
+        actor_params, critic_params = params
+        features = encode_shared(actor, actor_params, key, obs)
+        objective, metrics = actor_loss(actor_params, features)
+        if joint:
+            value_loss = critic_loss(critic_params, actor_params, features)
+            return objective + val_coef * value_loss, (objective, value_loss, metrics)
+        shared = optax.scale_gradient((actor_params, features), val_coef)
+        value_loss = critic_loss(critic_params, *shared)
+        return objective + value_loss, (objective, value_loss, metrics)
+
+    grads, aux = jax.grad(total_loss, has_aux=True)(params)
+    return aux, grads
 
 
 def select_update(applied: jax.Array, new: PyTree, old: PyTree) -> PyTree:

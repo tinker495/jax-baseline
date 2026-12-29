@@ -9,6 +9,7 @@ from model_builder.utils import (
     get_critic_apply_fn,
     print_haiku_model_summary,
     split_actor_critic_kwargs,
+    with_shared_encoder,
 )
 
 
@@ -89,7 +90,7 @@ def model_builder_maker(observation_space, action_size, action_type, policy_kwar
                 )(x, shared_features)
             )
         )
-        actor_fn = actor.apply
+        actor_fn = with_shared_encoder(actor.apply, shared.apply)
         critic_fn = get_critic_apply_fn(critic.apply, shared.apply, train_shared=True)
         if key is not None:
             actor_key, critic_key = jax.random.split(key)

@@ -4,7 +4,7 @@ import optax
 
 from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
-from jaxbl.math.param_updates import add_shared_critic_grad
+from jaxbl.math.param_updates import actor_critic_grads
 from jaxbl.math.policy_math import categorical_entropy
 
 
@@ -41,13 +41,16 @@ class IMPALA(IMPALA_Family):
             episode_starts,
         )
         obses = convert_normalized_obs(obses)
-        (_, (actor_loss, entropy_loss)), actor_grad = jax.value_and_grad(
-            self._actor_loss, has_aux=True
-        )(actor_params, obses, actions, adv, key)
-        critic_loss, (critic_grad, shared_grad) = jax.value_and_grad(
-            self._critic_loss, argnums=(0, 1)
-        )(critic_params, actor_params, obses, vs, key)
-        actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
+        aux, (actor_grad, critic_grad) = actor_critic_grads(
+            self.actor,
+            lambda actor, x: self._actor_loss(actor, x, actions, adv, key),
+            lambda critic, actor, x: self._critic_loss(critic, actor, x, vs, key),
+            (actor_params, critic_params),
+            obses,
+            key,
+            self.val_coef,
+        )
+        _, critic_loss, (actor_loss, entropy_loss) = aux
         # IMPALA never logs optimizer norms, so updates skip those reductions.
         actor_updates, actor_opt_state = self.optimizer.update(
             actor_grad, actor_opt_state, params=actor_params, diagnostics=False

@@ -6,7 +6,7 @@ from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
 from jaxbl.core.epoch_buffer import decode_transition_flags
 from jaxbl.core.timeseries import clear_invalid_rows
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
-from jaxbl.math.param_updates import add_shared_critic_grad, select_update
+from jaxbl.math.param_updates import actor_critic_grads, select_update
 from jaxbl.math.policy_math import categorical_entropy
 from jaxbl.math.returns import discount_with_terminated, masked_mean
 from jaxbl.optim import optimizer_metrics
@@ -45,6 +45,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         flags,
         *,
         episode_starts=None,
+        values=None,
         diagnostics,
         obs_rms_state=None,
     ):
@@ -59,6 +60,7 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             valid,
             obs_rms_state,
             episode_starts,
+            values,
         )
         targets = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, 0, None, 0))(
             rewards, terminateds, truncateds, value, next_value, self.gamma, valid
@@ -71,13 +73,15 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
         obs_stats = None if obs_rms_state is None else obs_rms_state[:2]
         obses = self._model_inputs(obses, obs_stats, valid)
         adv = jnp.where(valid, targets - value, 0)
-        (actor_objective, metrics), actor_grad = jax.value_and_grad(self._actor_loss, has_aux=True)(
-            actor_params, obses, actions, adv, key, valid
+        (actor_objective, critic_loss, metrics), (actor_grad, critic_grad) = actor_critic_grads(
+            self.actor,
+            lambda actor, x: self._actor_loss(actor, x, actions, adv, key, valid),
+            lambda critic, actor, x: self._critic_loss(critic, actor, x, targets, key, valid),
+            (actor_params, critic_params),
+            obses,
+            key,
+            self.val_coef,
         )
-        critic_loss, (critic_grad, shared_grad) = jax.value_and_grad(
-            self._critic_loss, argnums=(0, 1)
-        )(critic_params, actor_params, obses, targets, key, valid)
-        actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
         actor_updates, actor_opt_state = self.optimizer.update(
             actor_grad, actor_opt_state, params=actor_params, diagnostics=diagnostics
         )

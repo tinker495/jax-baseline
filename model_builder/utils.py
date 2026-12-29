@@ -59,6 +59,28 @@ def dummy_observation(space):
     return {key: np.zeros((1, *shape), dtype=np.float32) for key, shape in space.items()}
 
 
+def embed_unless_encoded(embed, value):
+    """Images are rank 4. A rank 2 entry is a vector, or features that ``encode`` already computed."""
+    return value if value.ndim == 2 else embed(value)
+
+
+def with_shared_encoder(actor_apply, shared_preproc_apply):
+    """Actor whose ``encode`` replaces the images it shares with the critic by their features.
+
+    The actor and the critic of ``get_critic_apply_fn`` accept the result in place of the
+    observations, so a caller that needs both of them runs the shared CNN once.
+    """
+
+    def apply_fn(actor_params, key, observations):
+        return actor_apply(actor_params, key, observations)
+
+    def encode(actor_params, key, observations):
+        return {**observations, **shared_preproc_apply(actor_params, key, observations)}
+
+    apply_fn.encode = encode
+    return apply_fn
+
+
 def get_critic_apply_fn(critic_apply, shared_preproc_apply, *, train_shared=False):
     """Critic that reads the image features of the actor's CNN.
 

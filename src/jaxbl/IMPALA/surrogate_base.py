@@ -6,7 +6,7 @@ from jaxbl.core.timeseries import rollout_minibatches
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
-from jaxbl.math.param_updates import add_shared_critic_grad
+from jaxbl.math.param_updates import actor_critic_grads
 
 
 class MinibatchIMPALA(IMPALA_Family):
@@ -89,13 +89,16 @@ class MinibatchIMPALA(IMPALA_Family):
                 obs, act, vs, reference, adv = input
                 obs = convert_normalized_obs(read_obs(obs))
                 use_key, key = jax.random.split(key)
-                (_, (actor_loss, entropy_loss)), actor_grad = jax.value_and_grad(
-                    self._actor_loss, has_aux=True
-                )(actor_params, obs, act, *reference, adv, use_key)
-                critic_loss, (critic_grad, shared_grad) = jax.value_and_grad(
-                    self._critic_loss, argnums=(0, 1)
-                )(critic_params, actor_params, obs, vs, use_key)
-                actor_grad = add_shared_critic_grad(actor_grad, shared_grad, self.val_coef)
+                aux, (actor_grad, critic_grad) = actor_critic_grads(
+                    self.actor,
+                    lambda actor, x: self._actor_loss(actor, x, act, *reference, adv, use_key),
+                    lambda critic, actor, x: self._critic_loss(critic, actor, x, vs, use_key),
+                    (actor_params, critic_params),
+                    obs,
+                    use_key,
+                    self.val_coef,
+                )
+                _, critic_loss, (actor_loss, entropy_loss) = aux
                 # IMPALA never logs optimizer norms, so updates skip those reductions.
                 actor_updates, actor_opt_state = self.optimizer.update(
                     actor_grad, actor_opt_state, params=actor_params, diagnostics=False

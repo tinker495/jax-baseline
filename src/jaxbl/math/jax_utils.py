@@ -11,6 +11,15 @@ def convert_normalized_obs(obs: dict):
     }
 
 
+def encode_shared(actor, actor_params, key, obs):
+    """Model inputs with the images that both heads read replaced by the features of the actor's CNN.
+
+    Actor and critic accept them in place of ``obs``. A model without ``encode`` reads ``obs`` itself.
+    """
+    encode = getattr(actor, "encode", None)
+    return obs if encode is None else encode(actor_params, key, obs)
+
+
 if __name__ == "__main__":
     normalized = convert_normalized_obs(
         {"pixels": jnp.array([0, 255], dtype=jnp.uint8), "state": jnp.array([-2.0, 2.0])}
