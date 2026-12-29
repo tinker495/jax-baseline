@@ -50,7 +50,7 @@ hydra-core
 jax==0.12.2
 flax
 flashbax>=0.1.3,<0.2
-ferrb @ git+https://github.com/tinker495/ferrb@v0.2.0
+ferrb @ git+https://github.com/tinker495/ferrb@v0.3.0
 python-dotenv
 pyyaml
 tensorboardX

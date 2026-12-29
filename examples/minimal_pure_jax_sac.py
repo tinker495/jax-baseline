@@ -72,8 +72,7 @@ class SimpleNumpyReplay:
         self._cap = need.buffer_size
         self._obs_dim = need.observation_space["unified_obs"][0]
         self._act_dim = need.action_shape_or_n[0]
-        self._obs = np.zeros((self._cap, self._obs_dim), dtype=np.float32)
-        self._next_obs = np.zeros((self._cap, self._obs_dim), dtype=np.float32)
+        self._obs_series = np.zeros((self._cap, 2, self._obs_dim), dtype=np.float32)
         self._act = np.zeros((self._cap, self._act_dim), dtype=np.float32)
         self._rew = np.zeros((self._cap, 1), dtype=np.float32)
         self._done = np.zeros((self._cap, 1), dtype=np.float32)
@@ -83,6 +82,11 @@ class SimpleNumpyReplay:
 
     def __len__(self) -> int:
         return self._size
+
+    def series_spec(self, *, sequence_length=None):
+        if sequence_length is not None:
+            raise ValueError("SimpleNumpyReplay stores single-step transitions only")
+        return {"unified_obs": (1, 1)}
 
     def add(
         self,
@@ -95,21 +99,23 @@ class SimpleNumpyReplay:
         store_mask=None,
     ):
         del truncated, store_mask
-        self._obs[self._ptr] = np.asarray(obs_t["unified_obs"], dtype=np.float32)
-        self._next_obs[self._ptr] = np.asarray(nxtobs_t["unified_obs"], dtype=np.float32)
+        self._obs_series[self._ptr, 0] = np.asarray(obs_t["unified_obs"], dtype=np.float32)
+        self._obs_series[self._ptr, 1] = np.asarray(nxtobs_t["unified_obs"], dtype=np.float32)
         self._act[self._ptr] = np.asarray(action, dtype=np.float32)
         self._rew[self._ptr, 0] = float(reward)
         self._done[self._ptr, 0] = float(bool(terminated))
         self._ptr = (self._ptr + 1) % self._cap
         self._size = min(self._size + 1, self._cap)
 
-    def sample(self, batch_size: int):
+    def sample_series(self, batch_size: int, *, sequence_length=None, beta: float = 0.4):
+        del beta
+        if sequence_length is not None:
+            raise ValueError("SimpleNumpyReplay stores single-step transitions only")
         idx = self._rng.integers(0, self._size, size=batch_size)
         return {
-            "obses": {"unified_obs": self._obs[idx]},
+            "obs_series": {"unified_obs": self._obs_series[idx]},
             "actions": self._act[idx],
             "rewards": self._rew[idx],
-            "nxtobses": {"unified_obs": self._next_obs[idx]},
             "terminateds": self._done[idx],
         }
 
