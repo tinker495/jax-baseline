@@ -15,12 +15,17 @@ from jaxbl.core.checkpoint_state import ACCheckpointState
 from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
 from jaxbl.core.env_info import get_local_env_info, infer_action_meta
 from jaxbl.core.env_protocols import (
+    CompiledStep,
     CompiledVectorizedEnv,
     batch_observation,
     log_environment_metrics,
     vector_autoreset_mask,
 )
-from jaxbl.core.epoch_buffer import EpochBuffer, encode_transition_flags
+from jaxbl.core.epoch_buffer import (
+    DeviceEpochState,
+    EpochBuffer,
+    encode_transition_flags,
+)
 from jaxbl.core.eval import (
     _normalize_action_for_step,
     eval_due,
@@ -90,6 +95,8 @@ def _device_rollout_step(
     active = ~state[2]
     transitions = transitions + jnp.sum(active, dtype=jnp.int32)
     flags = encode_transition_flags(terminateds, truncateds, active)
+    if autoreset is None:
+        autoreset = terminateds | truncateds
     stacked = len(state) == 4
     state, rewards, _, completed = device_episode_step(
         state[:3], rewards, terminateds, truncateds, autoreset
@@ -97,6 +104,31 @@ def _device_rollout_step(
     if stacked:
         state = with_stack_start(state, stack_start)
     return state, transitions, rewards, flags, completed
+
+
+@jax.jit(donate_argnums=(0,), static_argnums=1)
+def _device_rollout_advance(epoch, agent, row, episodes, transitions, result, policy):
+    """Only the private epoch is disposable. Simulator arrays may be borrowed via DLPack."""
+    episodes, transitions, rewards, flags, completed = _device_rollout_step(
+        episodes,
+        transitions,
+        result.rewards,
+        result.terminateds,
+        result.truncateds,
+        result.autoreset,
+        result.stack_start,
+    )
+    epoch = epoch.advance(
+        agent._series_spec,
+        row,
+        rewards,
+        flags,
+        result.next_obs,
+        episodes[3] if agent._stacked else None,
+    )
+    # At the cutoff there is no next policy until the update has run.
+    sample = None if policy is None else agent._epoch_policy(result.next_obs, policy)
+    return epoch, episodes, transitions, completed, sample
 
 
 class Actor_Critic_Policy_Gradient_Family:
@@ -455,6 +487,29 @@ class Actor_Critic_Policy_Gradient_Family:
             return result
         return *result, self.critic(critic_params, actor_params, None, features)[..., 0]
 
+    def _epoch_policy(self, obs, policy):
+        """Keep the sampled row together until its reward arrives.
+
+        Returning the same outputs as standalone acting also keeps the sampled
+        action used by the log probability at the same floating-point precision.
+        """
+        actor, key, stats, critic = policy
+        actions, step_actions, old_policy, key, *values = self._sample_actions(
+            actor, obs, key, stats, critic
+        )
+        row = {"actions": actions}
+        if old_policy is not None:
+            row["old_policy"] = old_policy
+        if values:
+            (row["values"],) = values
+        return row, (step_actions, key)
+
+    @jax.jit(static_argnums=0)
+    def _begin_epoch(self, obs, episode_start, policy):
+        row, sample = self._epoch_policy(obs, policy)
+        epoch = DeviceEpochState.start(self.batch_size, self._series_spec, obs, episode_start, row)
+        return epoch, row, sample
+
     @staticmethod
     def _model_inputs(obses, obs_stats, valid=None):
         """Float model inputs from observations in their stored dtype, one row each.
@@ -545,8 +600,8 @@ class Actor_Critic_Policy_Gradient_Family:
 
         def step(carry, _):
             env_state, obs, key, episode_state, transitions = carry
-            actions, step_actions, old_policy, key, *values = self._sample_actions(
-                actor_params, obs, key, obs_stats, critic_params
+            batch, (step_actions, key) = self._epoch_policy(
+                obs, (actor_params, key, obs_stats, critic_params)
             )
             env_state, result = self.env.compiled_step(env_state, step_actions)
             next_episodes, transitions, rewards, flags, completed = _device_rollout_step(
@@ -558,11 +613,7 @@ class Actor_Critic_Policy_Gradient_Family:
                 result.autoreset,
                 self._stack_start(result.stack_start),
             )
-            batch = {"actions": actions, "rewards": rewards, "flags": flags}
-            if old_policy is not None:
-                batch["old_policy"] = old_policy
-            if values:
-                (batch["values"],) = values
+            batch.update(rewards=rewards, flags=flags)
             # The full stack stays in the acting carry. The scan output holds only one frame.
             if self._stacked:
                 batch["episode_starts"] = episode_state[3]
@@ -963,24 +1014,18 @@ class Actor_Critic_Policy_Gradient_Family:
         else:
             episodes = HostEpisodes(self.rollout_tracker.record, self._resume_episodes())
 
-        def track_episodes(steps, obs, result):
-            """Add one vector step to the episodes; return what the buffer stores of it."""
-            nonlocal device_state, transitions
+        def step_inputs(result):
             _, rewards, terminateds, truncateds, infos = result
-            autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
+            # The default done mask can run inside the device stage. Adapter overrides
+            # may read environment-specific info that is not a JAX input.
+            autoreset = None
+            if not device_rollout or callable(getattr(self.env, "autoreset_mask", None)):
+                autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
             stack_start = self._stack_start(infos.get("stack_start")) if self._stacked else None
-            if device_rollout:
-                device_state, transitions, rewards, flags, completed = _device_rollout_step(
-                    device_state,
-                    transitions,
-                    rewards,
-                    terminateds,
-                    truncateds,
-                    autoreset,
-                    stack_start,
-                )
-                reports.add(steps, completed)
-                return obs, rewards, flags
+            return rewards, terminateds, truncateds, autoreset, stack_start
+
+        def track_host(steps, obs, result):
+            rewards, terminateds, truncateds, autoreset, stack_start = step_inputs(result)
             if isinstance(rewards, jax.Array):
                 # A device simulator's step leaves the device here, in one explicit download.
                 obs, rewards, terminateds, truncateds, autoreset, stack_start = jax.device_get(
@@ -990,10 +1035,29 @@ class Actor_Critic_Policy_Gradient_Family:
             ctx.progress.env_steps += int(active.sum())
             return obs, rewards, encode_transition_flags(terminateds, truncateds, active)
 
-        def starts():
-            return (
-                (device_state if device_rollout else episodes.state)[3] if self._stacked else None
+        def recover(steps, result):
+            nonlocal device_state
+            if device_rollout:
+                device_state, *_ = _device_rollout_step(
+                    device_state, transitions, *step_inputs(result)
+                )
+            else:
+                track_host(steps, {}, result)
+
+        def policy():
+            return self.actor_params, self._action_key, self._obs_stats, self._acting_critic_params
+
+        def begin(obs):
+            if device_rollout:
+                start = device_state[3] if self._stacked else None
+                epoch, row, (step_actions, self._action_key) = self._begin_epoch(
+                    obs, start, policy()
+                )
+                return epoch, row, step_actions
+            actions, step_actions, old_policy, values = self.sample_actions(
+                obs, False, evaluate=True
             )
+            return None, (actions, old_policy, values), step_actions
 
         self.lossque = deque(maxlen=10)
         eval_result = None
@@ -1016,9 +1080,7 @@ class Actor_Critic_Policy_Gradient_Family:
         in_flight = False
         try:
             obs = self._rollout_observation(obs)
-            actions, step_actions, old_policy, values = self.sample_actions(
-                obs, device_rollout, evaluate=True
-            )
+            epoch, pending, step_actions = begin(obs)
             for steps, next_step in pairwise(chain(ctx.pbar, (end,))):
                 if first:
                     self.env.step(step_actions)
@@ -1035,60 +1097,72 @@ class Actor_Critic_Policy_Gradient_Family:
                 if log_due:
                     last_log_step = steps
                 train_due = (steps + self.worker_size) % (self.batch_size * self.worker_size) == 0
-                if train_due or next_step is not end:
-                    # One upload serves the next action, its row, and the end of this rollout.
+                sample_next = not train_due and next_step is not end
+                if device_rollout or train_due or sample_next:
                     action_observation = self._rollout_observation(self.env.current_obs())
 
-                if not train_due and next_step is not end:
-                    # Keep the async overlap except when train_step changes the policy.
-                    (
-                        next_actions,
-                        next_step_actions,
-                        next_old_policy,
-                        next_values,
-                    ) = self.sample_actions(action_observation, device_rollout, evaluate=True)
-                    self.env.step(next_step_actions)
-                    in_flight = True
-
-                start = starts()
-                obs, rewards, flags = track_episodes(steps, obs, result)
-                result = None
-                self.buffer.add(
-                    obs,
-                    actions,
-                    rewards,
-                    flags=flags,
-                    old_policy=old_policy,
-                    values=values,
-                    episode_start=start,
-                )
-                if device_rollout and (log_due or next_step is end):
-                    # Episode stats are only read when logging: one download.
-                    ctx.progress.env_steps += int(reports.flush(transitions))
-                    transitions = no_transitions
+                if device_rollout:
+                    step = CompiledStep(action_observation, *step_inputs(result))
+                    epoch, device_state, transitions, completed, sample = _device_rollout_advance(
+                        epoch,
+                        self,
+                        pending,
+                        device_state,
+                        transitions,
+                        step,
+                        policy() if sample_next else None,
+                    )
+                    result = None
+                    if sample_next:
+                        pending, (step_actions, self._action_key) = sample
+                        self.env.step(step_actions)
+                        in_flight = True
+                    reports.add(steps, completed)
+                    if log_due or next_step is end:
+                        ctx.progress.env_steps += int(reports.flush(transitions))
+                        transitions = no_transitions
+                else:
+                    actions, old_policy, values = pending
+                    if sample_next:
+                        # Overlap the host buffer write with the next simulator step.
+                        epoch, pending, step_actions = begin(action_observation)
+                        self.env.step(step_actions)
+                        in_flight = True
+                    start = episodes.state[3] if self._stacked else None
+                    obs, rewards, flags = track_host(steps, obs, result)
+                    result = None
+                    self.buffer.add(
+                        obs,
+                        actions,
+                        rewards,
+                        flags=flags,
+                        old_policy=old_policy,
+                        values=values,
+                        episode_start=start,
+                    )
+                    if train_due:
+                        self.buffer.finish(
+                            action_observation,
+                            episode_start=episodes.state[3] if self._stacked else None,
+                        )
 
                 if train_due:
-                    self.buffer.finish(action_observation, episode_start=starts())
                     loss = self.train_step(
-                        steps, logger_run=ctx.logger_run, log_interval=ctx.log_interval
+                        steps,
+                        logger_run=ctx.logger_run,
+                        log_interval=ctx.log_interval,
+                        batch=epoch.batch if device_rollout else None,
                     )
+                    del epoch
                     ctx.progress.update_steps += self._optimizer_updates_per_train_step()
                     self.lossque.append(loss)
                     if next_step is not end:
-                        (
-                            next_actions,
-                            next_step_actions,
-                            next_old_policy,
-                            next_values,
-                        ) = self.sample_actions(action_observation, device_rollout, evaluate=True)
-                        self.env.step(next_step_actions)
+                        epoch, pending, step_actions = begin(action_observation)
+                        self.env.step(step_actions)
                         in_flight = True
 
                 if next_step is not end:
                     obs = action_observation
-                    actions = next_actions
-                    old_policy = next_old_policy
-                    values = next_values
 
                 if eval_due(steps, ctx.eval_freq):
                     eval_result = self.eval(ctx, steps)
@@ -1101,9 +1175,9 @@ class Actor_Critic_Policy_Gradient_Family:
         finally:
             # The next run continues where the environment is now, also after an interruption.
             if result is not None:
-                track_episodes(steps, {}, result)
+                recover(steps, result)
             if in_flight:
-                track_episodes(steps + self.worker_size, {}, self.env.get_result())
+                recover(steps + self.worker_size, self.env.get_result())
             self._keep_episodes(device_state if device_rollout else episodes.state)
         log_environment_metrics(self.env, ctx.logger_run, steps)
         self._download_progress(ctx.progress)

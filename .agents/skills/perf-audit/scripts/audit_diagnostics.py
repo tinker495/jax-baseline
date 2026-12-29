@@ -43,6 +43,8 @@ _ACTING = frozenset(
         "_get_actions",
         "_get_eval_actions",
         "_sample_actions",
+        "_begin_epoch",
+        "_device_rollout_advance",
         "_behavior_step",
         "_greedy_step",
         "act",

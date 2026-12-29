@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -88,6 +88,58 @@ def _stack_rollout(xp, transitions, final_obs, history=None, final_start=None):
 
 
 _stack_series = jax.jit(partial(_stack_rollout, jnp))
+
+
+class DeviceEpochState(NamedTuple):
+    """Private worker-major storage for one rollout, donated from step to step.
+
+    At index t the observation for t is already in the batch. Its policy
+    output is recorded together with the environment result. The completed
+    batch belongs to the learner and is never donated to a subsequent rollout.
+    """
+
+    index: jax.Array
+    batch: SeriesEpochBatch
+
+    @classmethod
+    def start(cls, steps, spec, obs, episode_start, policy):
+        """Reserve all rows and seed the first stack from the simulator's history."""
+        frames, history = split_observation(obs, spec, first=True)
+        initial = prepend_history(jnp, jax.tree.map(lambda x: x[:, None], frames), history)
+
+        def reserve(rows, extra):
+            return jnp.pad(rows, [(0, 0), (0, extra)] + [(0, 0)] * (rows.ndim - 2))
+
+        workers = policy["actions"].shape[0]
+        batch = jax.tree.map(lambda x: jnp.zeros((workers, steps, *x.shape[1:]), x.dtype), policy)
+        batch["obs_series"] = jax.tree.map(lambda x: reserve(x, steps), initial)
+        batch["rewards"] = jnp.zeros((workers, steps), jnp.float32)
+        batch["flags"] = jnp.zeros((workers, steps), jnp.uint8)
+        if history:
+            batch["episode_starts"] = reserve(episode_start[:, None], steps)
+        return cls(jnp.zeros((), jnp.int32), batch)
+
+    def advance(self, spec, policy, rewards, flags, next_obs, next_start):
+        """Record step t and the observation at t+1, including the cutoff."""
+        t, batch = self
+        batch = batch.copy()
+
+        def write(rows, value, index):
+            return jax.lax.dynamic_update_slice_in_dim(rows, value[:, None], index, axis=1)
+
+        # The simulator reveals the reward dtype on its first result. This is a
+        # no-op for float32 and for every subsequent write of any fixed dtype.
+        batch["rewards"] = write(batch["rewards"].astype(rewards.dtype), rewards, t)
+        batch["flags"] = write(batch["flags"], flags, t)
+        frames, _ = split_observation(next_obs, spec)
+        batch["obs_series"] = {
+            k: write(rows, frames[k], t + spec[k].window) for k, rows in batch["obs_series"].items()
+        }
+        if next_start is not None:
+            batch["episode_starts"] = write(batch["episode_starts"], next_start, t + 1)
+        for name, value in policy.items():
+            batch[name] = jax.tree.map(lambda rows, x: write(rows, x, t), batch[name], value)
+        return DeviceEpochState(t + 1, batch)
 
 
 class EpochBuffer:
