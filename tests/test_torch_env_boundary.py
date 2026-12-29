@@ -1,7 +1,8 @@
 # Author: ksjung (tinker495)
-# Issue #205: a simulator step must cross once and keep its original bits even if the
-# simulator overwrites its buffers. Only consumers of terminal successors need a second
-# observation. References below use raw torch bytes and hand-computed reset outcomes.
+# Issue #205: download one host packet or import device snapshots directly via DLPack.
+# Both must keep the original bits even if the simulator overwrites its buffers. Only
+# terminal consumers need a second observation. References use raw torch bytes and
+# hand-computed reset outcomes.
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -55,11 +56,9 @@ def check_bits(reference, result, jax_arrays):
 
 @pytest.mark.parametrize("jax_arrays", [False, True])
 @pytest.mark.parametrize("with_terminal", [False, True])
-def test_packet_preserves_bits_and_owns_each_step(monkeypatch, jax_arrays, with_terminal):
+def test_step_preserves_bits_and_owns_each_snapshot(monkeypatch, jax_arrays, with_terminal):
+    env = mjlab_env.MjlabVectorizedEnv("fake", FakeMjlab(), torch, jax_arrays=jax_arrays)
     transition, terminal = mixed_step(with_terminal)
-    layout, packet = StepLayout.pack(torch, transition, done_rows=terminal)
-    assert packet.dtype == torch.uint8
-    assert all(region.start % 64 == 0 for region, _, _ in layout.fields)
     original_cpu = torch.Tensor.cpu
     downloads = []
 
@@ -70,17 +69,46 @@ def test_packet_preserves_bits_and_owns_each_step(monkeypatch, jax_arrays, with_
     monkeypatch.setattr(torch.Tensor, "cpu", record_cpu)
     imports = Mock(wraps=jax.dlpack.from_dlpack)
     monkeypatch.setattr(jax.dlpack, "from_dlpack", imports)
-    result, merged = layout.read(torch, packet, jax_arrays)
-    assert len(downloads) == int(not jax_arrays)
-    assert imports.call_count == int(jax_arrays)
-    if not jax_arrays:
-        assert all(np.shares_memory(packet.numpy(), x) for x in jax.tree.leaves(result))
+    if jax_arrays:
+        monkeypatch.setattr(StepLayout, "download", Mock(side_effect=AssertionError))
 
-    # A later step can be packed before the first consumer reads any output.
-    _, other = StepLayout.pack(
-        torch, jax.tree.map(torch.zeros_like, transition), done_rows=terminal
-    )
-    assert packet.data_ptr() != other.data_ptr()
+    # CPU XLA can alias slices that GPU XLA copies. Forbid any unpack dispatch,
+    # allowing execution only inside the optional reset merge.
+    merge = torch_env._merge_reset_rows_compiled
+
+    def allow_merge(*args):
+        with jax.no_execution(False):
+            return merge(*args)
+
+    monkeypatch.setattr(torch_env, "_merge_reset_rows_compiled", allow_merge)
+    reset = (lambda: terminal) if with_terminal else None
+    with jax.no_execution(), jax.transfer_guard("disallow"):
+        result, merged = env._transfer(*transition[:4], info=transition[4], reset=reset)
+    if jax_arrays:
+        assert not downloads
+        sources = jax.tree.leaves((transition, terminal))
+        assert imports.call_count == len(sources)
+        for source, call in zip(sources, imports.call_args_list, strict=True):
+            (clone,) = call.args
+            assert clone.data_ptr() != source.data_ptr()
+            assert clone.is_contiguous()
+            assert (clone.shape, clone.dtype) == (source.shape, source.dtype)
+        for array, call in zip(jax.tree.leaves(result), imports.call_args_list):
+            assert array.unsafe_buffer_pointer() == call.args[0].data_ptr()
+    else:
+        imports.assert_not_called()
+        (packet,) = downloads
+        assert packet.dtype == torch.uint8
+        for array in jax.tree.leaves(result):
+            assert np.shares_memory(packet.numpy(), array)
+            assert (array.ctypes.data - packet.data_ptr()) % 64 == 0
+
+    # Another step may finish before the first consumer reads the results.
+    other = jax.tree.map(torch.zeros_like, transition)
+    env._transfer(*other[:4], info=other[4], reset=reset)
+    if not jax_arrays:
+        assert len(downloads) == 2
+        assert downloads[0].data_ptr() != downloads[1].data_ptr()
     jax.tree.map(partial(check_bits, jax_arrays=jax_arrays), transition, result)
     if with_terminal:
         for key, value in transition[0].items():
@@ -91,25 +119,14 @@ def test_packet_preserves_bits_and_owns_each_step(monkeypatch, jax_arrays, with_
         assert merged is None
 
 
-@pytest.mark.parametrize("with_terminal", [False, True])
-def test_cpu_unpacker_has_no_bare_input_copies(with_terminal):
-    # #194: inspecting optimized HLO catches copies inserted by XLA after lowering.
-    transition, terminal = mixed_step(with_terminal)
-    layout, packet = StepLayout.pack(torch, transition, done_rows=terminal)
-    data = jax.dlpack.from_dlpack(packet)
-    with jax.enable_x64():
-        hlo = layout.unpack_jax.lower(data).compile().as_text()
-    assert "parameter(0)" in hlo and "slice(" in hlo
-    assert [line for line in hlo.splitlines() if " copy(" in line] == []
-
-
 class FakeMjlab:
     num_envs = 3
     single_action_space = SimpleNamespace(shape=(1,))
     device = "cpu"
     render_mode = None
 
-    def __init__(self):
+    def __init__(self, tensor_info=True):
+        self.tensor_info = tensor_info
         self.cfg = SimpleNamespace(auto_reset=False)
         self.obs = torch.zeros(3, 1)
         self.reward = torch.zeros(3)
@@ -133,7 +150,9 @@ class FakeMjlab:
         self.obs[:, 0] = self.reward
         if self.cfg.auto_reset:
             self.obs[0], self.obs[2] = 100, 300
-        info = {"log": {}, "nested": [self.reward, "label"]}
+        info = {"log": {}}
+        if self.tensor_info:
+            info["nested"] = [self.reward, "label"]
         return (
             {"actor": self.obs, "critic": self.obs * 2},
             self.reward,
@@ -145,8 +164,11 @@ class FakeMjlab:
 
 @pytest.mark.parametrize("capture", [True, False])
 @pytest.mark.parametrize("jax_arrays", [True, False])
-def test_mjlab_only_resets_manually_for_terminal_consumers(monkeypatch, capture, jax_arrays):
-    fake = FakeMjlab()
+@pytest.mark.parametrize("tensor_info", [False, True])
+def test_mjlab_only_resets_manually_for_terminal_consumers(
+    monkeypatch, capture, jax_arrays, tensor_info
+):
+    fake = FakeMjlab(tensor_info)
     env = mjlab_env.MjlabVectorizedEnv(
         "fake", fake, torch, jax_arrays=jax_arrays, capture_terminal_obs=capture
     )
@@ -160,12 +182,14 @@ def test_mjlab_only_resets_manually_for_terminal_consumers(monkeypatch, capture,
         monkeypatch.setattr(torch_env, "_merge_reset_rows", Mock(side_effect=AssertionError))
     imports = Mock(wraps=jax.dlpack.from_dlpack)
     monkeypatch.setattr(jax.dlpack, "from_dlpack", imports)
-    with jax.transfer_guard("disallow"):
+    with jax.transfer_guard("disallow"), jax.no_execution(not capture):
         env.step(np.zeros((3, 1), np.float32))
     obs, reward, terminated, truncated, info = env.get_result()
     assert selected.call_count == (2 if capture else 1)
     assert fake.resets == ([[0, 2]] if capture else [])
-    assert imports.call_count == int(jax_arrays)
+    # Actor, critic, reward, two flags, plus reset observations and tensor info if present.
+    expected = (7 if capture else 5) + int(tensor_info)
+    assert imports.call_count == (expected if jax_arrays else 0)
     for key, factor in (("actor_obs", 1), ("critic_obs", 2)):
         current = np.array([100, 2, 300]) * factor
         successor = np.array([1, 2, 3]) * factor if capture else current
@@ -174,16 +198,25 @@ def test_mjlab_only_resets_manually_for_terminal_consumers(monkeypatch, capture,
     np.testing.assert_array_equal(reward, [1, 2, 3])
     np.testing.assert_array_equal(terminated, [True, False, False])
     np.testing.assert_array_equal(truncated, [False, False, True])
-    np.testing.assert_array_equal(info["nested"][0], [1, 2, 3])
-    assert info["nested"][1] == "label"
+    if tensor_info:
+        np.testing.assert_array_equal(info["nested"][0], [1, 2, 3])
+        assert info["nested"][1] == "label"
+    else:
+        assert info == {}
 
 
-def test_mjlab_native_reset_preserves_training_across_evaluation():
+@pytest.mark.parametrize("jax_arrays", [False, True])
+def test_mjlab_native_reset_preserves_training_across_evaluation(jax_arrays):
     # Author: ksjung (tinker495). Reusing the on-policy simulator for evaluation must
     # leave training identical to an uninterrupted run, including the next random reset.
     pytest.importorskip("mjlab")
     builder, _ = get_env_builder(
-        "Mjlab-Cartpole-Balance", "mjlab", device="cpu", episode_length=4, reuse_for_eval=True
+        "Mjlab-Cartpole-Balance",
+        "mjlab",
+        device="cpu",
+        episode_length=4,
+        reuse_for_eval=True,
+        jax_arrays=jax_arrays,
     )
     action = np.array([[0.25], [-0.5]], dtype=np.float32)
 
@@ -215,8 +248,14 @@ def test_mjlab_native_reset_preserves_training_across_evaluation():
         finally:
             env.close()
 
-    reference = rollout(evaluate=False)
-    np.testing.assert_equal(rollout(evaluate=True), reference)
+    def assert_same_bits(actual, expected):
+        assert actual.shape == expected.shape and actual.dtype == expected.dtype
+        assert np.asarray(actual).tobytes() == np.asarray(expected).tobytes()
+
+    reference, metrics = rollout(evaluate=False)
+    actual, logged = rollout(evaluate=True)
+    jax.tree.map(assert_same_bits, actual, reference)
+    np.testing.assert_equal(logged, metrics)
 
 
 @pytest.mark.parametrize("jax_arrays", [True, False])
@@ -230,8 +269,12 @@ def test_isaac_native_reset_still_invalidates_caches_and_logs(monkeypatch, jax_a
         cache.timestamp = 10.0
     clone = torch.Tensor.clone
 
+    # Only the post-reset observation needs a clone for direct DLPack.
+    positions = []
+
     def check_clone(value, *args, **kwargs):
-        assert value.data_ptr() != fake.position.data_ptr()
+        if value.data_ptr() == fake.position.data_ptr():
+            positions.append(value[0, 0].item())
         return clone(value, *args, **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "clone", check_clone)
@@ -241,6 +284,7 @@ def test_isaac_native_reset_still_invalidates_caches_and_logs(monkeypatch, jax_a
     env.step(np.array([[1.0], [0.25], [0.0]], np.float32))
     obs, *_ = env.get_result()
     compute.assert_called_once_with()
+    assert positions == ([100.0] if jax_arrays else [])
     assert env._terminal is None
     assert obs is env.current_obs()
     np.testing.assert_array_equal(obs["unified_policy"][:, 0], [100, 0.25, 0])
@@ -282,12 +326,17 @@ def test_on_policy_setup_negotiates_capture(monkeypatch, algo, kind):
         learner.eval_env.close()
 
 
-def test_mjlab_rejects_incompatible_reset_fields():
-    # A partial reset must fill the reserved bytes with exactly the same schema.
+@pytest.mark.parametrize("jax_arrays", [False, True])
+@pytest.mark.parametrize("mismatch", ["shape", "dtype"])
+def test_mjlab_rejects_incompatible_reset_fields(jax_arrays, mismatch):
+    # A partial reset must neither overwrite adjacent packet bytes nor silently
+    # broadcast or promote device fields when merging rows.
+    env = mjlab_env.MjlabVectorizedEnv("fake", FakeMjlab(), torch, jax_arrays=jax_arrays)
     transition, _ = mixed_step(False)
-    wrong = {**transition[0], "ids": transition[0]["ids"].short()}
+    ids = transition[0]["ids"]
+    wrong = {**transition[0], "ids": ids[:1] if mismatch == "shape" else ids.short()}
     with pytest.raises(ValueError, match="shape or dtype"):
-        StepLayout.pack(torch, transition, reset=lambda: wrong)
+        env._transfer(*transition[:4], reset=lambda: wrong)
 
 
 def test_builder_error_is_not_retried():

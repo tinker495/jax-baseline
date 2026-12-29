@@ -25,6 +25,19 @@ from jaxbl.core.runtime_adapters import MetricLogger
 Array: TypeAlias = np.ndarray | jax.Array
 
 
+def _reset_like(reset, obs):
+    """Require matching fields before writing packet bytes or merging device rows."""
+
+    def specs(values):
+        return {key: (value.shape, value.dtype) for key, value in values.items()}
+
+    expected = specs(obs)
+    rows = reset()
+    if specs(rows) != expected:
+        raise ValueError("Reset observations changed keys, shape or dtype")
+    return rows
+
+
 def _merge_reset_rows(successor, current, terminated, truncated, xp=jnp):
     """Take the rows of finished episodes from ``current`` and all others from ``successor``."""
     done = terminated | truncated
@@ -33,6 +46,8 @@ def _merge_reset_rows(successor, current, terminated, truncated, xp=jnp):
         for key, value in successor.items()
     }
 
+
+_merge_reset_rows_compiled = jax.jit(_merge_reset_rows)
 
 # With jax 0.10.0 the DLPack import let the reward normalizer read copies
 # that were not finished (reward_scale became inf or NaN). 0.12.2 is the oldest version tested clean.
@@ -49,7 +64,12 @@ def check_jax_version() -> None:
 
 
 class StepLayout:
-    """Static byte ranges shared by torch writes, NumPy views and the compiled JAX reader."""
+    """Bundle host-bound fields into one D2H transfer and expose aligned NumPy views.
+
+    Device consumers use per-tensor DLPack instead. XLA GPU cannot return zero-copy
+    sub-buffer views into an external DLPack packet, so unpacking it in JAX adds a
+    dispatch and device-to-device copies of the sliced fields.
+    """
 
     def __init__(self, structure, specs):
         self.structure = structure
@@ -60,8 +80,6 @@ class StepLayout:
             start = (self.nbytes + 63) // 64 * 64
             self.nbytes = start + math.prod(shape) * dtype.itemsize
             self.fields.append((slice(start, self.nbytes), shape, dtype))
-        self.needs_x64 = any(dtype.itemsize == 8 for _, _, dtype in self.fields)
-        self.unpack_jax = jax.jit(self.unpack)
 
     @staticmethod
     @lru_cache(maxsize=64)
@@ -70,15 +88,14 @@ class StepLayout:
         return StepLayout(structure, specs)
 
     @classmethod
-    def pack(cls, torch, transition, *, done_rows=None, reset=None):
+    def download(cls, torch, transition, *, done_rows=None, reset=None):
         """Copy the transition before any deferred reset can overwrite simulator buffers."""
         if reset is not None:
             done_rows = transition[0]  # Reserve matching fields for the reset observations.
         tensors, structure = jax.tree.flatten((transition, done_rows))
         specs = tuple((value.shape, value.dtype) for value in tensors)
         layout = cls.for_specs(structure, specs)
-        # new_empty preserves the simulator device and tensor subclass. Never recycle an
-        # externally owned packet: the preceding JAX dispatch may still be reading it.
+        # A fresh packet keeps views from previous steps valid even on a CPU simulator.
         packet = tensors[0].new_empty(layout.nbytes, dtype=torch.uint8)
 
         def write(fields, values):
@@ -91,34 +108,12 @@ class StepLayout:
         else:
             split = len(tensors) - len(done_rows)
             write(layout.fields[:split], tensors[:split])
-            rows = structure.children()[1].flatten_up_to(reset())
-            if tuple((value.shape, value.dtype) for value in rows) != specs[split:]:
-                raise ValueError("Reset observations changed shape or dtype")
+            rows = structure.children()[1].flatten_up_to(_reset_like(reset, done_rows))
             write(layout.fields[split:], rows)
-        return layout, packet
-
-    def unpack(self, packet):
-        transition, done_rows = self.structure.unflatten(
-            packet[region].view(dtype).reshape(shape) for region, shape, dtype in self.fields
+        data = packet.cpu().numpy()
+        return layout.structure.unflatten(
+            data[region].view(dtype).reshape(shape) for region, shape, dtype in layout.fields
         )
-        if done_rows is not None:
-            obs, _, terminated, truncated, _ = transition
-            xp = np if isinstance(packet, np.ndarray) else jnp
-            done_rows = _merge_reset_rows(obs, done_rows, terminated, truncated, xp)
-        return transition, done_rows
-
-    def read(self, torch, packet, jax_arrays):
-        if not jax_arrays:
-            return self.unpack(packet.cpu().numpy())
-        # DLPack makes JAX's stream wait for the writes on torch's stream. Neither force
-        # copy=True (segfaults on JAX 0.12.2 / torch 2.11) nor donate this external buffer.
-        with torch.cuda.device_of(packet):
-            data = jax.dlpack.from_dlpack(packet)
-        if self.needs_x64:
-            # Preserve int64 even when the learner uses JAX's default 32-bit mode.
-            with jax.enable_x64():
-                return self.unpack_jax(data)
-        return self.unpack_jax(data)
 
 
 class TorchVectorizedEnv(VectorizedEnv):
@@ -185,6 +180,16 @@ class TorchVectorizedEnv(VectorizedEnv):
             "autoreset_steps": False,
         }
 
+    def _clone(self, value):
+        """Snapshot a possibly strided simulator buffer before reset or the next step."""
+        return value.detach().clone(memory_format=self._torch.contiguous_format)
+
+    def _from_dlpack(self, clone):
+        # JAX's stream waits on torch's writes without blocking the host. Forcing
+        # copy=True instead crashes JAX 0.12.2 with torch 2.11.
+        with self._torch.cuda.device_of(clone):
+            return jax.dlpack.from_dlpack(clone)
+
     def _transfer(
         self,
         obs,
@@ -196,25 +201,38 @@ class TorchVectorizedEnv(VectorizedEnv):
         done_rows=None,
         reset=None,
     ):
-        """Cross once, merging optional finished rows in the same compiled call.
+        """Snapshot the step and merge finished rows only when supplied.
 
-        Isaac supplies terminal rows saved before its native reset. MJLab supplies a reset
-        callback instead, so its pre-reset tensors can go straight into the packet.
+        Isaac supplies terminal rows already cloned before its native reset. MJLab
+        supplies a reset callback that must run after snapshotting the transition.
         """
         metadata, info_tree = jax.tree.flatten(info)
         extras = tuple(x for x in metadata if isinstance(x, self._torch.Tensor))
         if reward is not None:
             terminated, truncated = terminated.bool(), truncated.bool()
         transition = (obs, reward, terminated, truncated, extras)
-        layout, packet = StepLayout.pack(self._torch, transition, done_rows=done_rows, reset=reset)
-        (obs, reward, terminated, truncated, extras), merged = layout.read(
-            self._torch, packet, self.jax_arrays
-        )
+        if self.jax_arrays:
+            transition = jax.tree.map(self._clone, transition)
+            if reset is not None:
+                done_rows = jax.tree.map(self._clone, _reset_like(reset, transition[0]))
+            # Keep 64-bit simulator fields intact even for a 32-bit learner.
+            with jax.enable_x64():
+                transition, done_rows = jax.tree.map(self._from_dlpack, (transition, done_rows))
+                obs, reward, terminated, truncated, extras = transition
+                if done_rows is not None:
+                    done_rows = _merge_reset_rows_compiled(obs, done_rows, terminated, truncated)
+        else:
+            transition, done_rows = StepLayout.download(
+                self._torch, transition, done_rows=done_rows, reset=reset
+            )
+            obs, reward, terminated, truncated, extras = transition
+            if done_rows is not None:
+                done_rows = _merge_reset_rows(obs, done_rows, terminated, truncated, xp=np)
         arrays = iter(extras)
         info = info_tree.unflatten(
             next(arrays) if isinstance(x, self._torch.Tensor) else x for x in metadata
         )
-        return (obs, reward, terminated, truncated, info), merged
+        return (obs, reward, terminated, truncated, info), done_rows
 
     def _initial_observation(self, observation, info=None):
         (self._obs, _, _, _, info), _ = self._transfer(self._selected(observation), info=info)

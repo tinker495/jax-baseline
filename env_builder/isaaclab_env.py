@@ -121,7 +121,7 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
         if self._stepping and self.capture_terminal_obs:
             # The reset may overwrite the selected buffers before step returns.
             terminal = self._selected(self.env.observation_manager.compute())
-            self._terminal = {key: value.detach().clone() for key, value in terminal.items()}
+            self._terminal = {key: self._clone(value) for key, value in terminal.items()}
         self._isaaclab_reset_idx(env_ids)
         scene = self.env.scene
         for asset in (*scene.articulations.values(), *scene.rigid_objects.values()):
