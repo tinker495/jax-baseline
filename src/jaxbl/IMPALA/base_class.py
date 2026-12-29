@@ -18,6 +18,7 @@ from jaxbl.core.rollout_stats import TrainingProgress
 from jaxbl.core.runtime_adapters import NoOpLogger, make_progress
 from jaxbl.core.sebulba import Actor, Policy
 from jaxbl.core.seeding import key_gen, set_global_seeds
+from jaxbl.core.timeseries import SeriesSpec, evaluate_series_values, extract_windows
 from jaxbl.IMPALA.rollouts import ImpalaBatch, RolloutQueue
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.policy_math import categorical_log_prob
@@ -129,6 +130,7 @@ class IMPALA_Family:
     def get_env_setup(self):
         self.env, env_info = prepare_actor_env(self.env_builder, self.num_workers, self.seed)
         self.observation_space = env_info["observation_space"]
+        self._series_spec = SeriesSpec.from_mapping({k: (1, 1) for k in self.observation_space})
         self.action_size = env_info["action_size"]
         self.action_type = env_info["action_type"]
         # Images keep the accelerator, which makes up for its round trip on a convolutional
@@ -173,18 +175,71 @@ class IMPALA_Family:
             rewards, rho, c_t, terminateds, truncateds, value, next_value, self.gamma
         )
         vs_t_plus_1 = jax.vmap(
-            lambda v, nv, t: jnp.where(
-                t == 1, nv, jnp.concatenate([v[1:], jnp.expand_dims(nv[-1], axis=-1)])
-            ),
-            in_axes=(0, 0, 0),
-        )(vs, next_value, truncateds)
+            lambda v, nv, val, t: jnp.where(t.astype(bool), val, jnp.concatenate([v[1:], nv[-1:]])),
+            in_axes=(0, 0, 0, 0),
+        )(vs, next_value, value, truncateds)
         bootstrap = jnp.where(terminateds.astype(bool), 0.0, vs_t_plus_1)
         adv = rewards + self.gamma * bootstrap - value
         adv = rho * adv
         return vs, rho, adv
 
     def setup_model(self):
-        pass
+        model_builder = self.model_builder_maker(
+            self.observation_space, self.action_size, self.action_type, self.policy_kwargs
+        )
+        self.actor, self.critic, self.actor_params, self.critic_params = model_builder(
+            next(self.key_seq), print_model=True
+        )
+        self.actor_opt_state = self.optimizer.init(self.actor_params)
+        self.critic_opt_state = self.optimizer.init(self.critic_params)
+
+        self._train_step = jax.jit(self._train_step)
+        self._actor_loss = (
+            jax.jit(self._actor_loss_discrete)
+            if self.action_type == "discrete"
+            else jax.jit(self._actor_loss_continuous)
+        )
+
+    def preprocess(
+        self,
+        actor_params,
+        critic_params,
+        key,
+        obs_series,
+        actions,
+        mu_log_prob,
+        rewards,
+        terminateds,
+        truncateds,
+    ):
+        """Evaluate all T + 1 states once for V-trace, retaining raw inputs for the update."""
+
+        def value_fn(obs):
+            return self.critic(critic_params, actor_params, key, convert_normalized_obs(obs))
+
+        value, next_value = evaluate_series_values(value_fn, obs_series, self._series_spec)
+        states = extract_windows(obs_series, self._series_spec, range(actions.shape[1]))
+        obses, actions = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), (states, actions))
+        policy = self.actor(actor_params, key, convert_normalized_obs(obses))
+        prob, pi_prob = self.get_logprob(policy, actions, key, out_prob=True)
+        vs, rho, adv = self._compute_vtrace(
+            pi_prob.reshape(value.shape),
+            mu_log_prob,
+            rewards,
+            terminateds,
+            truncateds,
+            value,
+            next_value,
+        )
+        return (
+            obses,
+            actions,
+            vs.reshape(-1, 1),
+            prob,
+            pi_prob,
+            rho.reshape(-1, 1),
+            adv.reshape(-1, 1),
+        )
 
     def train_step(self, batch: ImpalaBatch) -> dict[str, jax.Array]:
         """Update on one batch and return its ``loss/`` metrics, still on the device."""

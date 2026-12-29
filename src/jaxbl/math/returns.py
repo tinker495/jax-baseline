@@ -100,7 +100,9 @@ def validate_advantage_normalize_scope(scope):
 def get_vtrace(rewards, rhos, c_ts, terminateds, truncateds, values, next_values, gamma):
     terminateds = terminateds.astype(bool)
     truncateds = truncateds.astype(bool)
-    bootstrap = jnp.where(terminateds, jnp.zeros_like(next_values), next_values)
+    bootstrap = jnp.where(
+        terminateds, jnp.zeros_like(values), jnp.where(truncateds, values, next_values)
+    )
     deltas = rhos * (rewards + gamma * bootstrap - values)
 
     def f(last_v, info):
