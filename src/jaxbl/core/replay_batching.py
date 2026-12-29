@@ -8,15 +8,24 @@ its own minibatch inside the compiled call.
 import jax
 import numpy as np
 
-from jaxbl.core.replay_protocol import SeriesReplay
+from jaxbl.core.replay_protocol import (
+    DeviceReplayBuffer,
+    DeviceSeriesReplay,
+    SeriesReplay,
+)
 from jaxbl.core.timeseries import SeriesSpec, extract_obs_pair
 
 
 def transition_spec(replay) -> SeriesSpec | None:
     """Resolve the transition layout once, when the learner creates its replay."""
-    if isinstance(replay, SeriesReplay):
-        return SeriesSpec.from_mapping(replay.series_spec())
-    return None
+    if not isinstance(replay, SeriesReplay):
+        return None
+    # Protocol checks alone can miss an instance that shadows a method with None.
+    if isinstance(replay, DeviceReplayBuffer) and (
+        not isinstance(replay, DeviceSeriesReplay) or not callable(replay._sample_series)
+    ):
+        raise TypeError("Device series replay requires a callable _sample_series")
+    return SeriesSpec.from_mapping(replay.series_spec())
 
 
 def sample_batch(agent, batch_size):
@@ -45,15 +54,13 @@ def host_priority_values(values):
     return np.asarray(jax.device_get(values)).reshape(-1)
 
 
-@jax.jit(static_argnames=("chunk_size", "batch_size", "flat", "obs_apply", "reward_apply"))
+@jax.jit(static_argnames=("chunk_size", "batch_size", "flat", "reward_apply"))
 def _prepare_batch(
     batch,
-    obs_stats,
     reward_stats,
     chunk_size,
     batch_size,
     flat,
-    obs_apply,
     reward_apply,
     series_spec: SeriesSpec | None = None,
 ):
@@ -73,10 +80,6 @@ def _prepare_batch(
         batch = jax.tree.map(
             lambda value: value.reshape((chunk_size, batch_size, *value.shape[1:])), batch
         )
-    # Legacy callers can still request normalized whole states. Series callers apply
-    # the same frozen statistics inside each update, after selecting its windows.
-    if obs_apply is not None and "obs_series" not in batch:
-        batch = unpack_minibatch(batch, obs_apply=obs_apply, obs_stats=obs_stats)
     if reward_apply is not None:
         batch["rewards"] = reward_apply(batch["rewards"], reward_stats)
     return batch
@@ -95,26 +98,20 @@ def unpack_minibatch(batch, *, obs_apply=None, obs_stats=None):
     return batch
 
 
-def learner_batches(
-    data, *, agent, chunk_size, obs_stats=None, reward_stats, series_spec: SeriesSpec | None = None
-):
+def learner_batches(data, *, agent, chunk_size, reward_stats):
     """Prepare weights and rewards without expanding observation windows."""
     return _prepare_batch(
         {name: value for name, value in data.items() if name != "indexes"},
-        obs_stats,
         reward_stats,
         chunk_size=chunk_size,
         batch_size=agent.batch_size,
         flat=True,
-        obs_apply=None if obs_stats is None else agent.obs_rms.apply,
-        series_spec=series_spec,
+        series_spec=agent._series_spec,
         reward_apply=None if reward_stats is None else agent.reward_normalizer.apply,
     )
 
 
-def update_from_replay(
-    carry, update, *, agent, obs_stats, reward_stats, series_spec: SeriesSpec | None = None
-):
+def update_from_replay(carry, update, *, agent, obs_stats, reward_stats):
     """One update on a device replay: draw a minibatch, train, write its priorities back.
 
     ``carry`` is ``(learner, replay_state, replay_key)``. A scan over this step draws every
@@ -123,7 +120,7 @@ def update_from_replay(
     """
     learner, replay_state, replay_key = carry
     replay = agent.replay_buffer
-    sample = replay._sample_series if series_spec is not None else replay._sample
+    sample = replay._sample_series if agent._series_spec is not None else replay._sample
     replay_key, data = sample(
         replay_state, replay_key, agent.batch_size, agent.prioritized_replay_beta0
     )
@@ -131,7 +128,6 @@ def update_from_replay(
         data,
         agent=agent,
         chunk_size=1,
-        series_spec=series_spec,
         reward_stats=reward_stats,
     )
     batch = unpack_minibatch(
@@ -163,12 +159,10 @@ def prepare_replay_batch(
     batch = jax.device_put({name: value for name, value in data.items() if name != "indexes"})
     batch = _prepare_batch(
         batch,
-        None,
         None if rewards is None else rewards.stats,
         chunk_size=chunk_size,
         batch_size=batch_size,
         flat=flat,
-        obs_apply=None,
         series_spec=series_spec,
         reward_apply=None if rewards is None else rewards.apply,
     )

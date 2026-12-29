@@ -7,7 +7,6 @@ The series layout, gather count and scan dtypes come from the contract in #207.
 import re
 from dataclasses import replace
 from importlib import import_module
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import jax
@@ -26,9 +25,9 @@ from test_offpolicy_hotpath import (
 
 from experiments.optimizers import make_optimizer_factory
 from jaxbl.core.env_protocols import PreparedEnvSpec, make_env_info
-from jaxbl.core.normalization import RunningMeanStd
-from jaxbl.core.replay_batching import learner_batches, split_batch
+from jaxbl.core.replay_batching import split_batch, transition_spec
 from jaxbl.core.replay_protocol import (
+    DeviceSeriesReplay,
     LocalReplayNeed,
     PriorityNeed,
     SelfPredictionReplayNeed,
@@ -44,7 +43,7 @@ from replay_memory.flashbax_buffer import FlashbaxReplayBuffer
 from replay_memory.replay_factory import make_replay_buffer
 
 
-def ring(n_step, prioritized, *, sequences=False):
+def ring(n_step, prioritized, *, prediction_depth=None):
     need = dict(
         buffer_size=7,
         observation_space={"policy": (3,), "pixels": (3, 4, 1)},
@@ -54,22 +53,27 @@ def ring(n_step, prioritized, *, sequences=False):
         memory_backend="gpu",
         device=CPU,
     )
-    if sequences:
-        return FlashbaxReplayBuffer(SelfPredictionReplayNeed(**need, prediction_depth=n_step))
+    if prediction_depth is not None:
+        return FlashbaxReplayBuffer(
+            SelfPredictionReplayNeed(**need, prediction_depth=prediction_depth)
+        )
     return FlashbaxReplayBuffer(LocalReplayNeed(**need))
 
 
-def fill_ring(replay):
-    def obs(i):
-        return {
-            "policy": np.full((1, 3), i, np.float32),
-            "pixels": np.full((1, 3, 4, 1), i, np.uint8),
-        }
+def ring_obs(i):
+    return {
+        "policy": np.full((1, 3), i, np.float32),
+        "pixels": np.full((1, 3, 4, 1), i, np.uint8),
+    }
 
+
+def fill_ring(replay):
     # Wrap twice. The observation after a timeout or termination differs from the reset.
     for t in range(24):
         end = t % 5 in (1, 4)
-        replay.add(obs(t), [t], [t], obs(t + (100 if end else 1)), [t % 5 == 4], [t % 5 == 1])
+        replay.add(
+            ring_obs(t), [t], [t], ring_obs(t + (100 if end else 1)), [t % 5 == 4], [t % 5 == 1]
+        )
     if replay.priority is not None:
         rows = np.flatnonzero(replay.state.live)
         replay.update_priorities(rows, np.arange(1, len(rows) + 1, dtype=np.float32))
@@ -112,7 +116,7 @@ def test_series_matches_legacy_draw(n_step, prioritized):
 # states. A uniform override on prioritized storage must omit both PER fields.
 @pytest.mark.parametrize("prioritized", [False, True])
 def test_series_sequences_and_uniform_override(prioritized):
-    replay = ring(5, prioritized, sequences=True)
+    replay = ring(5, prioritized, prediction_depth=5)
     fill_ring(replay)
     expected = replay.peek(32)
     expected["obs_series"] = expected.pop("obses")
@@ -131,6 +135,40 @@ def test_series_sequences_and_uniform_override(prioritized):
             else:
                 values.append(values[-1] + 1)
         np.testing.assert_array_equal(batch["obs_series"]["policy"][i, :, 0], values)
+
+
+# Author: ksjung (tinker495). A sequence replay can also supply transitions. Their return
+# and successor must use n_step, even when the prediction window is longer.
+def test_self_prediction_transition_uses_n_step():
+    replay = ring(3, False, prediction_depth=5)
+    for t in range(6):
+        replay.add(ring_obs(t), [0], [1], ring_obs(t + 1), [False])
+    # Exactly one complete window, so all draws start at state 0.
+    data = replay.sample_series(1)
+    np.testing.assert_allclose(data["rewards"], [[1 + 0.99 + 0.99**2]])
+    np.testing.assert_array_equal(data["obs_series"]["policy"][0, :, 0], [0, 3])
+    sequence = replay.sample_series(1, sequence_length=5)
+    np.testing.assert_array_equal(sequence["obs_series"]["policy"][0, :, 0], np.arange(6))
+
+
+# Author: ksjung (tinker495). A short prediction window cannot guarantee a longer
+# transition. Reject such draws without sacrificing the original sequence warmup.
+def test_self_prediction_rejects_transition_beyond_window():
+    replay = ring(10, False, prediction_depth=5)
+    fill_ring(replay)
+    with pytest.raises(ValueError, match="n_step=10 exceeds prediction_depth=5"):
+        replay.sample_series(1)
+    assert replay.sample_series(1, sequence_length=5)["filled"].shape == (1, 5)
+
+
+# Author: ksjung (tinker495). A device replay advertising series must have a pure sampler
+# before the first update is traced, even if the instance shadows a class method.
+def test_device_series_requires_compiled_sampler():
+    replay = ring(1, False)
+    assert isinstance(replay, DeviceSeriesReplay)
+    with patch.object(replay, "_sample_series", None):
+        with pytest.raises(TypeError, match="callable _sample_series"):
+            transition_spec(replay)
 
 
 # Author: ksjung (tinker495). #194: neither a traced input nor its bitcast may be copied
@@ -258,25 +296,6 @@ def test_dpg_trains_on_series(name):
     assert_close(agent._train_state, state)
 
 
-# Author: ksjung (tinker495). Existing callers may still pass statistics for whole-state
-# pairs. The same call on a series must leave both the byte dtype and the time axis intact.
-def test_prepare_legacy_pairs_and_raw_series_with_stats():
-    agent = SimpleNamespace(batch_size=2, obs_rms=RunningMeanStd(shapes={"x": (1,)}))
-    stats = ({"x": np.float32([2])}, {"x": np.float32([4])})
-    options = dict(agent=agent, chunk_size=2, obs_stats=stats, reward_stats=None)
-    pixels = np.arange(8, dtype=np.uint8).reshape(2, 2, 2, 1)
-    data = {"obses": {"x": pixels[:, :, 0]}, "nxtobses": {"x": pixels[:, :, 1]}}
-    pairs = learner_batches(data, **options)
-    for i, field in enumerate(("obses", "nxtobses")):
-        np.testing.assert_array_equal(
-            pairs[field]["x"], (pixels[:, :, i].astype(np.float32) - 2) / 2
-        )
-    spec = SeriesSpec.from_mapping({"x": (1, 1)})
-    raw = learner_batches({"obs_series": {"x": pixels}}, series_spec=spec, **options)
-    assert raw["obs_series"]["x"].dtype == jnp.uint8
-    np.testing.assert_array_equal(raw["obs_series"]["x"], pixels)
-
-
 class FrameReplay:
     def __init__(self, shift):
         self.shift = shift
@@ -318,6 +337,10 @@ def test_compressed_frames_enter_the_scan_unchanged(cls, shift):
             **options,
         )
 
+        # Positive weights keep the ReLUs active and make different successors visible
+        # in the mean target even at initialization.
+        agent.target_params = jax.tree.map(lambda x: jnp.full_like(x, 0.01), agent.target_params)
+
         def run(data):
             batch = agent.training_lifecycle._prepare_batch(data, 2)
             return agent._chunk_scan(
@@ -356,7 +379,15 @@ def test_compressed_frames_enter_the_scan_unchanged(cls, shift):
     for name, start in (("obses", 0), ("nxtobses", shift)):
         legacy[name] = {"unified_obs": np.concatenate([pixels[:, start + i] for i in range(4)], -1)}
     compiled = jax.jit(run)
-    assert_close(compiled(data), compiled(legacy))
+    expected = compiled(legacy)
+    assert_close(compiled(data), expected)
+    if cls is DQN:
+        # Negative controls: the current state and (for disjoint stacks) the overlapping
+        # successor must both be distinguishable at the parity assertion's tolerance.
+        for start in (0,) if shift == 1 else (0, 1):
+            wrong = np.concatenate([pixels[:, start + i] for i in range(4)], -1)
+            changed = compiled({**legacy, "nxtobses": {"unified_obs": wrong}})
+            assert not np.isclose(expected[-1][1], changed[-1][1], rtol=1e-4, atol=1e-6)
 
 
 # Author: ksjung (tinker495). Until #214 the two self-prediction learners must receive

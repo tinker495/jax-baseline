@@ -126,7 +126,6 @@ class QNetTrainingLifecycle:
                 agent=agent,
                 obs_stats=None,
                 reward_stats=reward_stats,
-                series_spec=agent._series_spec,
             )
 
         carry = learner, replay_state, replay_key

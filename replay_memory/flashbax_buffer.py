@@ -123,7 +123,8 @@ class FlashbaxReplayBuffer:
         self.prediction_depth = (
             need.prediction_depth if isinstance(need, SelfPredictionReplayNeed) else None
         )
-        self.depth = self.prediction_depth or need.n_step
+        self.n_step = need.n_step
+        self.depth = self.prediction_depth or self.n_step
         self.window = self.depth + 1
         # The newest ``depth`` steps are incomplete, so they come on top of the capacity. With two
         # complete ones per worker and the terminal observations that they can need, a replay with
@@ -511,7 +512,13 @@ class FlashbaxReplayBuffer:
 
     def _read(self, state, rows, sequence_length, *, series=False):
         """Read the same returns and episode boundaries for both observation formats."""
-        depth = self.depth if sequence_length is None else sequence_length
+        # Self-prediction may retain a longer window than the transition return needs.
+        depth = self.n_step if sequence_length is None else sequence_length
+        if sequence_length is None and depth > self.depth:
+            raise ValueError(
+                f"n_step={depth} exceeds prediction_depth={self.depth}; "
+                "request an explicit sequence_length"
+            )
         if not 1 <= depth <= self.depth:
             raise ValueError(f"sequence_length must be between 1 and {self.depth}")
         stored = dict(state.buf.experience)

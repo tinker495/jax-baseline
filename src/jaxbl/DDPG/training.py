@@ -93,7 +93,6 @@ class DPGTrainingLifecycle:
                 agent=agent,
                 obs_stats=obs_stats,
                 reward_stats=reward_stats,
-                series_spec=agent._series_spec,
             )
 
         old_leaves = jax.tree.leaves(learner)

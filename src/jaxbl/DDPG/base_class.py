@@ -582,7 +582,6 @@ class Deterministic_Policy_Gradient_Family:
             batches,
             agent=self,
             chunk_size=len(batches["rewards"]),
-            series_spec=self._series_spec,
             reward_stats=reward_stats,
         )
 
