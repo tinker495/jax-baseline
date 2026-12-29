@@ -557,6 +557,8 @@ class EnvPoolVectorizedEnv(CompiledVectorizedEnv):
         terminateds = terminateds[order]
         truncateds = truncateds[order]
         infos = self._reorder_info(infos, order)
+        if self._is_atari:
+            infos["stack_start"] = self._stack_start(infos)
 
         self._metrics.capture(
             infos,
@@ -602,12 +604,12 @@ class EnvPoolVectorizedEnv(CompiledVectorizedEnv):
             games = track_games(games, infos["reward"], autoreset, game_over)
         obs = self._process_observations(obs, None, array_converter=jnp.asarray)
         return (handle, games), CompiledStep(
-            obs, rewards, terminateds, truncateds, autoreset, self.history_continues(infos)
+            obs, rewards, terminateds, truncateds, autoreset, self._stack_start(infos)
         )
 
-    def history_continues(self, infos):
+    def _stack_start(self, infos):
         """On reset-only rows, a lost life advances the stack, a new game pads it."""
-        return infos["elapsed_step"] != 0 if self._is_atari else None
+        return infos["elapsed_step"] == 0 if self._is_atari else None
 
     def end_compiled_steps(self, state, obs):
         # Reading the state also waits until the environments are idle.

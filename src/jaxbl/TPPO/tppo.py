@@ -5,7 +5,8 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
-from jaxbl.core.epoch_buffer import clear_invalid_rows, decode_transition_flags
+from jaxbl.core.epoch_buffer import decode_transition_flags
+from jaxbl.core.timeseries import clear_invalid_rows, rollout_minibatches
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
 from jaxbl.math.param_updates import add_shared_critic_grad, select_update
@@ -105,7 +106,6 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
             valid,
             obs_rms_state,
             episode_starts,
-            flags,
         )
         pi_prob, prob = old_policy
         adv = jax.vmap(get_gaes, in_axes=(0, 0, 0, 0, 0, None, None, 0))(
@@ -174,13 +174,17 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
             metrics,
         ) = data
 
+        shuffle_obs, read_obs = rollout_minibatches(
+            obses, obs_series, self._series_spec, episode_starts
+        )
+
         def i_f(vals, _):
             actor_params, critic_params, actor_opt_state, critic_opt_state, key = vals
             use_key, key = jax.random.split(key)
             batch_idxes = jax.random.permutation(use_key, jnp.arange(targets.shape[0])).reshape(
                 -1, self.minibatch_size
             )
-            obses_batch = {key: value[batch_idxes] for key, value in obses.items()}
+            obses_batch = shuffle_obs(batch_idxes)
             actions_batch = actions[batch_idxes]
             old_value_batch = old_value[batch_idxes]
             targets_batch = targets[batch_idxes]
@@ -192,7 +196,7 @@ class TPPO(Actor_Critic_Policy_Gradient_Family):
             def f(updates, input):
                 actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
                 obs, act, old_value, target, old_prob, old_act_prob, adv, valid = input
-                obs = self._model_inputs(obs, obs_stats, valid)
+                obs = self._model_inputs(read_obs(obs, valid), obs_stats, valid)
                 if self.gae_normalize and self.gae_normalize_scope == "minibatch":
                     adv = normalize_advantage(adv, valid)
                 use_key, key = jax.random.split(key)

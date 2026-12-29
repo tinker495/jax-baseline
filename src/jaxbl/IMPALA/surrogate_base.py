@@ -2,6 +2,7 @@ import jax
 import jax.numpy as jnp
 import optax
 
+from jaxbl.core.timeseries import rollout_minibatches
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.IMPALA.base_class import IMPALA_Family
 from jaxbl.math.jax_utils import convert_normalized_obs
@@ -61,6 +62,10 @@ class MinibatchIMPALA(IMPALA_Family):
 
         reference = self._policy_reference(prob, mu_log_prob.reshape(-1, 1), pi_prob)
 
+        shuffle_obs, read_obs = rollout_minibatches(
+            obses, obs_series, self._series_spec, episode_starts
+        )
+
         def i_f(idx, vals):
             (
                 actor_params,
@@ -76,12 +81,13 @@ class MinibatchIMPALA(IMPALA_Family):
             batch_idxes = jax.random.permutation(use_key, jnp.arange(vs.shape[0])).reshape(
                 -1, self.minibatch_size
             )
-            batches = jax.tree.map(lambda x: x[batch_idxes], (obses, actions, vs, reference, adv))
+            batches = jax.tree.map(lambda x: x[batch_idxes], (actions, vs, reference, adv))
+            batches = (shuffle_obs(batch_idxes), *batches)
 
             def f(updates, input):
                 actor_params, critic_params, actor_opt_state, critic_opt_state, key = updates
                 obs, act, vs, reference, adv = input
-                obs = convert_normalized_obs(obs)
+                obs = convert_normalized_obs(read_obs(obs))
                 use_key, key = jax.random.split(key)
                 (_, (actor_loss, entropy_loss)), actor_grad = jax.value_and_grad(
                     self._actor_loss, has_aux=True

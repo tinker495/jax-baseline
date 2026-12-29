@@ -3,7 +3,8 @@ import jax.numpy as jnp
 import optax
 
 from jaxbl.A2C.base_class import Actor_Critic_Policy_Gradient_Family
-from jaxbl.core.epoch_buffer import clear_invalid_rows, decode_transition_flags
+from jaxbl.core.epoch_buffer import decode_transition_flags
+from jaxbl.core.timeseries import clear_invalid_rows
 from jaxbl.math.metrics import gaussian_metrics, rollout_metrics
 from jaxbl.math.param_updates import add_shared_critic_grad, select_update
 from jaxbl.math.policy_math import categorical_entropy
@@ -61,7 +62,6 @@ class A2C(Actor_Critic_Policy_Gradient_Family):
             valid,
             obs_rms_state,
             episode_starts,
-            flags,
         )
         targets = jax.vmap(discount_with_terminated, in_axes=(0, 0, 0, 0, 0, None, 0))(
             rewards, terminateds, truncateds, value, next_value, self.gamma, valid

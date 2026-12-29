@@ -5,19 +5,17 @@ single depth for a one-key observation). Omitted keys and depth one keep whole
 states. Gymnasium declares its FrameStack depth and EnvPool its Atari stack_num.
 
 A backend whose stacks survive some NEXT_STEP resets declares ``stack_spans_resets``
-and reports ``history_continues`` on those steps. On-policy storage keeps their frames.
+and supplies ``stack_start`` for each resulting observation. This mask, or the default
+reset mask for other adapters, is stored as ``episode_starts`` by the producer.
 An actor queue that skips those steps needs whole states for such a backend.
 """
 
 from collections.abc import Mapping
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 from jaxbl.core.timeseries import LeafView, SeriesSpec
-
-CONTINUES = np.uint8(8)
 
 
 def rollout_spec(observation_space, frame_stack=None):
@@ -75,25 +73,5 @@ def prepend_history(xp, series, history):
     }
 
 
-def episode_start(lengths, pending):
-    """A pending NEXT_STEP reset still observes the terminal stack."""
-    return (lengths == 0) & ~pending
-
-
 # Only needed for an environment already producing device arrays outside a scan.
 split_device_observation = jax.jit(split_observation, static_argnames="first")
-
-
-def frame_starts(episode_starts, flags):
-    """Mask for extracting frames. Slot zero always has the exact history.
-
-    Some environments continue a stack across a reset-only row (EnvPool life loss).
-    Preserve that row's frame for later valid observations, but never train on its action.
-    """
-    if episode_starts is None:
-        return None
-    xp = np if isinstance(flags, np.ndarray) else jnp
-    return xp.concatenate(
-        (xp.zeros_like(episode_starts[:, :1]), episode_starts[:, 1:] & ((flags & CONTINUES) == 0)),
-        axis=1,
-    )

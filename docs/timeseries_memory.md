@@ -81,7 +81,9 @@ All figures below compare the exact observation payload (bytes transferred / hel
 | Mixed observation dict (`pixels` `F=4, n=1` + `proprio` `F=1, n=1`)           | `pixels:(B,5,...)`, `proprio:(B,2,D)` | `pixels:(4,1)`, `proprio:(1,1)` |                                   Optimal per leaf | Single shared contract across dict leaves                                                             |
 | On-policy `EpochBuffer` + `_compiled_rollout` (`A2C/PPO/SPO/TPPO`)            | `(W, T + 1, *obs)`                    |                        `(1, 1)` |                      **−48% to −50%** (`2T → T+1`) | ~2× fewer critic rows; no 115.6 MB `f32` Breakout copy; unblocks native simulator `auto_reset` (#205) |
 | `IMPALA` `RolloutQueue` (`IMPALA`, `IMPALA_PPO/SPO/TPPO`)                     | `(S, T + 1, *obs)`                    |                        `(1, 1)` |                      **−48% to −50%** (`2T → T+1`) | ~2× fewer critic rows & half actor→learner queue RAM                                                  |
-| Single-frame Atari rollouts (`episode_starts`, Wave 4 #216)                   | `(rows, T + F, H, W, 1)`              |                        `(4, 1)` | **−85.9% to −87.1%** (`256 → 36` frames at `T=32`) | Exact reset padding across episode ends via `episode_starts`                                          |
+| Single-frame Atari rollouts (`episode_starts`, Wave 4 #216)                   | `(rows, T + F, H, W, 1)`              |                        `(4, 1)` | **−85.9% to −87.1%** (`256 → 36` frames at `T=32`) | On-policy and Gymnasium IMPALA. EnvPool IMPALA keeps full stacks as its queue skips reset-only rows.  |
+
+For Atari, `episode_starts` marks where the stack repeats the first frame. Both `EpochBuffer` and `_compiled_rollout` keep reset-only rows, including the frames EnvPool continues to use after a lost life.
 
 ______________________________________________________________________
 
@@ -130,6 +132,6 @@ values, next_values = evaluate_series_values(
 - **`extract_windows(series, spec, positions, *, filled=None, episode_starts=None)`**: Extracts states at an `int`, sequence of ints, or traced array of positions, widening positions to `int32` before window indexing (`window = 255` safe) and preserving raw dtype.
 - **`extract_obs_pair(series, spec)`**: Static-slice `(obses, nxtobses)` extraction for transitions.
 - **`extract_and_normalize(...)` / `extract_and_augment(...)`**: Extracts windows, converts `uint8 → float32 / 255.0` (optional), then applies per-key normalization (`obs_apply`) or augmentation *after* stacking.
-- **`evaluate_series_values(value_fn, series, spec, *, episode_starts=None, batch_size=None)`**: Flattens `(rows, states)` into one batched critic call and returns `(values[:, :-1], values[:, 1:])`. With `batch_size`, the critic reads that many states at a time, so a `uint8` rollout is never `float32` as a whole.
+- **`evaluate_series_values(value_fn, series, spec, *, episode_starts=None, batch_size=None, valid=None)`**: Flattens `(rows, states)` into one batched critic call and returns `(values[:, :-1], values[:, 1:])`. With `batch_size`, the critic reads that many states at a time, so a `uint8` rollout is never `float32` as a whole. The optional `valid` mask clears invalid states after stacking.
 - **`pack_endpoints(obses, nxtobses)` / `ensure_series_batch(data, spec)`**: Transitional helpers for legacy pair batches (removed in #218 once migration completes).
 - **`SeriesReplay` (`core/replay_protocol.py`)**: Protocol requiring `series_spec(*, sequence_length=None)` and `sample_series(...)`. In `replay_memory/replay_factory.py`, `ferrb 0.2.0` buffers are adapted transparently while native `SeriesReplay` buffers (`ferrb >= 0.3.0`, `FlashbaxReplayBuffer`) pass through unwrapped.

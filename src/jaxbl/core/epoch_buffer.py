@@ -10,9 +10,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from jaxbl.core.rollout_frames import (
-    CONTINUES,
-    episode_start,
-    frame_starts,
     prepend_history,
     rollout_spec,
     split_device_observation,
@@ -52,19 +49,16 @@ class EpochBatch(TypedDict):
 
 
 _TERMINATED, _TRUNCATED, _VALID = np.uint8(1), np.uint8(2), np.uint8(4)
+_STACK_START = np.uint8(8)
 
 
-def encode_transition_flags(terminated, truncated, valid, history_continues=None):
+def encode_transition_flags(terminated, truncated, valid):
     """Pack the boolean flags of each transition into one ``uint8``, so they transfer as one array.
 
     ``valid`` is false for the row of a ``NEXT_STEP`` environment that only resets a worker: the
-    environment ignored its action, so the learner must too. CONTINUES marks
-    reset-only rows whose frame remains part of the next acting stack.
+    environment ignored its action, so the learner must too.
     """
-    flags = terminated * _TERMINATED | truncated * _TRUNCATED | valid * _VALID
-    if history_continues is not None:
-        flags = flags | ((~valid & history_continues) * CONTINUES)
-    return flags
+    return terminated * _TERMINATED | truncated * _TRUNCATED | valid * _VALID
 
 
 def decode_transition_flags(flags):
@@ -74,20 +68,6 @@ def decode_transition_flags(flags):
     """
     valid = (flags & _VALID) != 0
     return ((flags & _TERMINATED) != 0) | ~valid, (flags & _TRUNCATED) != 0, valid
-
-
-def clear_invalid_rows(valid, rollout):
-    """Zero the rows of ``rollout`` that are not ``valid``, before a model or a loss reads them.
-
-    A masked loss alone does not keep them out of its gradient: the zero cotangent of a row still
-    multiplies the derivatives at its values, and ``0 * NaN`` is NaN.
-    """
-
-    def clear(value):
-        mask = valid.reshape(valid.shape + (1,) * (value.ndim - valid.ndim))
-        return jnp.where(mask, value, jnp.zeros_like(value))
-
-    return jax.tree.map(clear, rollout)
 
 
 def _per_worker(value, dtype, worker_size):
@@ -109,12 +89,11 @@ def _stack_rollout(xp, transitions, final_obs, history=None, final_start=None):
     batch["obs_series"] = jax.tree.map(lambda *values: xp.stack(values, axis=1), *obses)
     if history:
         batch["obs_series"] = prepend_history(xp, batch["obs_series"], history)
-        starts = jax.tree.map(
-            lambda x, end: xp.concatenate((x, end[:, None]), axis=1),
-            batch["episode_starts"],
-            final_start,
-        )
-        batch["episode_starts"] = episode_start(*starts) if isinstance(starts, tuple) else starts
+        starts = batch.get("episode_starts")
+        if starts is None:
+            starts = (batch["flags"] & _STACK_START) != 0
+            batch["flags"] = batch["flags"] & ~_STACK_START
+        batch["episode_starts"] = xp.concatenate((starts, final_start[:, None]), axis=1)
     return batch
 
 
@@ -122,10 +101,8 @@ _stack_series = jax.jit(partial(_stack_rollout, jnp))
 
 
 @jax.jit
-def _legacy_stacks(series, spec, starts, flags):
-    return extract_windows(
-        series, spec, range(starts.shape[1]), episode_starts=frame_starts(starts, flags)
-    )
+def _legacy_stacks(series, spec, starts):
+    return extract_windows(series, spec, range(starts.shape[1]), episode_starts=starts)
 
 
 class EpochBuffer:
@@ -262,7 +239,12 @@ class EpochBuffer:
         if self._compressed and nxtobs_t is None:
             if episode_start is None:
                 raise ValueError("Frame rollouts require episode_start")
-            transition["episode_starts"] = episode_start
+            # Host masks travel in an unused bit of the flags upload. Already
+            # device-resident masks need neither packing nor an additional dispatch.
+            if isinstance(transition["flags"], np.ndarray):
+                transition["flags"] = transition["flags"] | (episode_start * _STACK_START)
+            else:
+                transition["episode_starts"] = episode_start
         transition, history = self._store((transition, history))
         if nxtobs_t is not None:
             self._check_shapes(transition["nxtobses"])
@@ -332,7 +314,7 @@ class EpochBuffer:
         batch = self._consume()
         series = batch.pop("obs_series")
         if "episode_starts" in batch:
-            args = series, self.series_spec, batch.pop("episode_starts"), batch["flags"]
+            args = series, self.series_spec, batch.pop("episode_starts")
             if self.memory_backend == "cpu":
                 args = jax.device_put(args, jax.devices("cpu")[0])
                 series = jax.device_get(_legacy_stacks(*args))

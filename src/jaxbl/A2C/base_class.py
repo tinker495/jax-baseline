@@ -20,11 +20,7 @@ from jaxbl.core.env_protocols import (
     log_environment_metrics,
     vector_autoreset_mask,
 )
-from jaxbl.core.epoch_buffer import (
-    EpochBuffer,
-    clear_invalid_rows,
-    encode_transition_flags,
-)
+from jaxbl.core.epoch_buffer import EpochBuffer, encode_transition_flags
 from jaxbl.core.eval import (
     _normalize_action_for_step,
     eval_due,
@@ -37,21 +33,17 @@ from jaxbl.core.normalization import (
     update_moments_masked,
 )
 from jaxbl.core.replay_protocol import select_replay_device
-from jaxbl.core.rollout_frames import (
-    episode_start,
-    frame_starts,
-    prepend_history,
-    rollout_spec,
-    split_observation,
-)
+from jaxbl.core.rollout_frames import prepend_history, rollout_spec, split_observation
 from jaxbl.core.rollout_stats import (
     DeviceEpisodeReports,
     EpisodeTracker,
     HostEpisodes,
     device_episode_step,
+    with_stack_start,
 )
 from jaxbl.core.seeding import key_gen, set_global_seeds
 from jaxbl.core.timeseries import (
+    clear_invalid_rows,
     evaluate_series_values,
     extract_and_normalize,
     pack_endpoints,
@@ -91,16 +83,19 @@ def _continuous_old_policy(policy, actions):
 
 @jax.jit
 def _device_rollout_step(
-    state, transitions, rewards, terminateds, truncateds, autoreset, history_continues=None
+    state, transitions, rewards, terminateds, truncateds, autoreset, stack_start=None
 ):
     """Episode stats, live-transition count and flags for one device vector step, compiled once."""
     # Read before the episode step replaces it with the mask of the next step.
     active = ~state[2]
     transitions = transitions + jnp.sum(active, dtype=jnp.int32)
-    flags = encode_transition_flags(terminateds, truncateds, active, history_continues)
+    flags = encode_transition_flags(terminateds, truncateds, active)
+    stacked = len(state) == 4
     state, rewards, _, completed = device_episode_step(
-        state, rewards, terminateds, truncateds, autoreset
+        state[:3], rewards, terminateds, truncateds, autoreset
     )
+    if stacked:
+        state = with_stack_start(state, stack_start)
     return state, transitions, rewards, flags, completed
 
 
@@ -465,7 +460,6 @@ class Actor_Critic_Policy_Gradient_Family:
         valid,
         obs_rms_state,
         episode_starts=None,
-        flags=None,
     ):
         """Read a rollout with one critic pass over each stored observation.
 
@@ -477,13 +471,18 @@ class Actor_Critic_Policy_Gradient_Family:
         # The entry after the last step belongs to no step. It only serves as the final bootstrap.
         stored = jnp.pad(steps_valid, ((0, 0), (0, 1)), constant_values=True)
         # Explicit legacy pairs and undeclared images already contain whole states.
+        # Minibatch updates without RMS never consume the flat states below, so
+        # XLA eliminates them. The critic batches directly from the compact series.
         states = obs_series
+        spec = (
+            self._series_spec
+            if episode_starts is not None
+            else rollout_spec(self.observation_space)
+        )
         if episode_starts is not None:
-            if flags is not None:
-                episode_starts = frame_starts(episode_starts, flags)
             states = extract_and_normalize(
                 obs_series,
-                self._series_spec,
+                spec,
                 range(steps_valid.shape[1] + 1),
                 convert_uint8=False,
                 episode_starts=episode_starts,
@@ -509,10 +508,11 @@ class Actor_Critic_Policy_Gradient_Family:
             value.reshape(*valid.shape, *value.shape[2:])
             for value in evaluate_series_values(
                 critic,
-                states,
-                rollout_spec(self.observation_space),
+                obs_series,
+                spec,
                 batch_size=batch_size,
                 episode_starts=episode_starts,
+                valid=stored,
             )
         )
         obses = {key: value.reshape(-1, *value.shape[2:]) for key, value in obses.items()}
@@ -532,23 +532,23 @@ class Actor_Critic_Policy_Gradient_Family:
                 actor_params, obs, key, obs_stats
             )
             env_state, result = self.env.compiled_step(env_state, step_actions)
-            episode_state, transitions, rewards, flags, completed = _device_rollout_step(
+            next_episodes, transitions, rewards, flags, completed = _device_rollout_step(
                 episode_state,
                 transitions,
                 result.rewards,
                 result.terminateds,
                 result.truncateds,
                 result.autoreset,
-                result.history_continues,
+                self._stack_start(result.stack_start),
             )
             batch = {"actions": actions, "rewards": rewards, "flags": flags}
             if old_policy is not None:
                 batch["old_policy"] = old_policy
             # The full stack stays in the acting carry. The scan output holds only one frame.
             if self._stacked:
-                batch["episode_starts"] = episode_start(*carry[3][1:])
+                batch["episode_starts"] = episode_state[3]
             batch["obs_series"], _ = split_observation(obs, self._series_spec)
-            carry = env_state, result.next_obs, key, episode_state, transitions
+            carry = env_state, result.next_obs, key, next_episodes, transitions
             return carry, (batch, completed)
 
         # The first acting observation already includes the F-1 frames carried across rollouts.
@@ -562,7 +562,7 @@ class Actor_Critic_Policy_Gradient_Family:
         batch["obs_series"] = prepend_history(jnp, series, history)
         if history:
             batch["episode_starts"] = jnp.concatenate(
-                (batch["episode_starts"], episode_start(*carry[3][1:])[:, None]), axis=1
+                (batch["episode_starts"], carry[3][3][:, None]), axis=1
             )
         return carry, batch, completed
 
@@ -778,8 +778,13 @@ class Actor_Critic_Policy_Gradient_Family:
         self._download_progress(ctx.progress)
         ctx.progress.log(ctx.logger_run, steps)
 
+    def _stack_start(self, mask):
+        if mask is None and getattr(self.env, "stack_spans_resets", False):
+            raise ValueError("An environment whose stacks span resets must supply stack_start")
+        return mask
+
     def _resume_episodes(self):
-        """Host ``(scores, lengths, prev_done)`` at the start of a run.
+        """Host episode state and, for frame stacks, the current start mask.
 
         Episodes that the last run left open go on, unless the environment was reset. Above all, a
         worker whose episode just ended still has its reset-only step ahead.
@@ -789,11 +794,12 @@ class Actor_Critic_Policy_Gradient_Family:
             env, reset_count, state = last
             if env is self.env and reset_count == env.reset_count:
                 return state
-        return (
+        state = (
             np.zeros(self.worker_size, dtype=np.float64),
             np.zeros(self.worker_size, dtype=np.int32),
             np.zeros(self.worker_size, dtype=bool),
         )
+        return with_stack_start(state, None) if self._stacked else state
 
     def _keep_episodes(self, state):
         """Let the next run continue the episodes, if the environment tells when it was reset."""
@@ -803,9 +809,9 @@ class Actor_Critic_Policy_Gradient_Family:
 
     def _device_episode_state(self):
         """Device state of ``device_episode_step``, and the zero of the transition count."""
-        scores, lengths, prev_done = self._resume_episodes()
+        scores, *rest = self._resume_episodes()
         return jax.device_put(
-            ((scores.astype(np.float32), lengths, prev_done), np.zeros((), dtype=np.int32)),
+            ((scores.astype(np.float32), *rest), np.zeros((), dtype=np.int32)),
             self.memory_device,
         )
 
@@ -816,7 +822,14 @@ class Actor_Critic_Policy_Gradient_Family:
             self.env.step(step_actions)
             _, rewards, terminateds, truncateds, infos = self.env.get_result()
             autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
-            active = episodes.step(step, rewards, terminateds, truncateds, autoreset)
+            active = episodes.step(
+                step,
+                rewards,
+                terminateds,
+                truncateds,
+                autoreset,
+                self._stack_start(infos.get("stack_start")) if self._stacked else None,
+            )
             ctx.progress.env_steps += int(active.sum())
             log_environment_metrics(self.env, ctx.logger_run, step, flush=False)
 
@@ -932,30 +945,32 @@ class Actor_Critic_Policy_Gradient_Family:
             nonlocal device_state, transitions
             _, rewards, terminateds, truncateds, infos = result
             autoreset = vector_autoreset_mask(self.env, terminateds, truncateds, infos)
+            stack_start = self._stack_start(infos.get("stack_start")) if self._stacked else None
             if device_rollout:
                 device_state, transitions, rewards, flags, completed = _device_rollout_step(
-                    device_state, transitions, rewards, terminateds, truncateds, autoreset
+                    device_state,
+                    transitions,
+                    rewards,
+                    terminateds,
+                    truncateds,
+                    autoreset,
+                    stack_start,
                 )
                 reports.add(steps, completed)
                 return obs, rewards, flags
             if isinstance(rewards, jax.Array):
                 # A device simulator's step leaves the device here, in one explicit download.
-                obs, rewards, terminateds, truncateds, autoreset = jax.device_get(
-                    (obs, rewards, terminateds, truncateds, autoreset)
+                obs, rewards, terminateds, truncateds, autoreset, stack_start = jax.device_get(
+                    (obs, rewards, terminateds, truncateds, autoreset, stack_start)
                 )
-            active = episodes.step(steps, rewards, terminateds, truncateds, autoreset)
+            active = episodes.step(steps, rewards, terminateds, truncateds, autoreset, stack_start)
             ctx.progress.env_steps += int(active.sum())
-            continues = getattr(self.env, "history_continues", None)
-            history = continues(infos) if continues is not None else None
-            return obs, rewards, encode_transition_flags(terminateds, truncateds, active, history)
+            return obs, rewards, encode_transition_flags(terminateds, truncateds, active)
 
         def starts():
-            if not self._stacked:
-                return None
-            if device_rollout:
-                # The buffer combines these two device arrays inside its compiled stack.
-                return device_state[1:]
-            return episode_start(*episodes.state[1:])
+            return (
+                (device_state if device_rollout else episodes.state)[3] if self._stacked else None
+            )
 
         self.lossque = deque(maxlen=10)
         eval_result = None

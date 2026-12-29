@@ -35,6 +35,7 @@ from jaxbl.core.env_protocols import (
 from jaxbl.core.epoch_buffer import decode_transition_flags
 from jaxbl.core.rollout_stats import DeviceEpisodeReports, TrainingProgress
 from jaxbl.core.sebulba import Actor
+from jaxbl.core.timeseries import extract_windows
 from jaxbl.PPO.ppo import PPO
 from jaxbl.SPO.spo import SPO
 from jaxbl.TPPO.tppo import TPPO
@@ -306,6 +307,15 @@ def learner_state(agent):
     return (agent.actor_params, agent.critic_params, agent.actor_opt_state, agent.critic_opt_state)
 
 
+def rollout_states(agent, batch):
+    return extract_windows(
+        batch["obs_series"],
+        agent._series_spec,
+        range(STEPS + 1),
+        episode_starts=batch.get("episode_starts"),
+    )
+
+
 def values_of(agent, params, obs):
     """Critic at a worker-major batch of raw observations."""
     ((name, value),) = obs.items()
@@ -367,9 +377,10 @@ def test_compiled_rollouts_train_like_the_step_by_step_loop(algo, env_id, limit,
         assert (terminal & valid).any()
     for batch, reference in zip(batches, expected, strict=True):
         shared = reference.keys() - {"obses", "nxtobses"}
-        assert batch.keys() == shared | {"obs_series"}
+        stored = {"obs_series", "episode_starts"} if env_id == BREAKOUT else {"obs_series"}
+        assert batch.keys() == shared | stored
         assert_close({k: batch[k] for k in shared}, {k: reference[k] for k in shared})
-        for name, value in batch["obs_series"].items():
+        for name, value in rollout_states(agent, batch).items():
             assert value.dtype == reference["obses"][name].dtype
             assert_identical(value[:, :-1], reference["obses"][name])
             assert_identical(value[:, 1:], reference["nxtobses"][name])
@@ -392,12 +403,19 @@ def test_compiled_rollouts_train_like_the_step_by_step_loop(algo, env_id, limit,
     assert progress.env_steps == expected_progress.env_steps == valid.sum()
     assert progress.update_steps == expected_progress.update_steps
 
-    # What a reset-only row holds reaches nothing (issue #178).
-    batch = next(b for b in batches if not decode_transition_flags(b["flags"])[2].all())
-    rows = decode_transition_flags(batch["flags"])[2]
+    # A reset-only row is ignored (#178), but a lost life's last frame remains
+    # in subsequent stacks. Poison only frames discarded by a genuine reset.
+    def discarded(batch):
+        invalid = ~decode_transition_flags(batch["flags"])[2]
+        if "episode_starts" in batch:
+            invalid &= batch["episode_starts"][:, 1:]
+        return invalid
+
+    batch = next(b for b in batches if discarded(b).any())
+    rows = discarded(batch)
     poisoned = jax.tree.map(np.copy, batch["obs_series"])
     for value in poisoned.values():
-        value[:, :-1][~rows] = 255 if value.dtype == np.uint8 else np.nan
+        value[:, -STEPS - 1 : -1][rows] = 255 if value.dtype == np.uint8 else np.nan
     key = None if algo == "A2C" else agent._train_key
     results = [
         agent._train_step(
@@ -445,11 +463,12 @@ def test_a2c_returns_bootstrap_timeouts_and_the_rollout_cutoff(horizon):
     assert decode_transition_flags(batches[1]["flags"])[1].any()
     batch = batches[1]
     # The entry after the last step is the first observation of the next rollout.
+    states = rollout_states(agent, batch)
     assert_identical(
-        batch["obs_series"]["unified_obs"][:, -1],
-        batches[2]["obs_series"]["unified_obs"][:, 0],
+        states["unified_obs"][:, -1],
+        rollout_states(agent, batches[2])["unified_obs"][:, 0],
     )
-    series_values = values_of(agent, params, batch["obs_series"])
+    series_values = values_of(agent, params, states)
     values, successors = series_values[:, :-1], series_values[:, 1:]
     valid = decode_transition_flags(batch["flags"])[2]
     targets = reference_targets("A2C", batch, values, successors)

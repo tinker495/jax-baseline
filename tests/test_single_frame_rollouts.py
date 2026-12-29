@@ -19,13 +19,14 @@ import pytest
 from env_builder.env_builder import EnvPoolVectorizedEnv, get_env_builder
 from experiments.optimizers import make_optimizer_factory
 from jaxbl.A2C.a2c import A2C
+from jaxbl.A2C.base_class import _device_rollout_step
 from jaxbl.A2C.impala import IMPALA
 from jaxbl.core.env_protocols import CompiledStep, PreparedEnvSpec, make_env_info
 from jaxbl.core.epoch_buffer import EpochBuffer, _stack_series, decode_transition_flags
-from jaxbl.core.rollout_frames import frame_starts, rollout_spec
-from jaxbl.core.rollout_stats import TrainingProgress
+from jaxbl.core.rollout_frames import rollout_spec
+from jaxbl.core.rollout_stats import HostEpisodes, TrainingProgress
 from jaxbl.core.sebulba import Actor, VectorStep
-from jaxbl.core.timeseries import LeafView, extract_windows
+from jaxbl.core.timeseries import LeafView, extract_windows, rollout_minibatches
 from jaxbl.IMPALA.rollouts import RolloutQueue
 from jaxbl.PPO.impala_ppo import IMPALA_PPO
 from jaxbl.PPO.ppo import PPO
@@ -191,7 +192,7 @@ def run(agent, count, *, interrupted=None):
 
 
 def unpack(batch, spec):
-    mask = frame_starts(batch["episode_starts"], batch["flags"])
+    mask = batch["episode_starts"]
     return extract_windows(batch["obs_series"], spec, range(mask.shape[1]), episode_starts=mask)
 
 
@@ -256,6 +257,50 @@ def test_mixed_stacks_resume_and_normalize(backend, cls):
     assert all(np.isfinite(x).all() for x in jax.tree.leaves(jax.device_get(agent.actor_params)))
 
 
+# Check shuffled multi-worker batches against the actual simulator inputs. A
+# minibatch can cross workers, start in the middle of history and contain resets.
+def test_indexed_minibatches_match_full_stacks():
+    env = Script()
+    spec = rollout_spec(env.space, env.frame_stack)
+    series = {k: v[4:13].swapaxes(0, 1) for k, v in env.data.items()}
+    # Worker 1 reset at step 3, so its history already contains padding.
+    history = np.split(env.data["image"][4], 4, axis=-1)[:-1]
+    series["image"] = np.concatenate((np.stack(history, axis=1), series["rgb"]), axis=1)
+    indices = np.random.default_rng(42).permutation(16).astype(np.int32).reshape(4, 4)
+
+    @jax.jit
+    def gather(series, starts, indices):
+        shuffle, read = rollout_minibatches(None, series, spec, starts)
+        return jax.lax.map(read, shuffle(indices))
+
+    args = jax.device_put((series, env.starts[4:13].T, indices))
+    with jax.transfer_guard("disallow"):
+        gathered = gather(*args)
+        with no_late_compiles():
+            gather(*args)
+    workers, steps = np.divmod(indices, 8)
+    for key, original in env.data.items():
+        np.testing.assert_array_equal(gathered[key], original[steps + 4, workers])
+
+
+# The host and device step loops must distinguish the ignored action after
+# life loss (history slides) from the ignored action after game over (history pads).
+def test_device_and_host_stack_starts_agree_after_life_loss():
+    state = (np.zeros(2, np.float32), np.zeros(2, np.int32), np.zeros(2, bool), np.ones(2, bool))
+    device, count = jax.device_put((state, np.int32(0)))
+    host = HostEpisodes(lambda *args, **kwargs: None, state)
+    for t, expected in enumerate(([False, False], [False, True], [False, False])):
+        done = np.full(2, t == 0)
+        args = (np.ones(2, np.float32), done, np.zeros(2, bool), done, np.array(expected))
+        active = host.step(t, *args)
+        with jax.transfer_guard("disallow"):
+            device, count, _, flags, _ = _device_rollout_step(device, count, *jax.device_put(args))
+        np.testing.assert_array_equal(active, np.full(2, t != 1))
+        np.testing.assert_array_equal(decode_transition_flags(jax.device_get(flags))[2], active)
+        np.testing.assert_array_equal(host.state[3], expected)
+        np.testing.assert_array_equal(jax.device_get(device[3]), expected)
+
+
 # At T=32 and F=4, both the stored host steps and the compiled device stack must
 # contain 3 history frames, 32 acting frames and 1 cutoff. No per-step views may pin full stacks.
 def test_storage_payload_and_history_ownership():
@@ -279,6 +324,7 @@ def test_storage_payload_and_history_ownership():
             )
         obs["pixels"][:] = 255
     assert all(step["obses"]["pixels"].shape == (1, 84, 84, 1) for step in buffer._transitions)
+    assert all("episode_starts" not in step for step in buffer._transitions)
     args = buffer._transitions, buffer._final_obs, buffer._history, buffer._final_start
     device = jax.device_put(args, jax.devices("cpu")[0])
     with jax.transfer_guard("disallow"):
@@ -300,8 +346,11 @@ def test_storage_payload_and_history_ownership():
 def test_impala_worker_histories_and_updates(cls):
     env = Script()
     agent = cls(env, model, num_workers=2, sample_size=1, **options(4, jnp.bfloat16))
+    plain = Script()
+    plain.frame_stack = {}
+    reference = cls(plain, model, num_workers=2, sample_size=1, **options(4, jnp.bfloat16))
     if cls is not IMPALA:
-        agent.minibatch_size = 4
+        agent.minibatch_size = reference.minibatch_size = 2
     queue = RolloutQueue(4, 2, 0, 1, env.space, (1,), 0, agent._series_spec)
     assert queue._open.obs_series["image"].shape == (2, 8, 2, 3, 3)
     stopping = threading.Event()
@@ -340,11 +389,20 @@ def test_impala_worker_histories_and_updates(cls):
             )
             for k, expected in env.data.items():
                 np.testing.assert_array_equal(states[k][0], expected[indexes, w])
+            # The reference optimizer shuffles full stacks from the original
+            # simulator. Indexed minibatches must give identical updates.
+            full = {k: v[indexes, w][None] for k, v in env.data.items()}
             with jax.transfer_guard("disallow"):
                 losses = agent.train_step(batch)
+                expected_losses = reference.train_step(
+                    batch._replace(obs_series=full, episode_starts=None)
+                )
+            jax.tree.map(np.testing.assert_array_equal, losses, expected_losses)
             assert all(np.isfinite(v) for v in jax.device_get(losses).values())
             rows += 1
     assert rows == 7
+    for name in ("actor_params", "critic_params", "actor_opt_state", "critic_opt_state"):
+        jax.tree.map(np.testing.assert_array_equal, getattr(agent, name), getattr(reference, name))
 
 
 # Replay the recorded actions in a second host simulator with the same seed.
@@ -379,7 +437,7 @@ def test_envpool_breakout_matches_simulator_without_late_compiles(backend):
                 _, _, term, trunc, info = twin.get_result()
                 life |= bool(np.any(term & (info["lives"] > 0)))
                 game |= bool(np.any(term & (info["lives"] == 0)))
-                starts, pending = pending, (term | trunc) & ~pending
+                starts, pending = pending & (info["elapsed_step"] == 0), (term | trunc) & ~pending
         assert life and game
     finally:
         for e in (env, twin, evaluation):
