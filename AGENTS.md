@@ -26,6 +26,7 @@ Training and algorithm code (`src/jaxbl/`, `experiments/`) stays simple, minimal
 ## Design and Planning
 
 - **Unify by default**: Prefer one shared contract, layout, and mathematical rule across every algorithm family, environment backend, and memory device. Keep a special case only when an underlying semantic or hardware invariant requires it, and document why.
+- **Prototype on an experimental branch, then distill into clean `main` PRs**: For exploratory, speculative, or multi-feature work (such as capabilities driven by an external project or research benchmark), build and validate a working prototype on an experimental branch (for example, `exp/<topic>`) off `origin/main` first, and open a GitHub triage issue cataloging each candidate capability, its touched files, and its caveats. Keep `main` free of bundled or speculative changes: once a capability proves durable value, distill it onto its own single-purpose branch off `origin/main` with focused tests, performance audit measurements, and documentation, and land it through an independent PR.
 - **Record designs in GitHub issues, not repository Markdown**: Capture multi-PR designs and architectural plans as one canonical backlog epic issue linked to a structured chain of per-PR child issues, rather than committing standalone design or plan `.md` files to the repository.
 
 ## Code Review Rules

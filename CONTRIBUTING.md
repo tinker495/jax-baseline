@@ -58,6 +58,7 @@ The full policy is in [AGENTS.md](AGENTS.md#test-ownership-and-protection-policy
 ## Pull Requests
 
 - Keep each pull request to one purpose, and open an issue for unrelated defects you find on the way.
+- For exploratory or multi-feature work, prototype on an experimental branch (for example, `exp/<topic>`) off `main` and file a triage issue first; distill only validated capabilities into standalone, single-purpose PRs off `main` (see [AGENTS.md](AGENTS.md#design-and-planning)).
 - Explain the problem, the change, and how the behavior differs before and after. Include commands a reviewer can copy and the results you observed.
 - State what you did not verify and which failures remain.
 - For performance changes, report the run conditions, throughput, and per-direction transfer counts before and after.
