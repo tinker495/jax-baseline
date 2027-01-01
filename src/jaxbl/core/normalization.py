@@ -240,6 +240,10 @@ class RewardNormalizer:
         self._pending_rows = []
         self._fold = jax.jit(self.fold)
 
+    def seed_returns(self, returns: np.ndarray) -> None:
+        """Initialize moments without carrying an offline episode into a rollout worker."""
+        self.rms.update({"return": returns})
+
     def record(self, rewards, terminated, truncated, active=None):
         if isinstance(rewards, jax.Array):
             values = (
@@ -400,6 +404,10 @@ class FlashSACRewardNormalizer(RewardNormalizer):
         self.max_abs_return = jnp.zeros((), dtype=jnp.float32)
         self._scale = jax.jit(partial(_flashsac_scale, normalized_G_max=self.normalized_G_max))
         self._normalize = jax.jit(self.apply)
+
+    def seed_returns(self, returns: np.ndarray) -> None:
+        super().seed_returns(returns)
+        self.max_abs_return = jax.device_put(np.max(np.abs(returns)))
 
     @property
     def rollout_state(self):

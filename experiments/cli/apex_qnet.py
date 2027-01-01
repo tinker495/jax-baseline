@@ -3,6 +3,7 @@ from experiments.cli._common import default_logdir
 from env_builder.env_builder import get_env_builder
 
 # isort: on
+from experiments.cli._env import add_env_module_arg
 from experiments.cli._run import (
     AlgoSpec,
     FamilyRunner,
@@ -18,6 +19,7 @@ from replay_memory.replay_factory import make_apex_replay
 
 
 def add_args(parser):
+    add_env_module_arg(parser)
     parser.add_argument("--experiment_name", type=str, default="APEX", help="experiment name")
     parser.add_argument("--learning_rate", type=float, default=0.0000625, help="learning rate")
     parser.add_argument("--model_lib", type=str, default="flax", help="model lib")
@@ -59,7 +61,7 @@ def add_args(parser):
 
 
 def build_env(args):
-    env_builder, _ = get_env_builder(args.env)
+    env_builder, _ = get_env_builder(args.env, env_module=args.env_module)
     return env_builder, default_policy_kwargs(args)
 
 

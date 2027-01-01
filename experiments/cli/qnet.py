@@ -5,6 +5,7 @@ from env_builder.env_builder import get_env_builder
 # isort: on
 from env_builder.backends import HOST_BACKENDS
 from experiments.cli._env import add_env_args, env_builder_kwargs
+from experiments.cli._replay import add_replay_args, replay_kwargs
 from experiments.cli._run import (
     AlgoSpec,
     FamilyRunner,
@@ -22,7 +23,6 @@ from jaxbl.FQF.fqf import FQF
 from jaxbl.IQN.iqn import IQN
 from jaxbl.QRDQN.qrdqn import QRDQN
 from jaxbl.SPR.spr import SPR
-from replay_memory.replay_factory import make_replay_buffer
 
 
 def add_args(parser):
@@ -36,13 +36,7 @@ def add_args(parser):
     parser.add_argument("--gamma", type=float, default=0.99, help="gamma")
     parser.add_argument("--target_update", type=int, default=2000, help="target update intervals")
     parser.add_argument("--batch", type=int, default=64, help="batch size")
-    parser.add_argument("--buffer_size", type=float, default=200000, help="buffer_size")
-    parser.add_argument(
-        "--memory_backend",
-        choices=("auto", "cpu", "gpu"),
-        default="auto",
-        help="replay storage device; auto follows environment observations",
-    )
+    add_replay_args(parser, buffer_size=200000)
     parser.add_argument("--double", action="store_true")
     parser.add_argument("--dueling", action="store_true")
     parser.add_argument("--per", action="store_true")
@@ -130,8 +124,7 @@ def _common(a):
         "gamma": a.gamma,
         "learning_rate": a.learning_rate,
         "batch_size": a.batch,
-        "buffer_size": int(a.buffer_size),
-        "memory_backend": a.memory_backend,
+        **replay_kwargs(a),
         "target_network_update_freq": a.target_update,
         "prioritized_replay": a.per,
         "double_q": a.double,
@@ -148,7 +141,6 @@ def _common(a):
         "log_dir": a.logdir,
         "optimizer_factory": make_batch_scaled_optimizer_factory(a.optimizer, a.batch),
         "compress_memory": a.compress_memory,
-        "replay_factory": make_replay_buffer,
         "use_checkpointing": a.use_checkpointing,
         "reward_normalization": a.reward_normalization,
     }
@@ -216,8 +208,7 @@ ALGOS = {
             "gamma": a.gamma,
             "learning_rate": a.learning_rate,
             "batch_size": a.batch,
-            "buffer_size": int(a.buffer_size),
-            "memory_backend": a.memory_backend,
+            **replay_kwargs(a),
             "scaled_by_reset": a.scaled_by_reset,
             "munchausen": a.munchausen,
             "gradient_steps": a.gradient_steps,
@@ -229,7 +220,6 @@ ALGOS = {
             "log_dir": a.logdir,
             "optimizer_factory": make_batch_scaled_optimizer_factory(a.optimizer, a.batch),
             "compress_memory": a.compress_memory,
-            "replay_factory": make_replay_buffer,
             "use_checkpointing": a.use_checkpointing,
             "reward_normalization": a.reward_normalization,
         },
@@ -246,8 +236,7 @@ ALGOS = {
             "gamma": a.gamma,
             "learning_rate": a.learning_rate,
             "batch_size": a.batch,
-            "buffer_size": int(a.buffer_size),
-            "memory_backend": a.memory_backend,
+            **replay_kwargs(a),
             "exploration_final_eps": a.final_eps,
             "param_noise": a.noisynet,
             "munchausen": a.munchausen,
@@ -262,7 +251,6 @@ ALGOS = {
             "log_dir": a.logdir,
             "optimizer_factory": _bbf_optimizer_factory(a),
             "compress_memory": a.compress_memory,
-            "replay_factory": make_replay_buffer,
             "use_checkpointing": a.use_checkpointing,
             "reward_normalization": a.reward_normalization,
         },

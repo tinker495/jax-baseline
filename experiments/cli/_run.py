@@ -72,6 +72,13 @@ def actor_critic_policy_kwargs(args: Namespace) -> dict[str, object]:
     return options
 
 
+class _ReadOnlyCheckpointStore(FileCheckpointStore):
+    """Restores checkpoints from disk without writing anything under ``--logger none``."""
+
+    def save(self, path, state):
+        return None
+
+
 def _build_agent(runner: FamilyRunner, argv: list[str] | None):
     load_runtime_env()
     args = parse_runner_args(runner, argv)
@@ -84,8 +91,11 @@ def _build_agent(runner: FamilyRunner, argv: list[str] | None):
         env_builder,
         maker,
         policy_kwargs=policy_kwargs,
-        # Without a logger there is no run directory to save the parameters in.
-        checkpoint_store=None if args.logger == "none" else FileCheckpointStore(),
+        # Without a logger there is no run directory to save parameters in, but
+        # warm-start flags (--init_params / --init_actor_params) still need to read from disk.
+        checkpoint_store=(
+            _ReadOnlyCheckpointStore() if args.logger == "none" else FileCheckpointStore()
+        ),
         **spec.build(args),
     )
     return args, env_builder, agent
@@ -130,6 +140,7 @@ def run_family(runner: FamilyRunner, argv=None):
             experiment_name=args.experiment_name,
             eval_num=args.eval_num,
             log_interval=args.log_interval,
+            save_eval_checkpoint=args.save_eval_checkpoint,
             logger_factory=resolve_logger_factory(
                 args, policy_kwargs=agent.policy_kwargs, run_metadata=run_metadata
             ),

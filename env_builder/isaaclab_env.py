@@ -31,6 +31,7 @@ import gymnasium as gym
 import jax
 import numpy as np
 
+from env_builder.env_plugins import EnvModules, load_env_plugins
 from env_builder.metrics import EnvMetrics
 from env_builder.observations import _to_numpy
 from env_builder.torch_env import TorchVectorizedEnv, check_jax_version
@@ -79,9 +80,6 @@ class IsaacLabVectorizedEnv(TorchVectorizedEnv):
     drops the root state caches at a reset, so the next episode's first
     observation does not contain the finished episode's motion.
     """
-
-    actor_group = "policy"
-    critic_group = "critic"
 
     def __init__(
         self,
@@ -356,6 +354,7 @@ def make_isaaclab_env(
     capture_terminal_obs: bool = True,
     *,
     for_evaluation=False,
+    env_module: EnvModules = None,
 ) -> IsaacLabVectorizedEnv:
     """Start Isaac Sim in this process and create the environment."""
     if worker_num < 2:
@@ -377,6 +376,7 @@ def make_isaaclab_env(
 
     _check_cuda(torch, device, jax_arrays)
     _check_memory(torch, device)
+    load_env_plugins("isaaclab", env_module)
     cfg = parse_env_cfg(env_id, device=device, num_envs=worker_num)
     if not isinstance(cfg, ManagerBasedRLEnvCfg):
         raise ValueError(

@@ -708,6 +708,7 @@ class Actor_Critic_Policy_Gradient_Family:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        save_eval_checkpoint=False,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -724,6 +725,7 @@ class Actor_Critic_Policy_Gradient_Family:
             logger_factory=logger_factory,
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
+            save_eval_checkpoint=save_eval_checkpoint,
         )
 
     def learn_SingleEnv(self, ctx):
@@ -790,7 +792,7 @@ class Actor_Critic_Policy_Gradient_Family:
                 self.lossque.append(loss)
 
             if eval_due(steps, ctx.eval_freq):
-                eval_result = self.eval(ctx, steps)
+                eval_result = ctx.run_eval(self, steps)
 
             if log_due and len(self.lossque) > 0:
                 losses = self._download_progress(ctx.progress, self.lossque)
@@ -905,7 +907,7 @@ class Actor_Critic_Policy_Gradient_Family:
 
                 # Before the last step of a rollout, the policy is still the one that acts in it.
                 if eval_due(steps, ctx.eval_freq):
-                    eval_result = self.eval(ctx, steps)
+                    eval_result = ctx.run_eval(self, steps)
 
                 log_due = train_due and steps - last_log_step >= ctx.log_interval
                 if log_due or next_step is end:
@@ -1092,7 +1094,7 @@ class Actor_Critic_Policy_Gradient_Family:
                     values = next_values
 
                 if eval_due(steps, ctx.eval_freq):
-                    eval_result = self.eval(ctx, steps)
+                    eval_result = ctx.run_eval(self, steps)
 
                 if log_due and len(self.lossque) > 0:
                     losses = self._download_progress(ctx.progress, self.lossque)

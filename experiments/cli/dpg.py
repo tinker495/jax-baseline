@@ -4,6 +4,7 @@ from env_builder.env_builder import get_env_builder
 
 # isort: on
 from experiments.cli._env import add_env_args, env_builder_kwargs
+from experiments.cli._replay import add_replay_args, replay_kwargs
 from experiments.cli._run import (
     AlgoSpec,
     FamilyRunner,
@@ -22,7 +23,6 @@ from jaxbl.TD3.td3 import TD3
 from jaxbl.TD7.td7 import TD7
 from jaxbl.TQC.tqc import TQC
 from jaxbl.XQC.xqc import XQC
-from replay_memory.replay_factory import make_replay_buffer
 
 
 def add_args(parser):
@@ -44,13 +44,7 @@ def add_args(parser):
         "--target_update_tau", type=float, default=2e-3, help="target update intervals"
     )
     parser.add_argument("--batch", type=int, default=32, help="batch size")
-    parser.add_argument("--buffer_size", type=float, default=100000, help="buffer_size")
-    parser.add_argument(
-        "--memory_backend",
-        choices=("auto", "cpu", "gpu"),
-        default="auto",
-        help="replay storage device; auto follows environment observations",
-    )
+    add_replay_args(parser, buffer_size=100000)
     parser.add_argument("--per", action="store_true")
     parser.add_argument(
         "--n_step",
@@ -86,6 +80,30 @@ def add_args(parser):
     parser.add_argument("--actor_model", type=str, help="actor network JSON file")
     parser.add_argument("--critic_model", type=str, help="critic network JSON file")
     parser.add_argument("--action_noise", type=float, default=0.1, help="action_noise")
+    parser.add_argument(
+        "--actor_noise_zeta_mu",
+        type=float,
+        default=2.0,
+        help="FlashSAC zeta exponent for correlated action-noise repeat length",
+    )
+    parser.add_argument(
+        "--actor_noise_zeta_max",
+        type=int,
+        default=16,
+        help="FlashSAC maximum action-noise repeat length in control steps",
+    )
+    parser.add_argument(
+        "--actor_cvar_alpha",
+        type=float,
+        default=1.0,
+        help="categorical DPG lower-tail CVaR fraction in (0, 1] for actor updates (1.0 = mean)",
+    )
+    parser.add_argument(
+        "--actor_cvar_weight",
+        type=float,
+        default=1.0,
+        help="blend weight in [0, 1] between mean (0.0) and CVaR_alpha (1.0) in actor updates",
+    )
     parser.add_argument("--optimizer", type=str, default="adopt", help="optimaizer")
     parser.add_argument("--gradient_steps", type=int, default=1, help="gradient_steps")
     parser.add_argument("--max_updates_per_chunk", type=int, default=32)
@@ -99,6 +117,24 @@ def add_args(parser):
     )
     parser.add_argument("--sigma_target", type=float, default=0.15)
     parser.add_argument("--actor_update_period", type=int, default=2)
+    parser.add_argument(
+        "--actor_warmup_updates",
+        type=int,
+        default=0,
+        help="number of initial critic gradient updates during which actor updates are frozen",
+    )
+    parser.add_argument(
+        "--init_params",
+        type=str,
+        default=None,
+        help="warm-start full model and normalizer state from a checkpoint directory (or run dir with params/)",
+    )
+    parser.add_argument(
+        "--init_actor_params",
+        type=str,
+        default=None,
+        help="warm-start only actor parameters (and obs_rms if enabled) from a checkpoint directory",
+    )
     parser.add_argument("--learning_starts", type=int, default=5000, help="learning start")
     parser.add_argument("--use_checkpointing", action="store_true")
     reward_group = parser.add_mutually_exclusive_group()
@@ -137,8 +173,7 @@ def _common(a):
         "gamma": a.gamma,
         "learning_rate": a.learning_rate,
         "batch_size": a.batch,
-        "buffer_size": int(a.buffer_size),
-        "memory_backend": a.memory_backend,
+        **replay_kwargs(a),
         "learning_starts": a.learning_starts,
         "prioritized_replay": a.per,
         "scaled_by_reset": a.scaled_by_reset,
@@ -150,9 +185,11 @@ def _common(a):
         "max_updates_per_chunk": a.max_updates_per_chunk,
         "log_dir": a.logdir,
         "optimizer_factory": make_batch_scaled_optimizer_factory(a.optimizer, a.batch),
-        "replay_factory": make_replay_buffer,
         "use_checkpointing": a.use_checkpointing,
         "reward_normalization": _reward_normalization(a, default=False),
+        "actor_warmup_updates": a.actor_warmup_updates,
+        "init_params": a.init_params,
+        "init_actor_params": a.init_actor_params,
     }
 
 
@@ -187,6 +224,10 @@ ALGOS = {
         "flashsac",
         lambda a: {
             **_sac(a),
+            "actor_noise_zeta_mu": a.actor_noise_zeta_mu,
+            "actor_noise_zeta_max": a.actor_noise_zeta_max,
+            "actor_cvar_alpha": a.actor_cvar_alpha,
+            "actor_cvar_weight": a.actor_cvar_weight,
             "learning_rate_end": (
                 a.learning_rate / 2 if a.learning_rate_end is None else a.learning_rate_end
             ),
@@ -212,6 +253,8 @@ ALGOS = {
             "target_network_update_tau": a.target_update_tau,
             "ent_coef": a.ent_coef if a.ent_coef is not None else "auto_0.01",
             "sigma_target": a.sigma_target,
+            "actor_cvar_alpha": a.actor_cvar_alpha,
+            "actor_cvar_weight": a.actor_cvar_weight,
             "reward_normalization": _reward_normalization(a, default=True),
         },
     ),
@@ -241,8 +284,7 @@ ALGOS = {
             "gamma": a.gamma,
             "learning_rate": a.learning_rate,
             "batch_size": a.batch,
-            "buffer_size": int(a.buffer_size),
-            "memory_backend": a.memory_backend,
+            **replay_kwargs(a),
             "target_network_update_freq": 250,
             "learning_starts": a.learning_starts,
             "action_noise": a.action_noise,
@@ -254,8 +296,10 @@ ALGOS = {
             "max_updates_per_chunk": a.max_updates_per_chunk,
             "log_dir": a.logdir,
             "optimizer_factory": make_batch_scaled_optimizer_factory(a.optimizer, a.batch),
-            "replay_factory": make_replay_buffer,
             "reward_normalization": _reward_normalization(a, default=False),
+            "actor_warmup_updates": a.actor_warmup_updates,
+            "init_params": a.init_params,
+            "init_actor_params": a.init_actor_params,
         },
     ),
 }

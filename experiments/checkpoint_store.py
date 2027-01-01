@@ -1,5 +1,6 @@
 import os
 import pickle
+import tempfile
 
 import jax
 import numpy as np
@@ -8,13 +9,35 @@ import numpy as np
 class FileCheckpointStore:
     def save(self, path, state):
         os.makedirs(path, exist_ok=True)
-        with open(os.path.join(path, "arrays.npy"), "wb") as handle:
-            for leaf in jax.tree_util.tree_leaves(jax.device_get(state)):
-                np.save(handle, leaf, allow_pickle=False)
+        host_state = jax.device_get(state)
+        structure = jax.tree_util.tree_map(lambda _leaf: 0, host_state)
+        arrays_tmp = None
+        tree_tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=path, prefix=".arrays.npy.", suffix=".tmp", delete=False
+            ) as handle:
+                arrays_tmp = handle.name
+                for leaf in jax.tree_util.tree_leaves(host_state):
+                    np.save(handle, leaf, allow_pickle=False)
 
-        structure = jax.tree_util.tree_map(lambda _leaf: 0, state)
-        with open(os.path.join(path, "tree.pkl"), "wb") as handle:
-            pickle.dump(structure, handle)
+            with tempfile.NamedTemporaryFile(
+                dir=path, prefix=".tree.pkl.", suffix=".tmp", delete=False
+            ) as handle:
+                tree_tmp = handle.name
+                pickle.dump(structure, handle)
+
+            os.replace(arrays_tmp, os.path.join(path, "arrays.npy"))
+            arrays_tmp = None
+            os.replace(tree_tmp, os.path.join(path, "tree.pkl"))
+            tree_tmp = None
+        finally:
+            for tmp in (arrays_tmp, tree_tmp):
+                if tmp is not None:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
 
     def restore(self, path):
         with open(os.path.join(path, "tree.pkl"), "rb") as handle:

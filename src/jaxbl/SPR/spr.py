@@ -8,12 +8,6 @@ import jax
 import jax.numpy as jnp
 import optax
 
-from jaxbl.core.replay_batching import transition_spec
-from jaxbl.core.replay_protocol import (
-    PriorityNeed,
-    SelfPredictionReplayNeed,
-    require_replay_factory,
-)
 from jaxbl.core.timeseries import extract_and_augment, extract_windows
 from jaxbl.core.update_schedule import SCAN_UNROLL
 from jaxbl.DQN.base_class import Q_Network_Family, device_update_count
@@ -145,32 +139,8 @@ class SPR(Q_Network_Family):
             )
 
     def get_memory_setup(self):
-        replay_factory = require_replay_factory(self.replay_factory, "ReplayBufferFactory")
-        priority = (
-            PriorityNeed(alpha=self.prioritized_replay_alpha, eps=self.prioritized_replay_eps)
-            if self.prioritized_replay
-            else None
-        )
         self._sequence_length = max(self.prediction_depth, self.n_step)
-        self.replay_buffer = replay_factory(
-            SelfPredictionReplayNeed(
-                buffer_size=self.buffer_size,
-                observation_space=self.observation_space,
-                action_shape_or_n=1,
-                worker_size=self.worker_size,
-                n_step=self.n_step if self.n_step_method else 1,
-                gamma=self.gamma,
-                priority=priority,
-                compress_observations=self.compress_memory,
-                prediction_depth=self._sequence_length,
-                memory_backend=self.memory_backend,
-                device=self.memory_device,
-                seed=self.seed,
-            )
-        )
-        self._series_spec = transition_spec(
-            self.replay_buffer, sequence_length=self._sequence_length
-        )
+        super().get_memory_setup(sequence_length=self._sequence_length)
 
     def setup_model(self):
         model_builder = self.model_builder_maker(

@@ -13,7 +13,11 @@ from jaxbl.DDPG.base_class import (
     merge_actor_metrics,
 )
 from jaxbl.DDPG.metrics import critic_metrics, stochastic_actor_metrics
-from jaxbl.math.distributional import categorical_projection
+from jaxbl.math.distributional import (
+    categorical_cvar,
+    categorical_projection,
+    validate_cvar_params,
+)
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import categorical_metrics, support_metrics
 from jaxbl.math.param_updates import project_dense_kernels, scaled_by_reset, soft_update
@@ -50,9 +54,14 @@ class XQC(Deterministic_Policy_Gradient_Family):
         value_min=-5.0,
         value_max=5.0,
         n_atoms=101,
+        actor_cvar_alpha: float = 1.0,
+        actor_cvar_weight: float = 1.0,
         reward_normalization=True,
         **kwargs,
     ):
+        self._actor_cvar_alpha, self._actor_cvar_weight = validate_cvar_params(
+            actor_cvar_alpha, actor_cvar_weight
+        )
         xqc_kwargs = {
             "target_network_update_tau": 0.005,
             "reward_normalization": reward_normalization,
@@ -333,8 +342,19 @@ class XQC(Deterministic_Policy_Gradient_Family):
     def _actor_loss(self, policy_params, critic_params, obses, key, ent_coef, diagnostics):
         policy, log_prob, policy_params, log_std = self._get_pi_log_prob(policy_params, obses, key)
         (logits1, logits2), _ = self.critic(critic_params, policy_params, key, obses, policy, False)
-        q1_pi = self._categorical_q(logits1)
-        q2_pi = self._categorical_q(logits2)
+        value_support = self._value_support()
+        q1_pi = categorical_cvar(
+            jax.nn.softmax(logits1, axis=-1),
+            value_support,
+            self._actor_cvar_alpha,
+            self._actor_cvar_weight,
+        )
+        q2_pi = categorical_cvar(
+            jax.nn.softmax(logits2, axis=-1),
+            value_support,
+            self._actor_cvar_alpha,
+            self._actor_cvar_weight,
+        )
         actor_loss = jnp.mean(ent_coef * jnp.squeeze(log_prob, axis=-1) - jnp.minimum(q1_pi, q2_pi))
         if not diagnostics:
             return actor_loss, (log_prob, policy_params, {})

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from functools import lru_cache
-from typing import Any, ClassVar, TypeAlias
+from typing import Any, TypeAlias
 
 import jax
 import jax.numpy as jnp
@@ -124,8 +124,6 @@ class TorchVectorizedEnv(VectorizedEnv):
     """
 
     env_info: EnvInfo
-    actor_group: ClassVar[str]
-    critic_group: ClassVar[str]
 
     def __init__(
         self,
@@ -154,8 +152,6 @@ class TorchVectorizedEnv(VectorizedEnv):
 
     def _describe(self, env_id: str, backend: str, seed: int | None, seed_rule: str) -> None:
         """Publish the spaces and metadata once the first reset has shown the observations."""
-        if self._share_actor_obs and not any(key.startswith("critic_") for key in self._obs):
-            raise ValueError("share_actor_obs requires actor and critic observation groups")
         shape = tuple(self.env.single_action_space.shape)
         self.action_space = spaces.Box(-1.0, 1.0, shape=shape, dtype=np.float32)
         self.observation_space: ObservationSpace = {
@@ -240,27 +236,12 @@ class TorchVectorizedEnv(VectorizedEnv):
 
     def _selected(self, observation):
         """Select native tensors before taking a snapshot of the whole step."""
-        roles = {self.actor_group: "actor", self.critic_group: "critic"}
-        if (
-            self._observation_key is None
-            and isinstance(observation, Mapping)
-            and roles.keys() <= observation.keys()
-        ):
-            shared = {key: value for key, value in observation.items() if key not in roles}
-            selected = normalize_observation(shared, array_converter=None) if shared else {}
-            for group, role in roles.items():
-                # share_actor_obs marks the actor group unified_, so the critic sees actor ⊕ critic
-                # like FlashSAC's IsaacLab wrapper; otherwise the critic sees its own group only.
-                prefix = "unified" if role == "actor" and self._share_actor_obs else role
-                for key, value in normalize_observation(
-                    observation[group], array_converter=None
-                ).items():
-                    name = f"{prefix}_{key.removeprefix('unified_')}"
-                    if name in selected:
-                        raise ValueError(f"Observation key {name!r} is produced twice")
-                    selected[name] = value
-            return dict(sorted(selected.items()))
-        return normalize_observation(observation, self._observation_key, array_converter=None)
+        return normalize_observation(
+            observation,
+            self._observation_key,
+            share_actor_obs=self._share_actor_obs,
+            array_converter=None,
+        )
 
     def _native_actions(self, action: Any):
         """Import a batch of actions as a float tensor on the simulator's device."""

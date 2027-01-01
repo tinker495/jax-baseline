@@ -2,7 +2,7 @@ import itertools
 import math
 import statistics
 from collections.abc import Callable
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Literal
 
 import jax
@@ -22,6 +22,7 @@ from jaxbl.core.replay_protocol import (
     LocalReplayNeed,
     PriorityNeed,
     ReplayBufferFactory,
+    SelfPredictionReplayNeed,
     require_replay_factory,
     select_replay_device,
 )
@@ -101,6 +102,8 @@ class Q_Network_Family:
         checkpoint_store: CheckpointStore | None = None,
         reward_normalization=False,
         memory_backend: Literal["auto", "cpu", "gpu"] = "auto",
+        offline_data: str | None = None,
+        offline_ratio: float = 0.5,
     ):
         if memory_backend not in ("auto", "cpu", "gpu"):
             raise ValueError("memory_backend must be 'auto', 'cpu', or 'gpu'")
@@ -122,6 +125,8 @@ class Q_Network_Family:
         self.prioritized_replay = prioritized_replay
         self.prioritized_replay_eps = prioritized_replay_eps
         self.batch_size = batch_size
+        self.offline_data = offline_data
+        self.offline_ratio = offline_ratio
         self.target_network_update_freq = int(
             math.ceil(target_network_update_freq / train_freq) * train_freq
         )
@@ -175,6 +180,9 @@ class Q_Network_Family:
                 else None
             )
         self.get_memory_setup()
+        if self.offline_data is not None and self.offline_ratio > 0:
+            with jax.default_device(self.memory_device):
+                self.replay_buffer.seed_normalizers(self.reward_normalizer)
 
         # Generic checkpointing scaffolding (used by algorithms that opt-in)
         self.use_checkpointing = use_checkpointing
@@ -269,16 +277,24 @@ class Q_Network_Family:
         print("worker_size : ", self.worker_size)
         print("-------------------------------------------------")
 
-    def get_memory_setup(self):
+    def get_memory_setup(self, *, sequence_length=None):
         replay_factory = require_replay_factory(self.replay_factory, "ReplayBufferFactory")
         priority = (
             PriorityNeed(alpha=self.prioritized_replay_alpha, eps=self.prioritized_replay_eps)
             if self.prioritized_replay
             else None
         )
+        need = (
+            LocalReplayNeed
+            if sequence_length is None
+            else partial(SelfPredictionReplayNeed, prediction_depth=sequence_length)
+        )
         self.replay_buffer = replay_factory(
-            LocalReplayNeed(
+            need(
                 buffer_size=self.buffer_size,
+                offline_data=self.offline_data,
+                offline_ratio=self.offline_ratio if self.offline_data is not None else 0.0,
+                batch_size=self.batch_size,
                 observation_space=self.observation_space,
                 action_shape_or_n=1,
                 worker_size=self.worker_size,
@@ -291,7 +307,7 @@ class Q_Network_Family:
                 seed=self.seed,
             )
         )
-        self._series_spec = transition_spec(self.replay_buffer)
+        self._series_spec = transition_spec(self.replay_buffer, sequence_length=sequence_length)
 
     def setup_model(self):
         pass
@@ -524,6 +540,7 @@ class Q_Network_Family:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        save_eval_checkpoint=False,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -540,6 +557,7 @@ class Q_Network_Family:
             logger_factory=logger_factory,
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
+            save_eval_checkpoint=save_eval_checkpoint,
         )
 
     def prepare_run(self, total_timesteps):
@@ -641,7 +659,7 @@ class Q_Network_Family:
             # Epsilon follows the device behavior-step count (see _epsilon_schedule).
             force_reset=None,
             train=train,
-            evaluate=lambda steps: self.eval(ctx, steps),
+            evaluate=lambda steps: ctx.run_eval(self, steps),
             describe=self.description,
             bind_loss_window=self._bind_loss_window,
             record_rollout_episode=self.rollout_tracker.record,

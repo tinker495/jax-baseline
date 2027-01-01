@@ -20,6 +20,7 @@ runtime:  optional mapping:
 Argument encoding:
   bool true  -> ``--key``        (store_true flag)
   bool false -> omitted
+  env_module list -> one ``--env_module value`` per element
   other      -> ``--key value``
 
 CLI overrides:
@@ -48,6 +49,7 @@ from pathlib import Path
 import yaml
 
 from experiments.cli._common import default_logdir, load_runtime_env
+from experiments.cli._env import add_env_module_arg
 from experiments.cli._validation import parse_runner_args, runner_parser
 from experiments.cli.apex_dpg import APEX_DPG_RUNNER
 from experiments.cli.apex_qnet import APEX_QNET_RUNNER
@@ -93,6 +95,10 @@ def _xvfb_needed():
 def _build_args(merged):
     argv = []
     for key, value in merged.items():
+        if isinstance(value, list):
+            for item in value:
+                argv.extend((f"--{key}", item))
+            continue
         if value is False:
             continue
         argv.append(f"--{key}")
@@ -152,6 +158,12 @@ def _iter_commands(config, cli_overrides=None, *, config_dir: Path | None = None
                 parser._option_string_actions[f"--{key}"], argparse._StoreConstAction
             ):
                 parser.error(f"--{key} requires a value, not a boolean")
+            if isinstance(value, list) and isinstance(
+                parser._option_string_actions[f"--{key}"], argparse._AppendAction
+            ):
+                if not all(isinstance(item, str) and item.strip() for item in value):
+                    parser.error(f"--{key} requires a list of nonempty strings")
+                continue
             if not isinstance(value, (str, int, float, bool)):
                 parser.error(f"--{key} requires a scalar value")
         for name in MODEL_ARGUMENTS:
@@ -161,6 +173,12 @@ def _iter_commands(config, cli_overrides=None, *, config_dir: Path | None = None
             if not isinstance(model_path, str) or not model_path:
                 raise ValueError(f"{name} must be a nonempty JSON file path")
             merged[name] = str((config_dir / model_path).resolve())
+        if "offline_data" in merged:
+            if not isinstance(merged["offline_data"], str) or not merged["offline_data"]:
+                raise ValueError("offline_data must be a nonempty path")
+            source = Path(merged["offline_data"])
+            if not source.is_absolute() and (config_dir / source).exists():
+                merged["offline_data"] = str((config_dir / source).resolve())
         variant_argv = _build_args(merged)
         parse_runner_args(RUNNERS[runner], variant_argv, prog=script)
         command = [sys.executable, "-m", f"experiments.cli.{runner}", *variant_argv]
@@ -177,6 +195,7 @@ def main(argv=None):
     load_runtime_env()
     parser = argparse.ArgumentParser(description="Run a YAML-defined experiment sweep.")
     parser.add_argument("config", help="path to a sweep YAML file")
+    add_env_module_arg(parser)
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -204,6 +223,8 @@ def main(argv=None):
             parser.error(f"--set expects KEY=VALUE, got '{item}'")
         key, value = item.split("=", 1)
         cli_overrides[key] = yaml.safe_load(value)
+    if args.env_module:
+        cli_overrides["env_module"] = args.env_module
 
     try:
         source = Path(args.config).read_text(encoding="utf-8")

@@ -116,7 +116,7 @@ class FlashbaxReplayBuffer:
     transitions are inserted at once and never staged.
     """
 
-    def __init__(self, need: LocalReplayNeed):
+    def __init__(self, need: LocalReplayNeed, *, min_terminal_slots: int = 0):
         if need.buffer_size < 1 or need.worker_size < 1 or need.n_step < 1:
             raise ValueError("buffer_size, worker_size and n_step must be positive")
         if not isinstance(need.observation_space, dict) or not need.observation_space:
@@ -153,7 +153,10 @@ class FlashbaxReplayBuffer:
         # A no-op after life loss can leave a terminal frame in a later stack. Keep
         # these frames at least until all dependent starts have become complete.
         self._terminal_slots = max(
-            256, self.max_size // 64, (self.window + 2 + self._past) * self.worker_size
+            min_terminal_slots,  # A frozen replay must retain every episode end.
+            256,
+            self.max_size // 64,
+            (self.window + 2 + self._past) * self.worker_size,
         )
         layout = dict(
             add_batch_size=self.worker_size,

@@ -12,6 +12,7 @@ from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.DDPG.base_class import (
     Deterministic_Policy_Gradient_Family,
     merge_actor_metrics,
+    validate_checkpoint_pytree,
 )
 from jaxbl.DDPG.metrics import critic_metrics
 from jaxbl.math.jax_utils import convert_normalized_obs
@@ -138,6 +139,36 @@ class TD7(Deterministic_Policy_Gradient_Family):
         self.fixed_critic_encoder_target_params = bundle.fixed_critic_encoder_target_params
         self.target_policy_params = bundle.target_policy_params
         self.target_critic_params = bundle.target_critic_params
+
+    def load_actor_checkpoint_params(self, bundle):
+        super().load_actor_checkpoint_params(bundle)
+        with jax.default_device(self.memory_device):
+            self.target_policy_params = jax.tree.map(jnp.array, self.policy_params)
+            actor_encoder = getattr(bundle, "actor_encoder_params", None)
+            fixed_actor_encoder = getattr(bundle, "fixed_actor_encoder_params", None)
+            if actor_encoder is not None:
+                self.actor_encoder_params = validate_checkpoint_pytree(
+                    actor_encoder,
+                    self.actor_encoder_params,
+                    name="actor_encoder_params",
+                    device=self.memory_device,
+                )
+                self.actor_encoder_opt_state = jax.device_put(
+                    self.optimizer.init(self.actor_encoder_params), self.memory_device
+                )
+            if fixed_actor_encoder is not None:
+                self.fixed_actor_encoder_params = validate_checkpoint_pytree(
+                    fixed_actor_encoder,
+                    self.fixed_actor_encoder_params,
+                    name="fixed_actor_encoder_params",
+                    device=self.memory_device,
+                )
+            elif actor_encoder is not None:
+                self.fixed_actor_encoder_params = jax.tree.map(jnp.array, self.actor_encoder_params)
+            if actor_encoder is not None or fixed_actor_encoder is not None:
+                self.fixed_actor_encoder_target_params = jax.tree.map(
+                    jnp.array, self.fixed_actor_encoder_params
+                )
 
     def _get_eval_actions(self, state, obses):
         feature, zs = self.actor_encoder(

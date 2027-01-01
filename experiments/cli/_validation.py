@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from argparse import ArgumentParser, Namespace
 from collections.abc import Callable
 from importlib.util import find_spec
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING
 from env_builder.backends import TORCH_BACKENDS
 from experiments.cli._loggers import add_logger_args
 from experiments.optimizers import select_optimizer
+from jaxbl.core.offline_data import offline_shards
 from model_builder.model_config import (
     COMPUTE_DTYPES,
     DEFAULT_MLP,
@@ -38,6 +40,11 @@ def runner_parser(runner: FamilyRunner, *, prog: str | None = None) -> ArgumentP
         "--skip_test",
         action="store_true",
         help="skip the test episodes after training (APE-X and IMPALA never run them)",
+    )
+    parser.add_argument(
+        "--save_eval_checkpoint",
+        action="store_true",
+        help="save params after each periodic evaluation (APE-X and IMPALA never evaluate)",
     )
     parser.add_argument(
         "--matmul_precision",
@@ -78,8 +85,8 @@ def _unused_options(
     The ``build`` functions are the only record of what each algorithm uses. An option that
     none of them reads, or that is in ``_RUNNER_OPTIONS``, applies to every algorithm.
     """
-    unset = object()
-    # Placeholders keep argparse from filling in defaults, so only given options replace them.
+    # Only explicit options replace the placeholder. Append actions copy the list first.
+    unset = []
     given = vars(parser.parse_args(argv, Namespace(**dict.fromkeys(vars(args), unset))))
     algorithm_options = set().union(
         *(_options_read(spec.build, args) for spec in runner.algos.values())
@@ -88,6 +95,23 @@ def _unused_options(
         algorithm_options - _RUNNER_OPTIONS - _options_read(runner.algos[args.algo].build, args)
     )
     return [f"--{name}" for name, value in given.items() if value is not unset and name in unused]
+
+
+def _validate_checkpoint_dir(path: str | os.PathLike[str]) -> str:
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("checkpoint path must be nonempty")
+    if not os.path.isdir(raw):
+        raise FileNotFoundError(f"checkpoint directory does not exist: {raw!r}")
+    for candidate in (raw, os.path.join(raw, "params")):
+        if os.path.isfile(os.path.join(candidate, "tree.pkl")) and os.path.isfile(
+            os.path.join(candidate, "arrays.npy")
+        ):
+            return candidate
+    raise FileNotFoundError(
+        f"checkpoint directory {raw!r} is missing tree.pkl and arrays.npy "
+        "(checked directory and its 'params/' subdirectory)"
+    )
 
 
 def parse_runner_args(
@@ -131,6 +155,7 @@ def parse_runner_args(
         "n_support",
         "critic_num",
         "actor_update_period",
+        "actor_noise_zeta_max",
         "eval_eps",
         "log_interval",
         "target_update",
@@ -139,24 +164,58 @@ def parse_runner_args(
         value = values[name]
         if value is not None and (value < 1 or int(value) != value):
             parser.error(f"--{name} must be a positive integer")
-    for name in {"seed", "learning_starts", "eval_num", "buffer_size"} & values.keys():
+    for name in {
+        "seed",
+        "learning_starts",
+        "eval_num",
+        "buffer_size",
+        "actor_warmup_updates",
+    } & values.keys():
         value = values[name]
         if value < 0 or int(value) != value:
             parser.error(f"--{name} must be a nonnegative integer")
-    for name in {"learning_rate", "optimizer_eps", "max_grad_norm", "desired_kl"} & values.keys():
+    for name in {
+        "learning_rate",
+        "optimizer_eps",
+        "max_grad_norm",
+        "desired_kl",
+        "actor_noise_zeta_mu",
+    } & values.keys():
         if values[name] is not None and values[name] <= 0:
             parser.error(f"--{name} must be positive")
     if "desired_kl" in values and args.desired_kl is not None and args.lr_annealing:
         parser.error("--desired_kl cannot be combined with --lr_annealing")
+    if "actor_cvar_alpha" in values and not 0 < args.actor_cvar_alpha <= 1:
+        parser.error("--actor_cvar_alpha must be in (0, 1]")
     for name in {
         "gamma",
         "lamda",
         "target_update_tau",
         "final_eps",
         "initial_eps",
+        "offline_ratio",
+        "actor_cvar_weight",
     } & values.keys():
         if not 0 <= values[name] <= 1:
             parser.error(f"--{name} must be between 0 and 1")
+    if values.get("init_params") is not None and values.get("init_actor_params") is not None:
+        parser.error("--init_params and --init_actor_params are mutually exclusive")
+    for name in ("init_params", "init_actor_params"):
+        path = values.get(name)
+        if path is not None:
+            try:
+                _validate_checkpoint_dir(path)
+            except (OSError, ValueError) as exc:
+                parser.error(f"--{name}: {exc}")
+    if values.get("offline_data") is not None:
+        if args.offline_ratio == 0:
+            parser.error("--offline_data requires --offline_ratio greater than 0")
+        if args.offline_ratio < 1 and args.batch < 2:
+            parser.error("Mixed replay requires --batch of at least 2")
+        try:
+            offline_shards(args.offline_data)
+        except (OSError, ValueError) as exc:
+            parser.error(f"--offline_data: {exc}")
     if not args.env.strip():
         parser.error("--env must be nonempty")
     if "env_backend" in values:
@@ -168,13 +227,12 @@ def parse_runner_args(
             parser.error("--env_reuse_for_eval does not support Isaac Lab, which evaluates apart")
         if args.env_backend == "isaaclab" and args.worker < 2:
             parser.error("--env_backend isaaclab requires --worker 2 or more")
-        if args.env_share_actor_obs and (
-            args.env_backend not in TORCH_BACKENDS or args.env_observation_key is not None
-        ):
-            parser.error(
-                "--env_share_actor_obs requires --env_backend mjlab or isaaclab and no "
-                "observation key"
-            )
+        if args.env_module and args.env_backend == "envpool":
+            parser.error("--env_module does not support EnvPool")
+        if args.env_share_actor_obs and args.env_backend == "envpool":
+            parser.error("--env_share_actor_obs does not support EnvPool")
+        if args.env_share_actor_obs and args.env_observation_key is not None:
+            parser.error("--env_share_actor_obs requires both groups and no observation key")
 
     try:
         select_optimizer(args.optimizer, args.learning_rate)
@@ -191,9 +249,11 @@ def parse_runner_args(
                     load_model_config(values[name]),
                     DEFAULT_MLP,
                     allowed_types=allowed_types,
-                    allowed_embeddings=("normal",)
-                    if args.model_lib == "haiku" or builder == "flashsac"
-                    else ("normal", "resnet"),
+                    allowed_embeddings=(
+                        ("normal",)
+                        if args.model_lib == "haiku" or builder == "flashsac"
+                        else ("normal", "resnet")
+                    ),
                     allow_visual_projection=args.model_lib == "flax"
                     and builder not in ("spr", "bbf", "xqc"),
                     allow_init=args.model_lib == "flax" and builder != "xqc",

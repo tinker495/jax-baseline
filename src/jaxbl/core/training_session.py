@@ -40,6 +40,15 @@ class RunContext:
     pbar: object
     log_interval: int
     progress: TrainingProgress = field(default_factory=TrainingProgress)
+    save_eval_checkpoint: bool = False
+
+    def run_eval(self, agent, steps):
+        """Run one periodic evaluation and optionally persist an atomic checkpoint."""
+        result = agent.eval(self, steps)
+        if self.save_eval_checkpoint:
+            self.progress.log(self.logger_run, steps)
+            agent.save_params(self.logger_run.get_local_path("params"))
+        return result
 
 
 def eval_freq_from_count(eval_num, total_timesteps, worker_size):
@@ -74,6 +83,7 @@ class TrainingSession:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        save_eval_checkpoint=False,
     ):
         run_name = agent.run_name_update(run_name)
         agent.prepare_run(total_timesteps)
@@ -97,7 +107,13 @@ class TrainingSession:
             delattr(agent, "record_test_fn")
         try:
             with logger as logger_run:
-                ctx = RunContext(logger_run, eval_freq, pbar, log_interval)
+                ctx = RunContext(
+                    logger_run,
+                    eval_freq,
+                    pbar,
+                    log_interval,
+                    save_eval_checkpoint=save_eval_checkpoint,
+                )
                 agent.run_training_loop(ctx)
                 if eval_freq is not None:
                     agent.eval(ctx, total_timesteps)

@@ -82,6 +82,11 @@ class TD3(Deterministic_Policy_Gradient_Family):
         self.target_policy_params = bundle.target_policy_params
         self.target_critic_params = bundle.target_critic_params
 
+    def load_actor_checkpoint_params(self, bundle):
+        super().load_actor_checkpoint_params(bundle)
+        with jax.default_device(self.memory_device):
+            self.target_policy_params = jax.tree.map(jnp.array, self.policy_params)
+
     def _get_actions(self, state, obses, key):
         key, noise_key = jax.random.split(key)
         actions = self._get_eval_actions(state, obses)

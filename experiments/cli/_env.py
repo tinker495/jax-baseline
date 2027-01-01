@@ -1,7 +1,16 @@
 from env_builder.backends import ENV_BACKENDS
 
 
+def add_env_module_arg(parser):
+    parser.add_argument(
+        "--env_module",
+        action="append",
+        help="external task module or module:callable (repeatable, comma-separated)",
+    )
+
+
 def add_env_args(parser, backends=ENV_BACKENDS):
+    add_env_module_arg(parser)
     parser.add_argument(
         "--env_backend",
         default="gymnasium",
@@ -24,14 +33,14 @@ def add_env_args(parser, backends=ENV_BACKENDS):
     parser.add_argument(
         "--env_share_actor_obs",
         action="store_true",
-        help="also feed the actor observation group to the critic (mjlab or Isaac Lab; FlashSAC "
-        "convention)",
+        help="also feed the actor observation group to the critic (Gymnasium, mjlab or Isaac Lab)",
     )
 
 
 def env_builder_kwargs(args):
     return {
         "env_backend": args.env_backend,
+        "env_module": args.env_module,
         "observation_key": args.env_observation_key,
         "episode_length": args.env_episode_length,
         "device": args.env_device,

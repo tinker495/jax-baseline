@@ -51,60 +51,73 @@ def _select_path(value, path, kind="Observation"):
     return value
 
 
-def _flatten(value, leaf=None, kind="Observation", prefix=""):
+def _flatten(value, kind, prefix=""):
     children = _children(value)
     if children is None:
-        return {prefix or "obs": leaf(value) if leaf else value}
+        return {prefix or "obs": value}
 
     leaves = {}
     for key, child in children.items():
         if not isinstance(key, str):
             raise TypeError(f"{kind} keys must be strings")
         path = f"{prefix}.{key}" if prefix else key
-        for child_path, child_leaf in _flatten(child, leaf, kind, path).items():
+        for child_path, child_leaf in _flatten(child, kind, path).items():
             if child_path in leaves:
                 raise ValueError(f"Duplicate {kind.lower()} path: {child_path!r}")
             leaves[child_path] = child_leaf
     return leaves
 
 
-def normalize_observation(observation, observation_key=None, *, array_converter=_to_numpy):
-    """Flatten raw shared observations and mark every leaf with ``unified_``."""
+def _role_leaves(value, observation_key, share_actor_obs, kind):
+    """Assign identical roles to space leaves and runtime arrays before any conversion."""
     if observation_key:
-        observation = _select_path(observation, observation_key)
-    normalized = _flatten(observation, prefix=observation_key or "")
-    if not normalized:
-        raise ValueError("Observation must contain at least one array leaf")
-    # A batched simulator may defer conversion until the whole step is available.
-    return {
-        f"unified_{key}": value
-        if array_converter is None
-        else _numeric_array(value, array_converter)
-        for key, value in sorted(normalized.items())
-    }
+        if share_actor_obs:
+            raise ValueError("share_actor_obs needs both observation groups; drop observation_key")
+        value = _select_path(value, observation_key, kind)
+    groups = None if observation_key else _children(value)
+    actors = {"actor", "policy"} & groups.keys() if groups and "critic" in groups else set()
+    if not actors:
+        if share_actor_obs:
+            raise ValueError("share_actor_obs requires actor and critic observation groups")
+        leaves = _flatten(value, kind, observation_key or "")
+        if not leaves:
+            raise ValueError(f"{kind} must contain at least one leaf")
+        return {f"unified_{key}": leaf for key, leaf in sorted(leaves.items())}
+
+    if len(actors) != 1:
+        raise ValueError("Ambiguous actor and policy groups; select an observation_key")
+    roles = {actors.pop(): "unified" if share_actor_obs else "actor", "critic": "critic"}
+    selected = {}
+    for group, child in groups.items():
+        role = roles.get(group, "unified")
+        leaves = _flatten(child, kind, "" if group in roles else group)
+        if not leaves:
+            raise ValueError(f"{kind} group {group!r} must contain at least one leaf")
+        for key, leaf in leaves.items():
+            name = f"{role}_{key}"
+            if name in selected:
+                raise ValueError(f"Observation key {name!r} is produced twice")
+            selected[name] = leaf
+    return dict(sorted(selected.items()))
 
 
-def normalize_observation_space(space, observation_key=None):
+def normalize_observation(
+    observation, observation_key=None, *, share_actor_obs=False, array_converter=_to_numpy
+):
+    """Flatten observations, preserving actor-only, critic-only and shared inputs."""
+    leaves = _role_leaves(observation, observation_key, share_actor_obs, "Observation")
+    # Keep simulator tensors native until the entire step is ready for transfer.
+    if array_converter is None:
+        return leaves
+    return {key: _numeric_array(value, array_converter) for key, value in leaves.items()}
+
+
+def normalize_observation_space(space, observation_key=None, *, share_actor_obs=False):
     """Return flattened observation shapes with the same keys as observations."""
-    return {
-        key: list(getattr(leaf, "shape", leaf))
-        for key, leaf in flatten_observation_space(space, observation_key).items()
-    }
+    leaves = flatten_observation_space(space, observation_key, share_actor_obs=share_actor_obs)
+    return {key: list(getattr(leaf, "shape", leaf)) for key, leaf in leaves.items()}
 
 
-def flatten_observation_space(space, observation_key=None):
+def flatten_observation_space(space, observation_key=None, *, share_actor_obs=False):
     """Return flattened leaf spaces keyed like :func:`normalize_observation`."""
-    if observation_key:
-        space = _select_path(space, observation_key, "Observation-space")
-    normalized = dict(
-        sorted(
-            _flatten(
-                space,
-                kind="Observation-space",
-                prefix=observation_key or "",
-            ).items()
-        )
-    )
-    if not normalized:
-        raise ValueError("Observation space must contain at least one leaf")
-    return {f"unified_{key}": value for key, value in normalized.items()}
+    return _role_leaves(space, observation_key, share_actor_obs, "Observation-space")

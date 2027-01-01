@@ -18,9 +18,14 @@ from jaxbl.core.normalization import FlashSACRewardNormalizer
 from jaxbl.DDPG.base_class import (
     Deterministic_Policy_Gradient_Family,
     merge_actor_metrics,
+    validate_checkpoint_pytree,
 )
 from jaxbl.DDPG.metrics import critic_metrics, stochastic_actor_metrics
-from jaxbl.math.distributional import categorical_projection
+from jaxbl.math.distributional import (
+    categorical_cvar,
+    categorical_projection,
+    validate_cvar_params,
+)
 from jaxbl.math.jax_utils import convert_normalized_obs
 from jaxbl.math.metrics import categorical_metrics, support_metrics
 from jaxbl.math.param_updates import project_unit_norm_params
@@ -74,6 +79,8 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
         actor_noise_zeta_mu: float = 2.0,
         actor_noise_zeta_max: int = 16,
         n_atoms: int = 101,
+        actor_cvar_alpha: float = 1.0,
+        actor_cvar_weight: float = 1.0,
         gamma: float = 0.99,
         n_step: int = 3,
         target_network_update_tau: float = 0.01,
@@ -107,6 +114,9 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
             raise ValueError("Zeta exponent and maximum repeat length must be positive")
         if not 0 <= gamma <= 1 or not 0 < target_network_update_tau <= 1:
             raise ValueError("gamma must be in [0, 1] and target tau in (0, 1]")
+        self._actor_cvar_alpha, self._actor_cvar_weight = validate_cvar_params(
+            actor_cvar_alpha, actor_cvar_weight
+        )
         self._ent_coef = ent_coef
         self.actor_update_period = actor_update_period
         self.learning_rate_end = learning_rate_end
@@ -133,11 +143,9 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
             **kwargs,
         )
         self.target_entropy = entropy_target_from_sigma(math.prod(self.action_size), sigma_target)
-        if reward_normalization:
-            with jax.default_device(self.memory_device):
-                self.reward_normalizer = FlashSACRewardNormalizer(
-                    self.worker_size, gamma, normalized_G_max
-                )
+
+    def _make_reward_normalizer(self):
+        return FlashSACRewardNormalizer(self.worker_size, self.gamma, self.value_max)
 
     def _make_optimizer(self, learning_rate):
         self.ent_coef_learning_rate = optax.cosine_decay_schedule(
@@ -161,8 +169,8 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
         self.opt_critic_state = self.optimizer.init(self.critic_params["params"])
         self._setup_entropy_coef()
         self._noise = jnp.zeros((self.worker_size, math.prod(self.action_size)))
-        self._noise_count = jnp.asarray(0, dtype=jnp.int32)
-        self._noise_period = jnp.asarray(0, dtype=jnp.int32)
+        self._noise_count = jnp.zeros((self.worker_size, 1), dtype=jnp.int32)
+        self._noise_period = jnp.zeros((self.worker_size, 1), dtype=jnp.int32)
 
     def checkpoint_params(self):
         return FlashSACCheckpointParams(
@@ -180,7 +188,27 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
         self.opt_policy_state = self.optimizer.init(self.policy_params["params"])
         self.opt_critic_state = self.optimizer.init(self.critic_params["params"])
         self.opt_ent_coef_state = self.ent_coef_optimizer.init(self.log_ent_coef)
-        self._noise_count = jnp.asarray(0, dtype=jnp.int32, device=self.memory_device)
+        self._noise_count = jnp.zeros(
+            (self.worker_size, 1), dtype=jnp.int32, device=self.memory_device
+        )
+
+    def load_actor_checkpoint_params(self, bundle):
+        if not hasattr(bundle, "policy_params"):
+            raise ValueError(
+                f"Checkpoint bundle of type {type(bundle).__name__} has no 'policy_params' attribute"
+            )
+        self.policy_params = validate_checkpoint_pytree(
+            bundle.policy_params,
+            self.policy_params,
+            name="policy_params",
+            device=self.memory_device,
+        )
+        self.opt_policy_state = jax.device_put(
+            self.optimizer.init(self.policy_params["params"]), self.memory_device
+        )
+        self._noise_count = jnp.zeros(
+            (self.worker_size, 1), dtype=jnp.int32, device=self.memory_device
+        )
 
     def _policy_action_from_state(self, state, obs, eval, steps):
         if eval:
@@ -206,9 +234,13 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
         key, noise_key, period_key = jax.random.split(key, 3)
         refresh = (count == 0) | (count >= period)
         noise = jnp.where(refresh, jax.random.normal(noise_key, mean.shape), noise)
-        period = jnp.where(
-            refresh, jax.random.categorical(period_key, self._noise_logits()) + 1, period
+        sampled_period = (
+            jax.random.categorical(period_key, self._noise_logits(), shape=period.shape).astype(
+                jnp.int32
+            )
+            + 1
         )
+        period = jnp.where(refresh, sampled_period, period)
         count = jnp.where(refresh, 0, count) + 1
         return jnp.tanh(mean + jnp.exp(log_std) * noise), key, noise, count, period
 
@@ -356,8 +388,18 @@ class FlashSAC(Deterministic_Policy_Gradient_Family):
         )
         value_support = self._value_support()
         minimum = jnp.minimum(
-            jnp.sum(jax.nn.softmax(logits1) * value_support, axis=-1),
-            jnp.sum(jax.nn.softmax(logits2) * value_support, axis=-1),
+            categorical_cvar(
+                jax.nn.softmax(logits1),
+                value_support,
+                self._actor_cvar_alpha,
+                self._actor_cvar_weight,
+            ),
+            categorical_cvar(
+                jax.nn.softmax(logits2),
+                value_support,
+                self._actor_cvar_alpha,
+                self._actor_cvar_weight,
+            ),
         )
         return jnp.mean(alpha * log_prob[:size, 0] - minimum), (
             log_prob[:size],

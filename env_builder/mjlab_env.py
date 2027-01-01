@@ -11,6 +11,7 @@ from typing import Any
 import jax
 import numpy as np
 
+from env_builder.env_plugins import EnvModules, load_env_plugins
 from env_builder.metrics import EnvMetrics
 from env_builder.observations import _to_numpy
 from env_builder.torch_env import TorchVectorizedEnv
@@ -19,9 +20,6 @@ from jaxbl.core.runtime_adapters import MetricLogger
 
 
 class MjlabVectorizedEnv(TorchVectorizedEnv):
-    actor_group = "actor"
-    critic_group = "critic"
-
     def __init__(
         self,
         env_id,
@@ -290,6 +288,7 @@ def make_mjlab_env(
     reuse_for_eval=False,
     share_actor_obs=False,
     capture_terminal_obs: bool = True,
+    env_module: EnvModules = None,
 ) -> MjlabSingleEnv | MjlabVectorizedEnv:
     if render_mode not in (None, "rgb_array"):
         raise ValueError("mjlab supports only render_mode=None or 'rgb_array'")
@@ -311,6 +310,7 @@ def make_mjlab_env(
             "mjlab is required; install it on Python 3.12–3.13 with: uv sync --group mjlab"
         ) from exc
 
+    load_env_plugins("mjlab", env_module)
     cfg = load_env_cfg(env_id)
     group = None if observation_key is None else observation_key.split(".")[0]
     if group in cfg.observations:

@@ -53,6 +53,9 @@ class DDPG(Deterministic_Policy_Gradient_Family):
             self._ou_noise = 0.2 * jax.random.normal(
                 next(self.key_seq), (self.worker_size, self.action_size[0])
             )
+            self._exploration_steps = jnp.zeros((), dtype=jnp.int32)
+            self._exploration_step = jnp.zeros((), dtype=jnp.int32)
+        self.epsilon = self.exploration_initial_eps
 
     def setup_model(self):
         model_builder = self.model_builder_maker(
@@ -85,6 +88,11 @@ class DDPG(Deterministic_Policy_Gradient_Family):
         self.critic_params = bundle.critic_params
         self.target_policy_params = bundle.target_policy_params
         self.target_critic_params = bundle.target_critic_params
+
+    def load_actor_checkpoint_params(self, bundle):
+        super().load_actor_checkpoint_params(bundle)
+        with jax.default_device(self.memory_device):
+            self.target_policy_params = jax.tree.map(jnp.array, self.policy_params)
 
     def _get_eval_actions(self, state, obses):
         return self.actor(state["policy"], None, convert_normalized_obs(obses))
@@ -136,11 +144,15 @@ class DDPG(Deterministic_Policy_Gradient_Family):
     def prepare_run(self, total_timesteps):
         super().prepare_run(total_timesteps)
         # Rollouts advance `steps` by worker_size per action call and act from the policy
-        # after learning_starts, so the schedule step is carried on device from here.
+        # after learning_starts (or from step 0 when warm-started), so the schedule step is
+        # carried on device from here.
+        initial_step = (
+            0 if self._warm_started else self.learning_starts // self.worker_size * self.worker_size
+        )
         self._exploration_steps, self._exploration_step = jax.device_put(
             (
                 np.int32(int(self.exploration_fraction * total_timesteps)),
-                np.int32(self.learning_starts // self.worker_size * self.worker_size),
+                np.int32(initial_step),
             ),
             self.memory_device,
         )
@@ -202,31 +214,41 @@ class DDPG(Deterministic_Policy_Gradient_Family):
         )
         critic_params = optax.apply_updates(critic_params, updates)
 
-        actor_loss, grad = jax.value_and_grad(self._actor_loss)(
-            policy_params, critic_params, obses, key
-        )
-        updates, opt_policy_state = self.optimizer.update(
-            grad, opt_policy_state, params=policy_params, diagnostics=flags.diagnostics
-        )
-        policy_params = optax.apply_updates(policy_params, updates)
+        actor_metrics = {}
+        if flags.actor:
+            actor_loss, grad = jax.value_and_grad(self._actor_loss)(
+                policy_params, critic_params, obses, key
+            )
+            updates, opt_policy_state = self.optimizer.update(
+                grad, opt_policy_state, params=policy_params, diagnostics=flags.diagnostics
+            )
+            policy_params = optax.apply_updates(policy_params, updates)
+            target_policy_params = soft_update(
+                policy_params, target_policy_params, self.target_network_update_tau
+            )
+            if flags.diagnostics:
+                actor_metrics = {
+                    "loss/actor_loss": actor_loss,
+                    "loss/actor_q_mean": -actor_loss,
+                    **optimizer_metrics(opt_policy_state, "actor"),
+                }
+        elif flags.diagnostics:
+            actor_metrics = dict.fromkeys(
+                (
+                    "loss/actor_loss",
+                    "loss/actor_q_mean",
+                    *optimizer_metrics(opt_policy_state, "actor"),
+                ),
+                jnp.asarray(0.0),
+            )
         metrics["loss/qloss"] = critic_loss
         if flags.diagnostics:
             metrics.update(optimizer_metrics(opt_critic_state, "critic"))
-            metrics.update(optimizer_metrics(opt_policy_state, "actor"))
-            metrics.update(
-                {
-                    "loss/actor_loss": actor_loss,
-                    "loss/actor_q_mean": -actor_loss,
-                    "loss/targets": jnp.mean(targets),
-                }
-            )
-        metrics, metric_counts = merge_actor_metrics(metrics, {}, flags.actor)
+            metrics["loss/targets"] = jnp.mean(targets)
+        metrics, metric_counts = merge_actor_metrics(metrics, actor_metrics, flags.actor)
 
         target_critic_params = soft_update(
             critic_params, target_critic_params, self.target_network_update_tau
-        )
-        target_policy_params = soft_update(
-            policy_params, target_policy_params, self.target_network_update_tau
         )
         policy_params, opt_policy_state = scaled_by_reset(
             policy_params,

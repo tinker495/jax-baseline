@@ -17,6 +17,7 @@ decisions (the canonical Munchausen form is ``c51.py``).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal, Protocol, overload
 
@@ -125,6 +126,55 @@ def categorical_projection(
         upper[..., None] == atoms, w_u[..., None], 0
     )
     return mass.sum(axis=1)
+
+
+def validate_cvar_params(cvar_alpha: float, cvar_weight: float) -> tuple[float, float]:
+    """Validate lower-tail CVaR fraction ``(0, 1]`` and mean/CVaR blend weight ``[0, 1]``."""
+    alpha = float(cvar_alpha)
+    weight = float(cvar_weight)
+    if not math.isfinite(alpha) or not 0.0 < alpha <= 1.0:
+        raise ValueError("actor_cvar_alpha must be finite and in (0, 1]")
+    if not math.isfinite(weight) or not 0.0 <= weight <= 1.0:
+        raise ValueError("actor_cvar_weight must be finite and in [0, 1]")
+    return alpha, weight
+
+
+def categorical_cvar(
+    probs: jax.Array,
+    value_support: jax.Array,
+    cvar_alpha: float = 1.0,
+    cvar_weight: float = 1.0,
+) -> jax.Array:
+    """Compute a risk-neutral mean or lower-tail CVaR_alpha blend over a categorical distribution.
+
+    When ``cvar_alpha >= 1.0`` or ``cvar_weight <= 0.0``, returns the exact
+    risk-neutral expectation ``sum(probs * value_support, axis=-1)`` with zero
+    extra operations. Otherwise computes the exact lower-tail ``CVaR_alpha``
+    over ascending atoms in ``value_support`` and blends it with the mean:
+    ``(1 - cvar_weight) * mean_q + cvar_weight * cvar_q``.
+
+    Args:
+        probs: ``(..., n_atoms)`` categorical probability masses summing to 1.
+        value_support: ``(n_atoms,)`` ascending atom values.
+        cvar_alpha: lower-tail mass fraction in ``(0, 1]``. ``1.0`` is risk-neutral.
+        cvar_weight: blend weight in ``[0, 1]`` between risk-neutral mean (``0.0``)
+            and pure lower-tail ``CVaR_alpha`` (``1.0``).
+
+    Returns:
+        ``(...)`` scalar values with the trailing atom axis reduced.
+    """
+    if not math.isfinite(cvar_alpha) or not math.isfinite(cvar_weight):
+        raise ValueError("cvar_alpha and cvar_weight must be finite")
+    mean_q = jnp.sum(probs * value_support, axis=-1)
+    if cvar_alpha >= 1.0 or cvar_weight <= 0.0:
+        return mean_q
+    if cvar_alpha <= 0.0:
+        raise ValueError("cvar_alpha must be positive")
+    cdf = jnp.cumsum(probs, axis=-1)
+    prev_cdf = cdf - probs
+    tail_weights = jnp.clip(cvar_alpha - prev_cdf, 0.0, probs) / cvar_alpha
+    cvar_q = jnp.sum(tail_weights * value_support, axis=-1)
+    return (1.0 - cvar_weight) * mean_q + cvar_weight * cvar_q
 
 
 class DistributionalBackend(Protocol):

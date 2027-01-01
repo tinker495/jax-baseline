@@ -3,6 +3,7 @@
 Host replay uses ferrb and device replay uses Flashbax. Both sample series natively.
 """
 
+from dataclasses import replace
 from typing import Any
 
 import ferrb
@@ -35,6 +36,42 @@ def _host_storage(need: LocalReplayNeed) -> dict[str, Any]:
 
 def make_replay_buffer(need: LocalReplayNeed) -> ReplayBuffer:
     """Create the replay of a single-process learner on its resolved memory backend."""
+    online = _make_storage(need)
+    if need.offline_data is None or need.offline_ratio == 0:
+        return online
+
+    from jaxbl.core.offline_data import load_offline_dataset
+    from replay_memory.mixed_replay import (
+        DeviceMixedReplayBuffer,
+        HostMixedReplayBuffer,
+        _split_batch,
+    )
+
+    _split_batch(need.batch_size if need.batch_size is not None else 2, need.offline_ratio)
+    dataset = load_offline_dataset(
+        need.offline_data, need.observation_space, need.action_shape_or_n
+    )
+    if need.memory_backend == "gpu":
+        return DeviceMixedReplayBuffer(online, dataset, need)
+
+    depth = need.prediction_depth if isinstance(need, SelfPredictionReplayNeed) else need.n_step
+    history = need.n_frames if need.compress_observations else 1
+    offline = _make_storage(
+        replace(
+            need,
+            buffer_size=max(len(dataset), depth + history),
+            worker_size=1,
+            # Equal-sized buffers must not draw the same random ranks.
+            seed=need.seed ^ 1,
+            priority=None,
+            offline_data=None,
+            offline_ratio=0.0,
+        )
+    )
+    return HostMixedReplayBuffer(online, offline, dataset, need)
+
+
+def _make_storage(need: LocalReplayNeed) -> ReplayBuffer:
     if need.memory_backend not in ("cpu", "gpu"):
         raise ValueError("Replay memory_backend must be resolved to 'cpu' or 'gpu'")
     sequences = isinstance(need, SelfPredictionReplayNeed)

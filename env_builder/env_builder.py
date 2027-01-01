@@ -16,6 +16,7 @@ from gymnasium.vector.utils import concatenate, iterate
 from gymnasium.wrappers.utils import rescale_box
 
 from env_builder.backends import ENV_BACKENDS, TORCH_BACKENDS
+from env_builder.env_plugins import EnvModules, load_env_plugins
 from env_builder.gym_rendering import GymRenderingWrapper
 from env_builder.metrics import GymEnvMetrics, GymLoggingWrapper, track_games
 from env_builder.observations import (
@@ -51,7 +52,8 @@ __all__ = [
 ]
 
 
-def get_env_type(env_id: str) -> str:
+def get_env_type(env_id: str, *, env_module: EnvModules = None) -> str:
+    load_env_plugins("gymnasium", env_module)
     try:
         spec = gym.spec(env_id)
     except (gym.error.NameNotFound, gym.error.NamespaceNotFound) as error:
@@ -170,13 +172,18 @@ def get_env_builder(
     reuse_for_eval=False,
     share_actor_obs=False,
     capture_terminal_obs: bool = True,
+    env_module: EnvModules = None,
 ):
     if env_backend not in ENV_BACKENDS:
         raise ValueError(f"env_backend must be one of {ENV_BACKENDS}, got {env_backend!r}")
     if jax_arrays and env_backend not in TORCH_BACKENDS:
         raise ValueError("jax_arrays requires env_backend='mjlab' or 'isaaclab'")
-    if share_actor_obs and env_backend not in TORCH_BACKENDS:
-        raise ValueError("share_actor_obs requires env_backend='mjlab' or 'isaaclab'")
+    if share_actor_obs and env_backend == "envpool":
+        raise ValueError("share_actor_obs does not support EnvPool")
+    if share_actor_obs and observation_key is not None:
+        raise ValueError("share_actor_obs needs both observation groups; drop observation_key")
+    if env_module and env_backend == "envpool":
+        raise ValueError("EnvPool only supports its built-in environments")
     if reuse_for_eval and env_backend == "envpool":
         raise ValueError("EnvPool does not support training environment state preservation")
     if reuse_for_eval and env_backend == "isaaclab":
@@ -191,6 +198,7 @@ def get_env_builder(
             "episode_length": episode_length,
             "device": device,
             "share_actor_obs": share_actor_obs,
+            "env_module": env_module,
         }
 
     def make_vector_env(worker, seed, render_mode=None, reuse_for_eval=False, metric_suffixes=None):
@@ -216,6 +224,8 @@ def get_env_builder(
             seed=seed,
             observation_key=observation_key,
             reuse_for_eval=reuse_for_eval,
+            share_actor_obs=share_actor_obs,
+            env_module=env_module,
             render_mode=render_mode,
             metric_suffixes=metric_suffixes,
         )
@@ -238,6 +248,7 @@ def get_env_builder(
                 reuse_for_eval=reuse_for_eval and render_mode is None,
                 share_actor_obs=share_actor_obs,
                 capture_terminal_obs=capture_terminal_obs,
+                env_module=env_module,
             )
         if env_backend == "isaaclab":
             from env_builder.isaaclab_env import make_isaaclab_env
@@ -257,7 +268,7 @@ def get_env_builder(
                 render_mode=render_mode,
                 reuse_for_eval=reuse_for_eval and render_mode is None,
             )
-        env_type = get_env_type(env_name)
+        env_type = get_env_type(env_name, env_module=env_module)
         if env_type == "atari_env":
             from env_builder.atari_wrappers import make_wrap_atari
 
@@ -265,10 +276,19 @@ def get_env_builder(
             depth = env.n_frames
         else:
             env = gym.make(env_name, render_mode=render_mode)
+        try:
+            leaves = flatten_observation_space(
+                env.observation_space, observation_key, share_actor_obs=share_actor_obs
+            )
+        except Exception:
+            env.close()
+            raise
         env = gym.wrappers.TransformObservation(
             env,
-            lambda observation: normalize_observation(observation, observation_key),
-            spaces.Dict(flatten_observation_space(env.observation_space, observation_key)),
+            lambda observation: normalize_observation(
+                observation, observation_key, share_actor_obs=share_actor_obs
+            ),
+            spaces.Dict(leaves),
         )
         env = _normalize_action_space(env)
         env = GymRenderingWrapper(env, restore_state=reuse_for_eval and render_mode is None)
@@ -704,12 +724,15 @@ class GymVectorizedEnv(VectorizedEnv):
         observation_key=None,
         *,
         reuse_for_eval=False,
+        share_actor_obs=False,
+        env_module: EnvModules = None,
         render_mode=None,
         metric_suffixes: Sequence[str] | None = None,
     ):
         self.env_id = env_id
         self.worker_num = worker_num
         self._observation_key = observation_key
+        self._share_actor_obs = share_actor_obs
         self._reuse_for_eval = reuse_for_eval
         self._evaluation_active = False
         self._metrics = GymEnvMetrics(worker_num, worker_suffixes=metric_suffixes)
@@ -717,7 +740,7 @@ class GymVectorizedEnv(VectorizedEnv):
 
         # Create vectorized environment using gymnasium
         # For Atari, we need to use custom wrappers, so we use AsyncVectorEnv with explicit constructors
-        self._is_atari = get_env_type(env_id) == "atari_env"
+        self._is_atari = get_env_type(env_id, env_module=env_module) == "atari_env"
         if self._is_atari:
             from env_builder.atari_wrappers import ATARI_FRAME_STACK
 
@@ -727,6 +750,8 @@ class GymVectorizedEnv(VectorizedEnv):
 
         def make_env(worker_index):
             def _make():
+                # Spawned workers have their own registries, including any nested task IDs.
+                load_env_plugins("gymnasium", env_module)
                 if self._is_atari:
                     from env_builder.atari_wrappers import make_wrap_atari
 
@@ -765,10 +790,15 @@ class GymVectorizedEnv(VectorizedEnv):
 
         # Store environment info
         action_size, action_type = _action_meta(self.env.single_action_space)
+        try:
+            observation_space = normalize_observation_space(
+                self.env.single_observation_space, observation_key, share_actor_obs=share_actor_obs
+            )
+        except Exception:
+            self.close()
+            raise
         self.env_info: EnvInfo = {
-            "observation_space": normalize_observation_space(
-                self.env.single_observation_space, self._observation_key
-            ),
+            "observation_space": observation_space,
             "action_size": action_size,
             "action_type": action_type,
             "env_type": "gym_vector",
@@ -832,7 +862,9 @@ class GymVectorizedEnv(VectorizedEnv):
         obs, info = self.env.reset(seed=seed)
         if not self._evaluation_active:
             self.reset_count += 1
-        self.obs = normalize_observation(obs, self._observation_key)
+        self.obs = normalize_observation(
+            obs, self._observation_key, share_actor_obs=self._share_actor_obs
+        )
         self._metrics.reset()
         return self.obs, info
 
@@ -854,7 +886,9 @@ class GymVectorizedEnv(VectorizedEnv):
             return result
 
         next_obs, rewards, terminateds, truncateds, infos = self.env.step_wait()
-        next_obs = normalize_observation(next_obs, self._observation_key)
+        next_obs = normalize_observation(
+            next_obs, self._observation_key, share_actor_obs=self._share_actor_obs
+        )
         self.obs = next_obs
         self._metrics.capture(
             infos,

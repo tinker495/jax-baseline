@@ -131,6 +131,38 @@ uv run --group dashboard python -m experiments.cli.dashboard
 
 [`.env.example`](.env.example) lists the settings for the logger and the log directory.
 
+### Mix offline and online replay
+
+Every local `dpg` and `qnet` algorithm supports RLPD minibatch mixing on CPU and GPU. Supplying `--offline_data` draws half of each minibatch from a fixed dataset by default. The online replay alone receives new transitions and priority updates.
+
+```bash
+uv run python -m experiments.cli.dpg --algo FlashSAC --env Pendulum-v1 \
+  --n_step 3 --offline_data data/pendulum.npz --offline_ratio 0.5
+```
+
+Use the same keys, `offline_data` and `offline_ratio`, under `base` or a variant in a sweep. Relative paths are checked beside the YAML file first, then in the working directory. A ratio of `1` allows `learning_starts: 0` and samples only offline transitions. The environment still runs. For a mixed batch, allow the online replay to fill its first complete window and use a batch size of at least two.
+
+Provide one `.npz` file or a directory of `.npz` shards. Store transitions in episode order with a common leading dimension `N`.
+
+- Use `obs` and `next_obs` for a single observation. For multiple inputs, use `obs__<key>` and `next_obs__<key>`, or the replay names directly, such as `actor_obs`, `next_actor_obs`, `critic_obs` and `next_critic_obs`.
+- Store `actions` in the same coordinates as the online replay, with one action per row. Use a scalar per row for discrete actions.
+- Supply `rewards`, `terminated` and optional `truncated` as vectors of length `N`. Include the true final observation before reset. The loader reads shards in filename order and treats an unmarked last row in each shard as a truncation.
+
+### Warm-start and critic warmup (DPG)
+
+All eight local `dpg` algorithms (`DDPG`, `TD3`, `SAC`, `FlashSAC`, `CrossQ`, `XQC`, `TQC`, `TD7`) support checkpoint warm-starting and initial actor freezing:
+
+- `--init_params DIR`: restores full model and normalizer state from `DIR` (or `DIR/params`) and resets gradient-step counters so fine-tuning starts a fresh schedule.
+- `--init_actor_params DIR`: restores only actor parameters (and `obs_rms` when enabled) from a full checkpoint or an actor-only checkpoint (such as a DAgger export with `critic_params=None`), keeping critics, entropy temperature, optimizers, and reward normalizer freshly initialized. Mutually exclusive with `--init_params`.
+- `--actor_warmup_updates N`: freezes actor updates for the first `N` critic gradient updates while critics and target networks train normally.
+
+Warm-started agents act from the loaded policy during `steps <= learning_starts` instead of sampling uniform random actions.
+
+```bash
+uv run python -m experiments.cli.dpg --algo FlashSAC --env Pendulum-v1 \
+  --init_actor_params runs/dagger_student/params --actor_warmup_updates 2000
+```
+
 ### Mixed precision
 
 `--compute_dtype bfloat16` makes the hidden dense and convolution layers of the Flax models compute in bfloat16, for every runner. Parameters, optimizer state, normalization, and output heads stay float32, so checkpoints work with either setting. The default is `float32`; Haiku models do not support `bfloat16`.

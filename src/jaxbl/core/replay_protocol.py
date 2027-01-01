@@ -155,6 +155,9 @@ class LocalReplayNeed:
     memory_backend: Literal["cpu", "gpu"] = "cpu"
     device: jax.Device | None = None
     seed: int = 0
+    offline_data: str | None = None
+    offline_ratio: float = 0.0
+    batch_size: int | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

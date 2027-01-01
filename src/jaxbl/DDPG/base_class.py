@@ -1,6 +1,8 @@
 import math
+import os
 import statistics
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from typing import Literal, NamedTuple
 
@@ -11,7 +13,11 @@ import optax
 
 from jaxbl.core.checkpoint import make_checkpoint_scaffold, snapshot_pytree
 from jaxbl.core.checkpoint_state import CheckpointState
-from jaxbl.core.checkpoint_store import CheckpointStore, checkpoint_store_or_default
+from jaxbl.core.checkpoint_store import (
+    CheckpointStore,
+    NoOpCheckpointStore,
+    checkpoint_store_or_default,
+)
 from jaxbl.core.env_info import get_local_env_info
 from jaxbl.core.env_protocols import EnvAdapter
 from jaxbl.core.eval import evaluate_policy, record_and_test
@@ -74,6 +80,48 @@ def _uniform_actions(key, shape):
     return jax.random.uniform(sample_key, shape, minval=-1.0, maxval=1.0), key
 
 
+def resolve_checkpoint_path(path: str | os.PathLike[str]) -> str:
+    """Resolve a checkpoint directory, accepting either ``<dir>`` or ``<dir>/params``."""
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Checkpoint path must be a nonempty string")
+    if (
+        os.path.isdir(raw)
+        and not os.path.isfile(os.path.join(raw, "tree.pkl"))
+        and os.path.isfile(os.path.join(raw, "params", "tree.pkl"))
+    ):
+        return os.path.join(raw, "params")
+    return raw
+
+
+def validate_checkpoint_pytree(loaded, template, *, name: str, device):
+    """Validate pytree structure and leaf shapes against ``template`` and move to ``device``."""
+    if loaded is None:
+        raise ValueError(f"Checkpoint bundle is missing {name} (got None)")
+    loaded_entries, loaded_treedef = jax.tree_util.tree_flatten_with_path(loaded)
+    template_entries, template_treedef = jax.tree_util.tree_flatten_with_path(template)
+    if loaded_treedef != template_treedef:
+        raise ValueError(
+            f"Checkpoint {name} pytree structure mismatch: "
+            f"loaded={loaded_treedef} vs expected={template_treedef}"
+        )
+    matched = []
+    for (path, loaded_leaf), (_, template_leaf) in zip(
+        loaded_entries, template_entries, strict=True
+    ):
+        loaded_shape = tuple(np.shape(loaded_leaf))
+        expected_shape = tuple(np.shape(template_leaf))
+        if loaded_shape != expected_shape:
+            key_path = jax.tree_util.keystr(path)
+            raise ValueError(
+                f"Checkpoint {name}{key_path} shape mismatch: "
+                f"loaded={loaded_shape} vs expected={expected_shape}"
+            )
+        expected_dtype = jnp.asarray(template_leaf).dtype
+        matched.append(jax.device_put(loaded_leaf, device).astype(expected_dtype))
+    return template_treedef.unflatten(matched)
+
+
 class Deterministic_Policy_Gradient_Family:
     _ent_coef: str | float
     ent_coef_learning_rate: float | optax.Schedule
@@ -131,9 +179,33 @@ class Deterministic_Policy_Gradient_Family:
         checkpoint_store: CheckpointStore | None = None,
         reward_normalization=False,
         memory_backend: Literal["auto", "cpu", "gpu"] = "auto",
+        offline_data: str | None = None,
+        offline_ratio: float = 0.5,
+        actor_warmup_updates: int = 0,
+        init_params: str | os.PathLike[str] | None = None,
+        init_actor_params: str | os.PathLike[str] | None = None,
     ):
         if memory_backend not in ("auto", "cpu", "gpu"):
             raise ValueError("memory_backend must be 'auto', 'cpu', or 'gpu'")
+        if isinstance(actor_warmup_updates, bool) or not isinstance(actor_warmup_updates, int):
+            raise ValueError("actor_warmup_updates must be a nonnegative integer")
+        if actor_warmup_updates < 0:
+            raise ValueError("actor_warmup_updates must be a nonnegative integer")
+        if init_params is not None and init_actor_params is not None:
+            raise ValueError("init_params and init_actor_params are mutually exclusive")
+        if init_params is not None:
+            init_params = os.fspath(init_params)
+            if not isinstance(init_params, str) or not init_params.strip():
+                raise ValueError("init_params must be a nonempty path string")
+        if init_actor_params is not None:
+            init_actor_params = os.fspath(init_actor_params)
+            if not isinstance(init_actor_params, str) or not init_actor_params.strip():
+                raise ValueError("init_actor_params must be a nonempty path string")
+        self.checkpoint_store = checkpoint_store_or_default(checkpoint_store)
+        if (init_params is not None or init_actor_params is not None) and isinstance(
+            self.checkpoint_store, NoOpCheckpointStore
+        ):
+            raise FileNotFoundError("No checkpoint store was supplied")
         self.env_builder = env_builder
         self.model_builder_maker = model_builder_maker
         self.num_workers = num_workers
@@ -152,6 +224,12 @@ class Deterministic_Policy_Gradient_Family:
         self.prioritized_replay = prioritized_replay
         self.prioritized_replay_eps = prioritized_replay_eps
         self.batch_size = batch_size
+        self.offline_data = offline_data
+        self.offline_ratio = offline_ratio
+        self.actor_warmup_updates = actor_warmup_updates
+        self.init_params = init_params
+        self.init_actor_params = init_actor_params
+        self._warm_started = False
         self.target_network_update_tau = target_network_update_tau
         self.prioritized_replay_alpha = prioritized_replay_alpha
         self.prioritized_replay_beta0 = prioritized_replay_beta0
@@ -168,7 +246,6 @@ class Deterministic_Policy_Gradient_Family:
         self.optimizer_factory = require_optimizer_factory(optimizer_factory)
         self.optimizer = optax.with_extra_args_support(self._make_optimizer(self.learning_rate))
         self.replay_factory = replay_factory
-        self.checkpoint_store = checkpoint_store_or_default(checkpoint_store)
         self.reward_normalization = bool(reward_normalization)
 
         self.get_env_setup()
@@ -187,9 +264,7 @@ class Deterministic_Policy_Gradient_Family:
         print("memory backend : ", self.memory_backend)
         with jax.default_device(self.memory_device):
             self.reward_normalizer = (
-                RewardNormalizer(self.worker_size, self.gamma)
-                if self.reward_normalization
-                else None
+                self._make_reward_normalizer() if self.reward_normalization else None
             )
         self.get_memory_setup()
 
@@ -228,6 +303,11 @@ class Deterministic_Policy_Gradient_Family:
                 self.obs_rms = RunningMeanStd(shapes=self.observation_space)
             self.action_obs_rms = None
             self.checkpoint_obs_rms = None
+        if self.offline_data is not None and self.offline_ratio > 0:
+            with jax.default_device(self.memory_device):
+                self.replay_buffer.seed_normalizers(
+                    self.reward_normalizer, self.obs_rms if self.obs_rms_norm else None
+                )
 
         # Generic checkpointing scaffolding (used by algorithms that opt-in)
         self.use_checkpointing = use_checkpointing
@@ -237,21 +317,64 @@ class Deterministic_Policy_Gradient_Family:
 
         self.rollout_tracker = None
         self._ckpt_update_residual = 0
-        self.ckpt = make_checkpoint_scaffold(
-            use_checkpointing=self.use_checkpointing,
-            checkpoint_start_fraction=self.checkpoint_start_fraction,
-            max_eps_before_checkpointing=self.max_eps_before_checkpointing,
-            initial_checkpoint_window=self.initial_checkpoint_window,
-            ckpt_baseline_mode=ckpt_baseline_mode,
-            ckpt_baseline_q=ckpt_baseline_q,
-            snapshot=self._checkpoint_update_snapshot,
-        )
+        self._ckpt_baseline_mode = ckpt_baseline_mode
+        self._ckpt_baseline_q = ckpt_baseline_q
+        self.ckpt = self._make_checkpoint_controller()
         self.baseline_mode = self.ckpt.baseline_mode
         self.baseline_q = self.ckpt.baseline_q
 
         # Logging throttle based on last log step
         self._last_log_step = 0
         self.training_lifecycle = DPGTrainingLifecycle(self)
+
+        if self._init_setup_model and (
+            self.init_params is not None or self.init_actor_params is not None
+        ):
+            try:
+                if self.init_params is not None:
+                    self._apply_init_params(self.init_params)
+                else:
+                    self.load_actor_params(self.init_actor_params)
+            except BaseException:
+                self._close_envs_quietly()
+                raise
+
+    def _make_checkpoint_controller(self):
+        return make_checkpoint_scaffold(
+            use_checkpointing=self.use_checkpointing,
+            checkpoint_start_fraction=self.checkpoint_start_fraction,
+            max_eps_before_checkpointing=self.max_eps_before_checkpointing,
+            initial_checkpoint_window=self.initial_checkpoint_window,
+            ckpt_baseline_mode=self._ckpt_baseline_mode,
+            ckpt_baseline_q=self._ckpt_baseline_q,
+            snapshot=self._checkpoint_update_snapshot,
+        )
+
+    def _close_envs_quietly(self):
+        seen = set()
+        for name in ("env", "eval_env"):
+            env = getattr(self, name, None)
+            if env is None or id(env) in seen:
+                continue
+            seen.add(id(env))
+            close = getattr(env, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def _restore_raw_checkpoint(self, path):
+        resolved = resolve_checkpoint_path(path)
+        try:
+            return self.checkpoint_store.restore(resolved)
+        except FileNotFoundError as exc:
+            if isinstance(self.checkpoint_store, NoOpCheckpointStore):
+                raise
+            raise FileNotFoundError(
+                f"Checkpoint not found at {os.fspath(path)!r} "
+                "(expected tree.pkl and arrays.npy in directory or its 'params/' subdirectory)"
+            ) from exc
 
     def save_params(self, path):
         self.checkpoint_store.save(path, self._build_checkpoint_state())
@@ -262,7 +385,87 @@ class Deterministic_Policy_Gradient_Family:
         Optimizer, PRNG, replay, and environment state start fresh; this method
         does not reproduce an interrupted execution exactly.
         """
-        self._restore_checkpoint_state(self.checkpoint_store.restore(path))
+        self._restore_checkpoint_state(self._restore_raw_checkpoint(path))
+
+    def _apply_init_params(self, path):
+        """Warm-start all model/normalizer weights for a fresh fine-tuning run."""
+        state = self._restore_raw_checkpoint(path)
+        if not isinstance(state, CheckpointState):
+            raise ValueError(
+                f"Expected CheckpointState from {os.fspath(path)!r}, got {type(state).__name__}"
+            )
+        if getattr(state.params, "critic_params", "MISSING") is None:
+            raise ValueError(
+                "Checkpoint has critic_params=None (actor-only checkpoint); "
+                "use init_actor_params instead of init_params"
+            )
+        validated_params = validate_checkpoint_pytree(
+            state.params,
+            self.checkpoint_params(),
+            name="checkpoint params",
+            device=self.memory_device,
+        )
+        self._restore_checkpoint_state(replace(state, params=validated_params))
+        self.train_steps_count = 0
+        self._update_count = jax.device_put(jnp.zeros((), dtype=jnp.int32), self.memory_device)
+        self._ckpt_update_residual = 0
+        self.eval_snapshot = None
+        self.ckpt = self._make_checkpoint_controller()
+        self._warm_started = True
+
+    def load_actor_params(self, path):
+        """Warm-start only actor parameters (and obs_rms if enabled) from a checkpoint.
+
+        Accepts both full checkpoints and actor-only checkpoints (e.g. DAgger exports with
+        ``critic_params=None``). Critics, target critics, entropy temperature, optimizer
+        states, and reward normalizer stay freshly initialized.
+        """
+        state = self._restore_raw_checkpoint(path)
+        bundle = state.params if isinstance(state, CheckpointState) else state
+        self.load_actor_checkpoint_params(bundle)
+        self._train_state = jax.device_put(self._train_state, self.memory_device)
+        if (
+            self.obs_rms_norm
+            and isinstance(state, CheckpointState)
+            and state.obs_rms_state is not None
+        ):
+            self._restore_actor_obs_rms(state.obs_rms_state)
+        self._warm_started = True
+
+    def _restore_actor_obs_rms(self, obs_rms_state: dict):
+        means = obs_rms_state.get("means", obs_rms_state.get("mean"))
+        vars_ = obs_rms_state.get("vars", obs_rms_state.get("var"))
+        if not isinstance(means, dict) or not isinstance(vars_, dict):
+            raise ValueError("Checkpoint obs_rms_state must provide dict 'means' and 'vars'")
+        if means.keys() != vars_.keys():
+            raise ValueError("Checkpoint obs_rms_state means and vars must have matching keys")
+        expected_keys = set(self.obs_rms.means.keys())
+        loaded_keys = set(means.keys())
+        matched_keys = expected_keys & loaded_keys
+        if not matched_keys:
+            raise ValueError(
+                f"Checkpoint obs_rms_state keys {sorted(loaded_keys)} do not overlap with "
+                f"observation keys {sorted(expected_keys)}"
+            )
+        new_means = dict(self.obs_rms.means)
+        new_vars = dict(self.obs_rms.vars)
+        for key in matched_keys:
+            expected_shape = tuple(self.obs_rms.means[key].shape)
+            mean_arr = np.asarray(means[key], dtype=np.float32)
+            var_arr = np.asarray(vars_[key], dtype=np.float32)
+            if mean_arr.shape != expected_shape or var_arr.shape != expected_shape:
+                raise ValueError(
+                    f"Checkpoint obs_rms_state[{key!r}] shape mismatch: "
+                    f"loaded mean={mean_arr.shape}, var={var_arr.shape} vs expected={expected_shape}"
+                )
+            new_means[key] = jax.device_put(mean_arr, self.memory_device)
+            new_vars[key] = jax.device_put(var_arr, self.memory_device)
+        count = jax.device_put(
+            np.asarray(obs_rms_state["count"], dtype=np.float32), self.memory_device
+        )
+        self.obs_rms = RunningMeanStd._of(new_means, new_vars, count)
+        self.action_obs_rms = None
+        self.checkpoint_obs_rms = None
 
     def _make_optimizer(self, learning_rate):
         return self.optimizer_factory(learning_rate)
@@ -281,6 +484,26 @@ class Deterministic_Policy_Gradient_Family:
     def load_checkpoint_params(self, bundle):
         """Restore this algorithm's network params from its bundle."""
         raise NotImplementedError
+
+    def load_actor_checkpoint_params(self, bundle):
+        """Restore only this algorithm's actor params from a checkpoint bundle.
+
+        Subclasses with target actors, actor encoders, or nested optimizer param
+        pytrees override this hook to keep those aligned.
+        """
+        if not hasattr(bundle, "policy_params"):
+            raise ValueError(
+                f"Checkpoint bundle of type {type(bundle).__name__} has no 'policy_params' attribute"
+            )
+        self.policy_params = validate_checkpoint_pytree(
+            bundle.policy_params,
+            self.policy_params,
+            name="policy_params",
+            device=self.memory_device,
+        )
+        self.opt_policy_state = jax.device_put(
+            self.optimizer.init(self.policy_params), self.memory_device
+        )
 
     def _build_checkpoint_state(self) -> CheckpointState:
         return CheckpointState(
@@ -357,6 +580,9 @@ class Deterministic_Policy_Gradient_Family:
         print("worker_size : ", self.worker_size)
         print("-------------------------------------------------")
 
+    def _make_reward_normalizer(self):
+        return RewardNormalizer(self.worker_size, self.gamma)
+
     def get_memory_setup(self):
         replay_factory = require_replay_factory(self.replay_factory, "ReplayBufferFactory")
         priority = (
@@ -367,6 +593,9 @@ class Deterministic_Policy_Gradient_Family:
         self.replay_buffer = replay_factory(
             LocalReplayNeed(
                 buffer_size=self.buffer_size,
+                offline_data=self.offline_data,
+                offline_ratio=self.offline_ratio if self.offline_data is not None else 0.0,
+                batch_size=self.batch_size,
                 observation_space=self.observation_space,
                 action_shape_or_n=self.action_size,
                 worker_size=self.worker_size,
@@ -472,7 +701,7 @@ class Deterministic_Policy_Gradient_Family:
     def _update_flags(self, step, diagnostics):
         period, offset = self._actor_schedule
         return UpdateFlags(
-            actor=(step - offset) % period == 0,
+            actor=step > self.actor_warmup_updates and (step - offset) % period == 0,
             reset=self._reset_period is not None and step % self._reset_period == 0,
             diagnostics=diagnostics,
         )
@@ -637,7 +866,7 @@ class Deterministic_Policy_Gradient_Family:
         # gets them through one explicit download.
         device_env = isinstance(next(iter(obs.values())), jax.Array)
         obs = self._normalize_action_observation(obs, eval, steps)
-        if not eval and steps <= self.learning_starts:
+        if not eval and not self._warm_started and steps <= self.learning_starts:
             actions = self._random_warmup_actions()
         else:
             state = self._select_action_state(eval, steps)
@@ -726,6 +955,7 @@ class Deterministic_Policy_Gradient_Family:
         logger_factory=None,
         progress_factory=None,
         record_test_fn=None,
+        save_eval_checkpoint=False,
     ):
         if experiment_name is None:
             experiment_name = self._run_name
@@ -742,6 +972,7 @@ class Deterministic_Policy_Gradient_Family:
             logger_factory=logger_factory,
             progress_factory=progress_factory,
             record_test_fn=record_test_fn,
+            save_eval_checkpoint=save_eval_checkpoint,
         )
 
     # -------------------------------
@@ -802,7 +1033,7 @@ class Deterministic_Policy_Gradient_Family:
             vector_action=self._vector_action_selection,
             force_reset=None,
             train=train,
-            evaluate=lambda steps: self.eval(ctx, steps),
+            evaluate=lambda steps: ctx.run_eval(self, steps),
             describe=self.description,
             bind_loss_window=self._bind_loss_window,
             record_rollout_episode=self.rollout_tracker.record,
